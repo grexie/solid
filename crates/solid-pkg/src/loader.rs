@@ -1,0 +1,507 @@
+//! Supervisor-level `.solid` file loader, inspector, and permission-controlled executor.
+//!
+//! Enables both Rust supervisors and Wasm supervisor components (`solid:supervisor/loader@0.1.0`)
+//! to:
+//! 1. Load a `.solid` artifact or portable multi-VFS `.solid` bundle from their filesystem
+//!    (host filesystem or virtual `MountTable`),
+//! 2. Inspect its exported entrypoints, `solid.toml` manifest, embedded VFS mounts, and signature,
+//! 3. Execute it under attenuated permissions with explicit control over whether (and which)
+//!    embedded VFS mounts declared in `solid.toml` are exposed to the entrypoint.
+
+use crate::envelope::SolidArtifact;
+use crate::manifest::SolidManifest;
+use crate::packer::{is_solid_bundle, load_solid_bundle_bytes, PackedBundle};
+use anyhow::{bail, Context, Result};
+use ed25519_dalek::VerifyingKey;
+use solid_core::{
+    ExecutionReport, FsPolicy, HostExtension, MountEntry, MountTable, NetPolicy, OpenFlags,
+    Supervisor, WorkerHandle, WorkerSpec, WorkerState,
+};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use wasmparser::{Parser, Payload};
+use wasmtime::component::{ComponentType, Lift, Linker, Lower};
+
+/// Metadata describing an embedded virtual filesystem mount inside a `.solid` bundle.
+#[derive(Debug, Clone, ComponentType, Lift, Lower)]
+#[component(record)]
+pub struct VfsMountInfo {
+    pub target: String,
+    pub readonly: bool,
+    #[component(name = "file-count")]
+    pub file_count: u32,
+    pub files: Vec<String>,
+}
+
+/// Complete inspection summary of a loaded `.solid` component or multi-VFS bundle.
+#[derive(Debug, Clone, ComponentType, Lift, Lower)]
+#[component(record)]
+pub struct SolidInspection {
+    pub name: String,
+    #[component(name = "is-bundle")]
+    pub is_bundle: bool,
+    pub entrypoints: Vec<String>,
+    pub modules: Vec<String>,
+    #[component(name = "manifest-toml")]
+    pub manifest_toml: Option<String>,
+    #[component(name = "vfs-mounts")]
+    pub vfs_mounts: Vec<VfsMountInfo>,
+    pub signed: bool,
+}
+
+/// Controls whether embedded VFS mounts inside a `.solid` bundle are exposed to its entrypoint.
+#[derive(Debug, Clone, Default)]
+pub enum EmbeddedVfsExposure {
+    /// Do NOT expose any VFS mounts contained in the `.solid` bundle.
+    #[default]
+    None,
+    /// Expose ALL VFS mounts declared in the bundle's `solid.toml`.
+    All,
+    /// Selectively expose ONLY the specified virtual target prefixes (e.g. `["/public"]`).
+    OnlyTargets(Vec<String>),
+}
+
+/// Permission & resource options when a supervisor executes a `LoadedSolid`.
+#[derive(Clone)]
+pub struct ExecuteSolidOptions {
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub net_policy: NetPolicy,
+    pub expose_embedded_vfs: EmbeddedVfsExposure,
+    pub extra_mounts: Vec<MountEntry>,
+    pub expose_child_modules: bool,
+    pub fuel: Option<u64>,
+    pub timeout: Option<Duration>,
+    pub max_memory_bytes: Option<usize>,
+    pub capture_stdio: bool,
+}
+
+impl Default for ExecuteSolidOptions {
+    fn default() -> Self {
+        Self {
+            args: Vec::new(),
+            env: Vec::new(),
+            net_policy: NetPolicy::Deny,
+            expose_embedded_vfs: EmbeddedVfsExposure::None,
+            extra_mounts: Vec::new(),
+            expose_child_modules: true,
+            fuel: None,
+            timeout: None,
+            max_memory_bytes: None,
+            capture_stdio: false,
+        }
+    }
+}
+
+/// A `.solid` file (either a single-component envelope or a multi-VFS bundle) loaded into memory
+/// by a supervisor for inspection and controlled execution.
+#[derive(Debug, Clone)]
+pub enum LoadedSolid {
+    Single(SolidArtifact),
+    Bundle(PackedBundle),
+}
+
+impl LoadedSolid {
+    /// Loads a `.solid` file from the host filesystem.
+    pub fn from_path(path: impl AsRef<Path>) -> Result<Self> {
+        let bytes = std::fs::read(path.as_ref())
+            .with_context(|| format!("failed to read '{}'", path.as_ref().display()))?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// Loads a `.solid` file from a supervisor's virtual `MountTable` filesystem.
+    pub async fn from_vfs(mount_table: &MountTable, virtual_path: &str) -> Result<Self> {
+        let (entry, rel) = mount_table
+            .resolve(virtual_path)
+            .map_err(|e| anyhow::anyhow!("vfs resolve failed for '{virtual_path}': {e}"))?;
+        let handle = entry
+            .fs
+            .open(&rel, OpenFlags::read_only())
+            .await
+            .map_err(|e| anyhow::anyhow!("vfs open failed for '{virtual_path}': {e}"))?;
+
+        let mut bytes = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let chunk = entry
+                .fs
+                .read(handle, offset, 64 * 1024)
+                .await
+                .map_err(|e| anyhow::anyhow!("vfs read failed for '{virtual_path}': {e}"))?;
+            if chunk.is_empty() {
+                break;
+            }
+            offset += chunk.len() as u64;
+            bytes.extend_from_slice(&chunk);
+        }
+        let _ = entry.fs.close(handle).await;
+        Self::from_bytes(&bytes)
+    }
+
+    /// Parses either a single-component `.solid` envelope or a multi-VFS `.solid` bundle.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if is_solid_bundle(bytes) {
+            let bundle = load_solid_bundle_bytes(bytes)?
+                .ok_or_else(|| anyhow::anyhow!("corrupt .solid bundle"))?;
+            return Ok(Self::Bundle(bundle));
+        }
+        if SolidArtifact::is_solid_envelope(bytes) {
+            let art = SolidArtifact::from_bytes(bytes)?;
+            return Ok(Self::Single(art));
+        }
+        bail!("file is neither a .solid artifact envelope nor a .solid bundle")
+    }
+
+    /// Returns the parsed `solid.toml` manifest if this is a `.solid` bundle.
+    pub fn manifest(&self) -> Option<&SolidManifest> {
+        match self {
+            Self::Single(_) => None,
+            Self::Bundle(b) => Some(&b.manifest),
+        }
+    }
+
+    /// Verifies the Ed25519 signature (if signed or if `verifying_key` / `[signing].public_key` requires it).
+    pub fn verify(&self, verifying_key: Option<&VerifyingKey>) -> Result<()> {
+        match self {
+            Self::Single(art) => {
+                if let Some(vk) = verifying_key {
+                    art.verify_signature(vk)
+                } else {
+                    Ok(())
+                }
+            }
+            Self::Bundle(bundle) => bundle.verify(verifying_key),
+        }
+    }
+
+    /// Lists all `.solid` module names contained in this bundle (or `[name]` for a single artifact).
+    pub fn module_names(&self) -> Vec<String> {
+        match self {
+            Self::Single(art) => vec![art.metadata.name.clone()],
+            Self::Bundle(b) => b.modules.keys().cloned().collect(),
+        }
+    }
+
+    /// Extracts and parses any bundled `.solid` sub-module by name as a `LoadedSolid`
+    /// (supports nested multi-VFS `.solid` bundles as well as single-component `.solid` files!).
+    pub fn sub_module(&self, name: &str) -> Result<LoadedSolid> {
+        match self {
+            Self::Single(art) if art.metadata.name == name => Ok(Self::Single(art.clone())),
+            Self::Single(_) => bail!("module '{name}' not found in single .solid artifact"),
+            Self::Bundle(b) => {
+                let raw = b
+                    .modules
+                    .get(name)
+                    .ok_or_else(|| anyhow::anyhow!("module '{name}' not found in .solid bundle"))?;
+                Self::from_bytes(raw)
+            }
+        }
+    }
+
+    /// Inspects entrypoints, `solid.toml` manifest, embedded VFS mounts, and signature metadata.
+    pub fn inspect(&self) -> Result<SolidInspection> {
+        match self {
+            Self::Single(art) => {
+                let entrypoints = list_component_exports(&art.component_bytes);
+                Ok(SolidInspection {
+                    name: art.metadata.name.clone(),
+                    is_bundle: false,
+                    entrypoints,
+                    modules: vec![art.metadata.name.clone()],
+                    manifest_toml: None,
+                    vfs_mounts: Vec::new(),
+                    signed: art.signature.is_some(),
+                })
+            }
+            Self::Bundle(bundle) => {
+                let entry_art = bundle.entry_artifact()?;
+                let entrypoints = list_component_exports(&entry_art.component_bytes);
+                let modules = bundle.modules.keys().cloned().collect();
+                let vfs_mounts = bundle
+                    .mounts
+                    .iter()
+                    .map(|m| VfsMountInfo {
+                        target: m.target.clone(),
+                        readonly: m.readonly,
+                        file_count: m.files.len() as u32,
+                        files: m.files.keys().cloned().collect(),
+                    })
+                    .collect();
+                Ok(SolidInspection {
+                    name: bundle.manifest.app.name.clone(),
+                    is_bundle: true,
+                    entrypoints,
+                    modules,
+                    manifest_toml: Some(bundle.manifest_raw.clone()),
+                    vfs_mounts,
+                    signed: bundle.footer.sig_flags == 1,
+                })
+            }
+        }
+    }
+
+    /// Spawns this loaded `.solid` artifact/bundle onto `supervisor` with explicit permission
+    /// and VFS-exposure controls (strictly subject to `supervisor.ceiling()` privilege attenuation).
+    pub fn spawn_on(
+        &self,
+        supervisor: &Supervisor,
+        opts: ExecuteSolidOptions,
+    ) -> Result<WorkerHandle> {
+        let (name, entry_bytes, mut mounts) = match self {
+            Self::Single(art) => (
+                art.metadata.name.clone(),
+                art.component_bytes.clone(),
+                Vec::new(),
+            ),
+            Self::Bundle(bundle) => {
+                // Verify bundle signature if `[signing].public_key` is declared in manifest.
+                bundle.verify(None)?;
+
+                if opts.expose_child_modules {
+                    for (mod_name, raw) in &bundle.modules {
+                        let comp_bytes = if SolidArtifact::is_solid_envelope(raw) {
+                            SolidArtifact::from_bytes(raw)?.component_bytes
+                        } else {
+                            SolidArtifact::build_from_bytes(raw, mod_name, None, None)?
+                                .component_bytes
+                        };
+                        supervisor.register_module_bytes(mod_name, &comp_bytes)?;
+                    }
+                }
+
+                let exposed_mounts = match &opts.expose_embedded_vfs {
+                    EmbeddedVfsExposure::None => Vec::new(),
+                    EmbeddedVfsExposure::All => bundle.build_mount_entries(),
+                    EmbeddedVfsExposure::OnlyTargets(allowed_targets) => {
+                        let normalized: Vec<String> = allowed_targets
+                            .iter()
+                            .map(|t| solid_core::vfs::normalize_mount_path(t))
+                            .collect();
+                        bundle
+                            .build_mount_entries()
+                            .into_iter()
+                            .filter(|m| normalized.iter().any(|t| t == &m.target))
+                            .collect()
+                    }
+                };
+
+                let entry_art = bundle.entry_artifact()?;
+                (
+                    bundle.manifest.app.name.clone(),
+                    entry_art.component_bytes,
+                    exposed_mounts,
+                )
+            }
+        };
+
+        mounts.extend(opts.extra_mounts);
+
+        let fs_policy = if mounts.is_empty() {
+            FsPolicy::Deny
+        } else {
+            FsPolicy::MountTable(mounts)
+        };
+
+        let mut guest_args = vec![name];
+        guest_args.extend(opts.args);
+
+        let mut spec = WorkerSpec::from_bytes(entry_bytes)
+            .with_args(guest_args)
+            .with_env(opts.env)
+            .with_fs_policy(fs_policy)
+            .with_net_policy(opts.net_policy)
+            .with_capture_stdio(opts.capture_stdio);
+
+        if let Some(f) = opts.fuel {
+            spec = spec.with_fuel(f);
+        }
+        if let Some(t) = opts.timeout {
+            spec = spec.with_timeout(t);
+        }
+        if let Some(m) = opts.max_memory_bytes {
+            spec = spec.with_max_memory_bytes(m);
+        }
+
+        Ok(supervisor.spawn(spec)?)
+    }
+
+    /// Runs this loaded `.solid` artifact/bundle to completion on `supervisor`.
+    pub async fn run_on(
+        &self,
+        supervisor: &Supervisor,
+        opts: ExecuteSolidOptions,
+    ) -> Result<ExecutionReport> {
+        let handle = self.spawn_on(supervisor, opts)?;
+        Ok(handle.wait().await)
+    }
+}
+
+fn list_component_exports(component_bytes: &[u8]) -> Vec<String> {
+    let mut exports = Vec::new();
+    for payload in Parser::new(0).parse_all(component_bytes) {
+        if let Ok(Payload::ComponentExportSection(reader)) = payload {
+            for exp in reader.into_iter().flatten() {
+                exports.push(exp.name.0.to_string());
+            }
+        }
+    }
+    exports
+}
+
+/// WIT record matching `solid:supervisor/loader.execute-solid-options`.
+#[derive(Debug, Clone, ComponentType, Lift, Lower)]
+#[component(record)]
+pub struct WitExecuteSolidOptions {
+    pub args: Vec<String>,
+    pub fuel: Option<u64>,
+    #[component(name = "timeout-ms")]
+    pub timeout_ms: Option<u64>,
+    #[component(name = "max-memory-bytes")]
+    pub max_memory_bytes: Option<u64>,
+    #[component(name = "allow-network")]
+    pub allow_network: bool,
+    #[component(name = "expose-embedded-vfs")]
+    pub expose_embedded_vfs: bool,
+    #[component(name = "expose-vfs-targets")]
+    pub expose_vfs_targets: Option<Vec<String>>,
+}
+
+struct LoadedRegistry {
+    next_id: AtomicU64,
+    items: Mutex<HashMap<u64, LoadedSolid>>,
+}
+
+impl Default for LoadedRegistry {
+    fn default() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            items: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+/// `HostExtension` wiring `solid:supervisor/loader@0.1.0` so Wasm supervisor components can
+/// load `.solid` files from their own filesystem (VFS or host), inspect entrypoints/manifest/VFS,
+/// and execute them with attenuated permissions and optional embedded VFS exposure!
+#[derive(Clone, Default)]
+pub struct SolidLoaderExtension {
+    loaded: Arc<LoadedRegistry>,
+}
+
+impl SolidLoaderExtension {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl HostExtension for SolidLoaderExtension {
+    fn add_to_linker(&self, linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
+        let mut inst = linker.instance("solid:supervisor/loader@0.1.0")?;
+
+        // load-solid(path: string) -> result<u64, string>
+        let reg = self.loaded.clone();
+        inst.func_wrap_async("load-solid", move |store, (path,): (String,)| {
+            let reg = reg.clone();
+            Box::new(async move {
+                let loaded = if let Some(mt) = store.data().mount_table.clone() {
+                    LoadedSolid::from_vfs(&mt, &path).await
+                } else {
+                    // Only allow host FS read when supervisor ceiling permits host FS.
+                    let host_allowed = store
+                        .data()
+                        .supervisor
+                        .as_ref()
+                        .map(|s| s.ceiling().allow_host_fs)
+                        .unwrap_or(false);
+                    if !host_allowed {
+                        return Ok((Err(
+                            "supervisor has no filesystem access to load .solid file".to_string()
+                        ),));
+                    }
+                    LoadedSolid::from_path(&path)
+                };
+
+                match loaded {
+                    Ok(solid) => {
+                        let id = reg.next_id.fetch_add(1, Ordering::Relaxed);
+                        reg.items.lock().unwrap().insert(id, solid);
+                        Ok((Ok(id),))
+                    }
+                    Err(e) => Ok((Err(e.to_string()),)),
+                }
+            })
+        })?;
+
+        // inspect-solid(solid-id: u64) -> result<solid-inspection, string>
+        let reg = self.loaded.clone();
+        inst.func_wrap(
+            "inspect-solid",
+            move |_store, (solid_id,): (u64,)| -> wasmtime::Result<(Result<SolidInspection, String>,)> {
+                let guard = reg.items.lock().unwrap();
+                let Some(solid) = guard.get(&solid_id) else {
+                    return Ok((Err(format!("loaded solid handle {solid_id} not found")),));
+                };
+                Ok((solid.inspect().map_err(|e| e.to_string()),))
+            },
+        )?;
+
+        // execute-solid(solid-id: u64, opts: execute-solid-options) -> result<u64, string>
+        let reg = self.loaded.clone();
+        inst.func_wrap(
+            "execute-solid",
+            move |store,
+                  (solid_id, wit_opts): (u64, WitExecuteSolidOptions)|
+                  -> wasmtime::Result<(Result<u64, String>,)> {
+                let Some(sup) = store.data().supervisor.clone() else {
+                    return Ok((Err("supervisor context unavailable".to_string()),));
+                };
+                let solid = {
+                    let guard = reg.items.lock().unwrap();
+                    match guard.get(&solid_id) {
+                        Some(s) => s.clone(),
+                        None => {
+                            return Ok((Err(format!("loaded solid handle {solid_id} not found")),));
+                        }
+                    }
+                };
+
+                let expose_embedded_vfs = if let Some(targets) = wit_opts.expose_vfs_targets {
+                    EmbeddedVfsExposure::OnlyTargets(targets)
+                } else if wit_opts.expose_embedded_vfs {
+                    EmbeddedVfsExposure::All
+                } else {
+                    EmbeddedVfsExposure::None
+                };
+
+                let net_policy = if wit_opts.allow_network {
+                    NetPolicy::InheritRaw
+                } else {
+                    NetPolicy::Deny
+                };
+
+                let opts = ExecuteSolidOptions {
+                    args: wit_opts.args,
+                    env: Vec::new(),
+                    net_policy,
+                    expose_embedded_vfs,
+                    extra_mounts: Vec::new(),
+                    expose_child_modules: true,
+                    fuel: wit_opts.fuel,
+                    timeout: wit_opts.timeout_ms.map(Duration::from_millis),
+                    max_memory_bytes: wit_opts.max_memory_bytes.map(|b| b as usize),
+                    capture_stdio: false,
+                };
+
+                match solid.spawn_on(&sup, opts) {
+                    Ok(handle) => Ok((Ok(handle.id()),)),
+                    Err(e) => Ok((Err(e.to_string()),)),
+                }
+            },
+        )?;
+
+        Ok(())
+    }
+}

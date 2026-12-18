@@ -1,0 +1,8 @@
+[app]
+name = "solid-tunnel-worker"
+entry = "tunnel.solid"
+mode = "cli"
+
+[metering]
+fuel_default = 20_000_000
+epoch_interval_ms = 10

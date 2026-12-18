@@ -1,0 +1,1 @@
+{"upstream":"http://api.solid.internal","allow_paths":["/v1/status","/v1/health","/v1/echo"],"strip_headers":["authorization","cookie"]}

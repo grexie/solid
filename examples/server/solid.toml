@@ -1,0 +1,14 @@
+[app]
+name = "solid-api-server"
+entry = "server.solid"
+mode = "cli"
+http_bind = "0.0.0.0:8080"
+
+[metering]
+fuel_default = 25_000_000
+epoch_interval_ms = 10
+
+[embed]
+mounts = [
+  { source = "data/", target = "/data", readonly = true },
+]

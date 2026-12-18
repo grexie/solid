@@ -1,0 +1,16 @@
+# Solid — Portable WASI Preview 2 Runtime & Packaging Toolchain
+
+> Solid is a pure-Rust, composable WASI Preview 2 (wasip2) runtime and self-packaging toolchain (`solid build`, `solid run`, `solid pkg`) supporting local CLI, multi-tenant sandboxed metered hosting, and single-binary packaged Desktop/Mobile/DOM apps.
+
+## Primary Agent Resources
+- [Agent Skill (SKILL.md)](/skill/SKILL.md): Complete agent guide covering architecture, CLI, `solid.toml`, Rust embedding APIs, security rules, and recipes.
+
+## WIT Interface Specifications
+- [solid:supervisor/control](/wit/supervisor.wit): Managed worker spawning, intervals, dynamic fuel/deadlines, cancellation, and IPC.
+- [solid:crypto/primitives](/wit/crypto.wit): SHA-256/512, Keccak-256, BLAKE3, Ed25519, secp256k1 verify/recover, host-managed signing with fuel metering.
+- [solid:ml/inference](/wit/ml.wit): Secured ONNX inference with SHA-256 model registry and `MlPolicy::AllowModels`.
+- [solid:ui/widgets](/wit/ui.wit): Portable declarative UI across CLI, Desktop (AppKit/Win32/GTK4), Mobile (iOS/Android), and Portable DOM (`DomBackend`).
+
+## Live Metered Sandbox API
+- `GET /api/playground/limits`: Inspect active sandbox fuel, timeout, memory, concurrency, and rate limits.
+- `POST /api/playground/run`: Execute an allow-listed embedded `.solid` example in an isolated ephemeral sandbox (`CapabilityCeiling::sandboxed()`, zero host FS, zero raw sockets).

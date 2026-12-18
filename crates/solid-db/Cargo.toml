@@ -1,0 +1,18 @@
+[package]
+name = "solid-db"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+solid-core.workspace = true
+wasmtime.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite = { version = "0.34", features = ["bundled"] }
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

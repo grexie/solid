@@ -1,0 +1,8 @@
+[app]
+name = "solid-http-client"
+entry = "client.solid"
+mode = "cli"
+
+[metering]
+fuel_default = 25_000_000
+epoch_interval_ms = 10

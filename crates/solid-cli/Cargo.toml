@@ -1,0 +1,42 @@
+[package]
+name = "solid-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "solid"
+path = "src/main.rs"
+
+[features]
+default = ["crypto", "db", "ml", "gui"]
+crypto = ["dep:solid-crypto"]
+db = ["dep:solid-db"]
+onnx = ["dep:solid-onnx", "solid-onnx/onnx"]
+ml = ["dep:solid-onnx"]
+gui = ["dep:solid-ui", "solid-ui/gui"]
+
+[dependencies]
+solid-core.workspace = true
+solid-pkg.workspace = true
+solid-crypto = { workspace = true, optional = true }
+solid-db = { workspace = true, optional = true }
+solid-onnx = { workspace = true, optional = true }
+solid-ui = { workspace = true, optional = true }
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasmtime.workspace = true
+wasmtime-wasi-http.workspace = true

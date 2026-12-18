@@ -1,0 +1,8 @@
+[app]
+name = "solid-ml-filter"
+entry = "classifier.solid"
+mode = "cli"
+
+[metering]
+fuel_default = 10_000_000
+epoch_interval_ms = 10
