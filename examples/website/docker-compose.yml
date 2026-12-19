@@ -1,0 +1,48 @@
+services:
+  website:
+    image: ${SOLID_WEBSITE_IMAGE:-ghcr.io/grexie/solid-website:latest}
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      PORT: "8080"
+      RUST_LOG: "warn"
+      TOKIO_WORKER_THREADS: "2"
+    networks:
+      - traefik
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+      update_config:
+        order: stop-first
+        parallelism: 1
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M
+        reservations:
+          memory: 64M
+      labels:
+        - "traefik.enable=true"
+        - "traefik.constraint-label=traefik"
+        - "traefik.docker.network=traefik"
+        - "traefik.http.routers.solid-website-http.entrypoints=http"
+        - "traefik.http.routers.solid-website-http.rule=Host(`${SOLID_HOST:-solid.grexie.com}`)"
+        - "traefik.http.routers.solid-website-http.middlewares=solid-https-redirect"
+        - "traefik.http.routers.solid-website-http.service=solid-website"
+        - "traefik.http.middlewares.solid-https-redirect.redirectscheme.scheme=https"
+        - "traefik.http.middlewares.solid-https-redirect.redirectscheme.permanent=true"
+        - "traefik.http.routers.solid-website-https.entrypoints=https"
+        - "traefik.http.routers.solid-website-https.rule=Host(`${SOLID_HOST:-solid.grexie.com}`)"
+        - "traefik.http.routers.solid-website-https.service=solid-website"
+        - "traefik.http.routers.solid-website-https.tls=true"
+        - "traefik.http.routers.solid-website-https.tls.certresolver=le"
+        - "traefik.http.services.solid-website.loadbalancer.server.port=8080"
+
+networks:
+  traefik:
+    external: true

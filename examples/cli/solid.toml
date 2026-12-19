@@ -1,0 +1,13 @@
+[app]
+name = "solid-cli-demo"
+entry = "app.solid"
+mode = "cli"
+
+[metering]
+fuel_default = 25_000_000
+epoch_interval_ms = 10
+
+[embed]
+mounts = [
+  { source = "assets/", target = "/public", readonly = true },
+]

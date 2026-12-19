@@ -1,0 +1,200 @@
+use crate::chain::{validate_chain_wasm, ChainConfig};
+use crate::error::{SolidError, SolidResult};
+use crate::metering::MeteringConfig;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use wasmtime::component::Component;
+use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig};
+
+/// Shared Wasmtime engine with optional deterministic fuel metering and epoch interruption.
+#[derive(Clone)]
+pub struct SolidEngine {
+    engine: Engine,
+    metering: MeteringConfig,
+    chain_config: Option<ChainConfig>,
+    current_epoch: Arc<AtomicU64>,
+    _ticker_guard: Option<Arc<EpochTickerGuard>>,
+}
+
+struct EpochTickerGuard {
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for EpochTickerGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl SolidEngine {
+    pub fn new(metering: MeteringConfig) -> SolidResult<Self> {
+        let mut config = Config::new();
+        config.wasm_component_model(true);
+
+        if metering.fuel.is_some() {
+            config.consume_fuel(true);
+        }
+        if metering.epoch_interval.is_some() {
+            config.epoch_interruption(true);
+        }
+
+        let engine = Engine::new(&config).map_err(|e| SolidError::EngineConfig(e.to_string()))?;
+        let current_epoch = Arc::new(AtomicU64::new(0));
+
+        let ticker_guard = if let Some(interval) = metering.epoch_interval {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_clone = stop.clone();
+            let engine_clone = engine.clone();
+            let epoch_counter = current_epoch.clone();
+
+            // Always run the epoch ticker on its own dedicated OS thread so that even
+            // in single-vCPU containers (e.g. Docker `cpus: "1.0"`), a CPU-bound Wasm loop
+            // running on Tokio worker threads can never starve epoch increments!
+            std::thread::Builder::new()
+                .name("solid-epoch-ticker".to_string())
+                .spawn(move || {
+                    while !stop_clone.load(Ordering::Relaxed) {
+                        std::thread::sleep(interval);
+                        engine_clone.increment_epoch();
+                        epoch_counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+                .map_err(|e| SolidError::EngineConfig(e.to_string()))?;
+
+            Some(Arc::new(EpochTickerGuard { stop }))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            engine,
+            metering,
+            chain_config: None,
+            current_epoch,
+            _ticker_guard: ticker_guard,
+        })
+    }
+
+    /// Creates a deterministic Chain Mode engine configured for consensus-critical smart contracts.
+    ///
+    /// Enforces:
+    /// - `consume_fuel(true)` for exact instruction-level gas metering
+    /// - `epoch_interruption(false)` (no wall-clock non-determinism)
+    /// - `memory_init_cow(false)` (deterministic instantiation fuel across platforms)
+    /// - `cranelift_nan_canonicalization(true)` (defense-in-depth alongside integer-only gate)
+    /// - Pinned WebAssembly proposal flags (`wasm_threads(false)`, `wasm_relaxed_simd(false)`, `wasm_simd(false)`)
+    /// - Optional Wasmtime pooling allocator for parallel zero-JIT `.cwasm` execution
+    pub fn new_chain_mode(chain_config: ChainConfig) -> SolidResult<Self> {
+        let mut config = Config::new();
+        config.wasm_component_model(true);
+        config.consume_fuel(true);
+        config.epoch_interruption(false);
+        config.memory_init_cow(false);
+        config.cranelift_nan_canonicalization(true);
+        config.max_wasm_stack(chain_config.max_wasm_stack);
+
+        // Pin exact Wasm proposal feature flags for cross-architecture consensus determinism.
+        config.wasm_threads(false);
+        config.wasm_relaxed_simd(false);
+        config.wasm_simd(false);
+        config.wasm_multi_value(true);
+        config.wasm_bulk_memory(true);
+        config.wasm_reference_types(true);
+
+        if let Some(pool) = &chain_config.pooling {
+            let mut pooling_cfg = PoolingAllocationConfig::default();
+            pooling_cfg.total_component_instances(pool.total_component_instances);
+            pooling_cfg.total_core_instances(pool.total_core_instances);
+            pooling_cfg.total_memories(pool.total_memories);
+            pooling_cfg.max_memory_size(pool.max_memory_size);
+            pooling_cfg.total_tables(pool.total_tables);
+            pooling_cfg.table_elements(pool.table_elements);
+            pooling_cfg.total_stacks(pool.total_stacks);
+            config.allocation_strategy(InstanceAllocationStrategy::Pooling(pooling_cfg));
+        }
+
+        let engine = Engine::new(&config).map_err(|e| SolidError::EngineConfig(e.to_string()))?;
+        let metering = MeteringConfig {
+            fuel: Some(chain_config.default_fuel),
+            epoch_interval: None,
+            max_memory_bytes: Some(chain_config.max_memory_bytes),
+        };
+
+        Ok(Self {
+            engine,
+            metering,
+            chain_config: Some(chain_config),
+            current_epoch: Arc::new(AtomicU64::new(0)),
+            _ticker_guard: None,
+        })
+    }
+
+    pub fn chain_config(&self) -> Option<&ChainConfig> {
+        self.chain_config.as_ref()
+    }
+
+    /// Validates raw Wasm/component bytes against this engine's `ChainConfig` (or default `ChainConfig`).
+    pub fn validate_chain_component(&self, wasm_bytes: &[u8]) -> SolidResult<()> {
+        if let Some(cfg) = &self.chain_config {
+            validate_chain_wasm(wasm_bytes, cfg)
+        } else {
+            validate_chain_wasm(wasm_bytes, &ChainConfig::default())
+        }
+    }
+
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    pub fn metering(&self) -> &MeteringConfig {
+        &self.metering
+    }
+
+    pub fn current_epoch(&self) -> u64 {
+        self.current_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Converts a wall-clock timeout duration into a target epoch number.
+    pub fn deadline_epoch_for(&self, timeout: Duration) -> Option<u64> {
+        let interval = self.metering.epoch_interval?;
+        let nanos = interval.as_nanos().max(1);
+        let ticks = ((timeout.as_nanos() + nanos - 1) / nanos).max(1) as u64;
+        Some(self.current_epoch().saturating_add(ticks))
+    }
+
+    /// Compiles portable `wasip2` component bytes into a `Component`.
+    ///
+    /// When the engine is in Chain Mode (`SolidEngine::new_chain_mode`), this automatically
+    /// runs the deterministic integer-only & bounded-memory validation gate before compiling.
+    pub fn compile_component(&self, wasm_bytes: &[u8]) -> SolidResult<Component> {
+        if let Some(cfg) = &self.chain_config {
+            validate_chain_wasm(wasm_bytes, cfg)?;
+        }
+        Component::new(&self.engine, wasm_bytes)
+            .map_err(|e| SolidError::Compile(e.to_string()))
+    }
+
+    /// Explicitly validates `wasm_bytes` against `ChainConfig` and compiles into a `Component`.
+    pub fn compile_chain_component(&self, wasm_bytes: &[u8]) -> SolidResult<Component> {
+        self.validate_chain_component(wasm_bytes)?;
+        Component::new(&self.engine, wasm_bytes)
+            .map_err(|e| SolidError::Compile(e.to_string()))
+    }
+
+    /// Serializes a compiled component into a target-specific `.cwasm` slice for fast cold starts.
+    pub fn serialize_component(&self, component: &Component) -> SolidResult<Vec<u8>> {
+        component
+            .serialize()
+            .map_err(|e| SolidError::Compile(e.to_string()))
+    }
+
+    /// Deserializes a precompiled `.cwasm` slice produced by this engine.
+    ///
+    /// # Safety
+    /// Caller must ensure `cwasm_bytes` is a valid, trusted precompiled artifact (e.g. verified via signature).
+    pub unsafe fn deserialize_component(&self, cwasm_bytes: &[u8]) -> SolidResult<Component> {
+        Component::deserialize(&self.engine, cwasm_bytes)
+            .map_err(|e| SolidError::Compile(e.to_string()))
+    }
+}

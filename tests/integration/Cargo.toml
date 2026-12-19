@@ -1,0 +1,24 @@
+[package]
+name = "solid-integration-tests"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dev-dependencies]
+solid-core.workspace = true
+solid-pkg.workspace = true
+solid-crypto.workspace = true
+solid-db.workspace = true
+solid-onnx.workspace = true
+solid-ui.workspace = true
+wasmtime.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+http.workspace = true
+anyhow.workspace = true
+sha2.workspace = true
+hex.workspace = true
+ed25519-dalek.workspace = true
+k256.workspace = true
+wat.workspace = true

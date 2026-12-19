@@ -1,0 +1,22 @@
+[package]
+name = "solid-onnx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+onnx = ["dep:ort"]
+
+[dependencies]
+solid-core.workspace = true
+wasmtime.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+sha2.workspace = true
+hex.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+ort = { workspace = true, optional = true }

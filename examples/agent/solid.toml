@@ -1,0 +1,18 @@
+[app]
+name = "solid-agent-supervisor"
+entry = "supervisor.solid"
+mode = "cli"
+
+[metering]
+fuel_default = 50_000_000
+epoch_interval_ms = 10
+max_memory_bytes = 16_777_216
+
+[embed]
+modules = [
+  "workers/planner.solid",
+  "workers/evaluator.solid",
+]
+mounts = [
+  { source = "prompts/", target = "/prompts", readonly = true },
+]

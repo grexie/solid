@@ -1,0 +1,5 @@
+target/
+dist/
+.git/
+**/*.solid
+!examples/website/workers/*.wat

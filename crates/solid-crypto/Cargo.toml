@@ -1,0 +1,18 @@
+[package]
+name = "solid-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+solid-core.workspace = true
+wasmtime.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+k256.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

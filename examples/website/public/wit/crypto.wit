@@ -1,0 +1,46 @@
+package solid:crypto@0.1.0;
+
+interface primitives {
+    /// Compute SHA-256 digest (32 bytes).
+    sha256: func(data: list<u8>) -> list<u8>;
+
+    /// Compute SHA-512 digest (64 bytes).
+    sha512: func(data: list<u8>) -> list<u8>;
+
+    /// Compute Keccak-256 digest (32 bytes).
+    keccak256: func(data: list<u8>) -> list<u8>;
+
+    /// Compute BLAKE3 digest (32 bytes).
+    blake3: func(data: list<u8>) -> list<u8>;
+
+    /// Verify an Ed25519 signature (32-byte public key, 64-byte signature).
+    ed25519-verify: func(
+        public-key: list<u8>,
+        message: list<u8>,
+        signature: list<u8>,
+    ) -> result<bool, string>;
+
+    /// Verify a secp256k1 (ECDSA k256) signature over a 32-byte message hash.
+    /// Public key may be 33-byte compressed or 65-byte uncompressed SEC1.
+    /// Signature is 64-byte compact (r || s).
+    secp256k1-verify: func(
+        public-key: list<u8>,
+        message-hash: list<u8>,
+        signature: list<u8>,
+    ) -> result<bool, string>;
+
+    /// Recover the 65-byte uncompressed secp256k1 public key from a 32-byte
+    /// message hash, 64-byte compact signature, and recovery ID (0..3).
+    secp256k1-recover: func(
+        message-hash: list<u8>,
+        signature: list<u8>,
+        recovery-id: u8,
+    ) -> result<list<u8>, string>;
+
+    /// Sign a payload using a host-managed key handle (private key never leaves host memory).
+    sign: func(key-id: string, payload: list<u8>) -> result<list<u8>, string>;
+}
+
+world crypto-host {
+    import primitives;
+}
