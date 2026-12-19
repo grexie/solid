@@ -7,8 +7,9 @@
 use crate::error::{SolidError, SolidResult};
 use serde::{Deserialize, Serialize};
 use wasmparser::{
-    BlockType, ComponentType, ComponentValType, CompositeInnerType, Operator, Parser, Payload,
-    PrimitiveValType, ValType,
+    BlockType, ComponentType, ComponentValType, CompositeInnerType, ConstExpr, DataKind,
+    ElementItems, ElementKind, MemoryType, Operator, Parser, Payload, PrimitiveValType, TableType,
+    TypeRef, ValType,
 };
 
 /// Wasmtime pooling allocator settings for sub-millisecond cold starts and
@@ -162,72 +163,224 @@ fn check_component_val_type(ty: &ComponentValType, integer_only: bool) -> SolidR
     Ok(())
 }
 
-/// Returns `Some(reason)` if `op` is a floating-point, SIMD/relaxed-SIMD, or thread/atomic instruction.
-fn forbidden_operator_reason(op: &Operator<'_>) -> Option<&'static str> {
-    // Check block result types first.
+/// Strict allow-list of deterministic integer-only WebAssembly operators permitted in Chain Mode.
+///
+/// Any floating-point, SIMD, relaxed-SIMD, threads/atomic, exception-handling, GC, tail-call,
+/// or unknown future operator is rejected by default.
+fn validate_integer_operator(op: &Operator<'_>) -> SolidResult<()> {
     match op {
+        // Control flow (must have integer or empty block type)
+        Operator::Unreachable
+        | Operator::Nop
+        | Operator::Else
+        | Operator::End
+        | Operator::Br { .. }
+        | Operator::BrIf { .. }
+        | Operator::BrTable { .. }
+        | Operator::Return
+        | Operator::Call { .. }
+        | Operator::CallIndirect { .. }
+        | Operator::Drop
+        | Operator::Select => Ok(()),
+
         Operator::Block { blockty }
         | Operator::Loop { blockty }
-        | Operator::If { blockty }
-        | Operator::Try { blockty }
-        | Operator::TryTable {
-            try_table: wasmparser::TryTable { ty: blockty, .. },
-        } => {
-            if let BlockType::Type(ty) = blockty {
-                match ty {
-                    ValType::F32 => return Some("floating-point block type f32"),
-                    ValType::F64 => return Some("floating-point block type f64"),
-                    ValType::V128 => return Some("SIMD block type v128"),
-                    _ => {}
-                }
-            }
-        }
-        Operator::TypedSelect { ty } => match ty {
-            ValType::F32 => return Some("floating-point typed select f32"),
-            ValType::F64 => return Some("floating-point typed select f64"),
-            ValType::V128 => return Some("SIMD typed select v128"),
-            _ => {}
+        | Operator::If { blockty } => match blockty {
+            BlockType::Empty | BlockType::FuncType(_) => Ok(()),
+            BlockType::Type(vt) => check_val_type(*vt, "block type", true),
         },
-        _ => {}
+
+        Operator::TypedSelect { ty } => check_val_type(*ty, "typed select", true),
+
+        // Locals, globals, tables
+        Operator::LocalGet { .. }
+        | Operator::LocalSet { .. }
+        | Operator::LocalTee { .. }
+        | Operator::GlobalGet { .. }
+        | Operator::GlobalSet { .. }
+        | Operator::TableGet { .. }
+        | Operator::TableSet { .. }
+        | Operator::TableSize { .. }
+        | Operator::TableGrow { .. }
+        | Operator::TableFill { .. }
+        | Operator::TableCopy { .. }
+        | Operator::TableInit { .. }
+        | Operator::ElemDrop { .. }
+        | Operator::RefNull { .. }
+        | Operator::RefIsNull
+        | Operator::RefFunc { .. } => Ok(()),
+
+        // Integer memory load/store & bulk memory
+        Operator::I32Load { .. }
+        | Operator::I64Load { .. }
+        | Operator::I32Load8S { .. }
+        | Operator::I32Load8U { .. }
+        | Operator::I32Load16S { .. }
+        | Operator::I32Load16U { .. }
+        | Operator::I64Load8S { .. }
+        | Operator::I64Load8U { .. }
+        | Operator::I64Load16S { .. }
+        | Operator::I64Load16U { .. }
+        | Operator::I64Load32S { .. }
+        | Operator::I64Load32U { .. }
+        | Operator::I32Store { .. }
+        | Operator::I64Store { .. }
+        | Operator::I32Store8 { .. }
+        | Operator::I32Store16 { .. }
+        | Operator::I64Store8 { .. }
+        | Operator::I64Store16 { .. }
+        | Operator::I64Store32 { .. }
+        | Operator::MemorySize { .. }
+        | Operator::MemoryGrow { .. }
+        | Operator::MemoryInit { .. }
+        | Operator::DataDrop { .. }
+        | Operator::MemoryCopy { .. }
+        | Operator::MemoryFill { .. } => Ok(()),
+
+        // Integer constants, comparisons, arithmetic, bitwise, shifts, conversions & sign extensions
+        Operator::I32Const { .. }
+        | Operator::I64Const { .. }
+        | Operator::I32Eqz
+        | Operator::I32Eq
+        | Operator::I32Ne
+        | Operator::I32LtS
+        | Operator::I32LtU
+        | Operator::I32GtS
+        | Operator::I32GtU
+        | Operator::I32LeS
+        | Operator::I32LeU
+        | Operator::I32GeS
+        | Operator::I32GeU
+        | Operator::I64Eqz
+        | Operator::I64Eq
+        | Operator::I64Ne
+        | Operator::I64LtS
+        | Operator::I64LtU
+        | Operator::I64GtS
+        | Operator::I64GtU
+        | Operator::I64LeS
+        | Operator::I64LeU
+        | Operator::I64GeS
+        | Operator::I64GeU
+        | Operator::I32Clz
+        | Operator::I32Ctz
+        | Operator::I32Popcnt
+        | Operator::I32Add
+        | Operator::I32Sub
+        | Operator::I32Mul
+        | Operator::I32DivS
+        | Operator::I32DivU
+        | Operator::I32RemS
+        | Operator::I32RemU
+        | Operator::I32And
+        | Operator::I32Or
+        | Operator::I32Xor
+        | Operator::I32Shl
+        | Operator::I32ShrS
+        | Operator::I32ShrU
+        | Operator::I32Rotl
+        | Operator::I32Rotr
+        | Operator::I64Clz
+        | Operator::I64Ctz
+        | Operator::I64Popcnt
+        | Operator::I64Add
+        | Operator::I64Sub
+        | Operator::I64Mul
+        | Operator::I64DivS
+        | Operator::I64DivU
+        | Operator::I64RemS
+        | Operator::I64RemU
+        | Operator::I64And
+        | Operator::I64Or
+        | Operator::I64Xor
+        | Operator::I64Shl
+        | Operator::I64ShrS
+        | Operator::I64ShrU
+        | Operator::I64Rotl
+        | Operator::I64Rotr
+        | Operator::I32WrapI64
+        | Operator::I64ExtendI32S
+        | Operator::I64ExtendI32U
+        | Operator::I32Extend8S
+        | Operator::I32Extend16S
+        | Operator::I64Extend8S
+        | Operator::I64Extend16S
+        | Operator::I64Extend32S => Ok(()),
+
+        other => Err(SolidError::ChainValidation(format!(
+            "operator `{other:?}` is not in the deterministic integer-only allow-list"
+        ))),
     }
+}
 
-    // Use the exact canonical variant name from `wasmparser::Operator` to guarantee
-    // complete coverage across all float, SIMD, relaxed-SIMD, and atomic/thread opcodes.
-    let dbg = format!("{op:?}");
-    let variant = dbg.split([' ', '{', '(']).next().unwrap_or("");
-
-    // Floating-point instructions and float <-> int conversions / reinterpretations.
-    if variant.starts_with("F32")
-        || variant.starts_with("F64")
-        || variant.contains("TruncF32")
-        || variant.contains("TruncF64")
-        || variant.contains("TruncSatF32")
-        || variant.contains("TruncSatF64")
-        || variant.contains("ReinterpretF32")
-        || variant.contains("ReinterpretF64")
-    {
-        return Some("floating-point opcode");
+fn validate_const_expr(expr: &ConstExpr<'_>, context: &str) -> SolidResult<()> {
+    let mut ops = expr.get_operators_reader();
+    while !ops.eof() {
+        let op = ops.read().map_err(|e| {
+            SolidError::ChainValidation(format!("{context} init expr error: {e}"))
+        })?;
+        validate_integer_operator(&op)?;
     }
+    Ok(())
+}
 
-    // SIMD & relaxed SIMD instructions.
-    if variant.starts_with("V128")
-        || variant.starts_with("I8x16")
-        || variant.starts_with("I16x8")
-        || variant.starts_with("I32x4")
-        || variant.starts_with("I64x2")
-        || variant.starts_with("F32x4")
-        || variant.starts_with("F64x2")
-        || variant.contains("Relaxed")
-    {
-        return Some("SIMD / relaxed_simd opcode");
+fn validate_memory_type(mem: &MemoryType, config: &ChainConfig, context: &str) -> SolidResult<()> {
+    const WASM_PAGE_SIZE: u64 = 65_536;
+    if mem.shared {
+        return Err(SolidError::ChainValidation(format!(
+            "shared memory (wasm threads) is forbidden in chain mode ({context})"
+        )));
     }
-
-    // Threads & atomics instructions.
-    if variant.contains("Atomic") || variant == "MemoryAtomicNotify" || variant.starts_with("MemoryAtomic") {
-        return Some("threads / atomic opcode");
+    if mem.memory64 {
+        return Err(SolidError::ChainValidation(format!(
+            "memory64 is forbidden in chain mode ({context})"
+        )));
     }
+    let initial_bytes = mem.initial.saturating_mul(WASM_PAGE_SIZE);
+    if initial_bytes > config.max_memory_bytes as u64 {
+        return Err(SolidError::ChainValidation(format!(
+            "initial memory {} bytes exceeds max_memory_bytes {} ({context})",
+            initial_bytes, config.max_memory_bytes
+        )));
+    }
+    if config.require_bounded_memory {
+        let max_pages = mem.maximum.ok_or_else(|| {
+            SolidError::ChainValidation(format!(
+                "unbounded linear memory (missing maximum) is forbidden in chain mode ({context})"
+            ))
+        })?;
+        let max_bytes = max_pages.saturating_mul(WASM_PAGE_SIZE);
+        if max_bytes > config.max_memory_bytes as u64 {
+            return Err(SolidError::ChainValidation(format!(
+                "maximum memory {} bytes exceeds max_memory_bytes {} ({context})",
+                max_bytes, config.max_memory_bytes
+            )));
+        }
+    }
+    Ok(())
+}
 
-    None
+fn validate_table_type(table: &TableType, config: &ChainConfig, context: &str) -> SolidResult<()> {
+    if table.initial > config.max_table_elements as u64 {
+        return Err(SolidError::ChainValidation(format!(
+            "initial table size {} exceeds max_table_elements {} ({context})",
+            table.initial, config.max_table_elements
+        )));
+    }
+    if config.require_bounded_memory {
+        let max_elems = table.maximum.ok_or_else(|| {
+            SolidError::ChainValidation(format!(
+                "unbounded table (missing maximum) is forbidden in chain mode ({context})"
+            ))
+        })?;
+        if max_elems > config.max_table_elements as u64 {
+            return Err(SolidError::ChainValidation(format!(
+                "maximum table size {} exceeds max_table_elements {} ({context})",
+                max_elems, config.max_table_elements
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Validates a core WebAssembly module or WASI Preview 2 Component against `ChainConfig`.
@@ -246,7 +399,6 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
         )));
     }
 
-    const WASM_PAGE_SIZE: u64 = 65_536;
     let parser = Parser::new(0);
 
     for payload in parser.parse_all(bytes) {
@@ -283,23 +435,38 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                     }
                 }
             }
+            Payload::ImportSection(reader) => {
+                for import in reader {
+                    let import = import
+                        .map_err(|e| SolidError::ChainValidation(format!("import section error: {e}")))?;
+                    match import.ty {
+                        TypeRef::Memory(mem) => {
+                            validate_memory_type(&mem, config, "imported memory")?;
+                        }
+                        TypeRef::Table(table) => {
+                            validate_table_type(&table, config, "imported table")?;
+                        }
+                        TypeRef::Global(g) => {
+                            check_val_type(g.content_type, "imported global", config.integer_only)?;
+                        }
+                        TypeRef::Tag(_) => {
+                            if config.integer_only {
+                                return Err(SolidError::ChainValidation(
+                                    "imported exception tag is forbidden in chain mode".to_string(),
+                                ));
+                            }
+                        }
+                        TypeRef::Func(_) => {}
+                    }
+                }
+            }
             Payload::GlobalSection(reader) => {
                 for global in reader {
                     let global = global
                         .map_err(|e| SolidError::ChainValidation(format!("global section error: {e}")))?;
                     check_val_type(global.ty.content_type, "global", config.integer_only)?;
                     if config.integer_only {
-                        let mut ops = global.init_expr.get_operators_reader();
-                        while !ops.eof() {
-                            let op = ops.read().map_err(|e| {
-                                SolidError::ChainValidation(format!("global init expr error: {e}"))
-                            })?;
-                            if let Some(reason) = forbidden_operator_reason(&op) {
-                                return Err(SolidError::ChainValidation(format!(
-                                    "{reason} `{op:?}` is forbidden in global initializer"
-                                )));
-                            }
-                        }
+                        validate_const_expr(&global.init_expr, "global")?;
                     }
                 }
             }
@@ -308,38 +475,7 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                     let mem = mem.map_err(|e| {
                         SolidError::ChainValidation(format!("memory section error: {e}"))
                     })?;
-                    if mem.shared {
-                        return Err(SolidError::ChainValidation(
-                            "shared memory (wasm threads) is forbidden in chain mode".to_string(),
-                        ));
-                    }
-                    if mem.memory64 {
-                        return Err(SolidError::ChainValidation(
-                            "memory64 is forbidden in chain mode".to_string(),
-                        ));
-                    }
-                    let initial_bytes = mem.initial.saturating_mul(WASM_PAGE_SIZE);
-                    if initial_bytes > config.max_memory_bytes as u64 {
-                        return Err(SolidError::ChainValidation(format!(
-                            "initial memory {} bytes exceeds max_memory_bytes {}",
-                            initial_bytes, config.max_memory_bytes
-                        )));
-                    }
-                    if config.require_bounded_memory {
-                        let max_pages = mem.maximum.ok_or_else(|| {
-                            SolidError::ChainValidation(
-                                "unbounded linear memory (missing maximum) is forbidden in chain mode"
-                                    .to_string(),
-                            )
-                        })?;
-                        let max_bytes = max_pages.saturating_mul(WASM_PAGE_SIZE);
-                        if max_bytes > config.max_memory_bytes as u64 {
-                            return Err(SolidError::ChainValidation(format!(
-                                "maximum memory {} bytes exceeds max_memory_bytes {}",
-                                max_bytes, config.max_memory_bytes
-                            )));
-                        }
-                    }
+                    validate_memory_type(&mem, config, "memory section")?;
                 }
             }
             Payload::TableSection(reader) => {
@@ -347,24 +483,37 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                     let table = table.map_err(|e| {
                         SolidError::ChainValidation(format!("table section error: {e}"))
                     })?;
-                    if table.ty.initial > config.max_table_elements as u64 {
-                        return Err(SolidError::ChainValidation(format!(
-                            "initial table size {} exceeds max_table_elements {}",
-                            table.ty.initial, config.max_table_elements
-                        )));
-                    }
-                    if config.require_bounded_memory {
-                        let max_elems = table.ty.maximum.ok_or_else(|| {
-                            SolidError::ChainValidation(
-                                "unbounded table (missing maximum) is forbidden in chain mode"
-                                    .to_string(),
-                            )
+                    validate_table_type(&table.ty, config, "table section")?;
+                }
+            }
+            Payload::DataSection(reader) => {
+                if config.integer_only {
+                    for data in reader {
+                        let data = data.map_err(|e| {
+                            SolidError::ChainValidation(format!("data section error: {e}"))
                         })?;
-                        if max_elems > config.max_table_elements as u64 {
-                            return Err(SolidError::ChainValidation(format!(
-                                "maximum table size {} exceeds max_table_elements {}",
-                                max_elems, config.max_table_elements
-                            )));
+                        if let DataKind::Active { offset_expr, .. } = data.kind {
+                            validate_const_expr(&offset_expr, "data segment offset")?;
+                        }
+                    }
+                }
+            }
+            Payload::ElementSection(reader) => {
+                if config.integer_only {
+                    for elem in reader {
+                        let elem = elem.map_err(|e| {
+                            SolidError::ChainValidation(format!("element section error: {e}"))
+                        })?;
+                        if let ElementKind::Active { offset_expr, .. } = elem.kind {
+                            validate_const_expr(&offset_expr, "element segment offset")?;
+                        }
+                        if let ElementItems::Expressions(_, exprs) = elem.items {
+                            for expr in exprs {
+                                let expr = expr.map_err(|e| {
+                                    SolidError::ChainValidation(format!("element expr error: {e}"))
+                                })?;
+                                validate_const_expr(&expr, "element item")?;
+                            }
                         }
                     }
                 }
@@ -388,11 +537,7 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                         let op = ops.read().map_err(|e| {
                             SolidError::ChainValidation(format!("operator decode error: {e}"))
                         })?;
-                        if let Some(reason) = forbidden_operator_reason(&op) {
-                            return Err(SolidError::ChainValidation(format!(
-                                "{reason} `{op:?}` is forbidden in integer-only chain mode"
-                            )));
-                        }
+                        validate_integer_operator(&op)?;
                     }
                 }
             }
@@ -539,6 +684,27 @@ mod tests {
         let cfg = ChainConfig::default().with_max_bytecode_bytes(4);
         let err = validate_chain_wasm(&wasm, &cfg).unwrap_err();
         assert!(matches!(err, SolidError::ChainValidation(_)));
+    }
+
+    #[test]
+    fn rejects_imported_unbounded_memory_and_float_global() {
+        let unbounded_imp = wat::parse_str(
+            r#"(module (import "env" "mem" (memory 1)))"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&unbounded_imp, &ChainConfig::default()),
+            Err(SolidError::ChainValidation(_))
+        ));
+
+        let float_glob_imp = wat::parse_str(
+            r#"(module (import "env" "g" (global f64)))"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&float_glob_imp, &ChainConfig::default()),
+            Err(SolidError::ChainValidation(_))
+        ));
     }
 
     #[test]
