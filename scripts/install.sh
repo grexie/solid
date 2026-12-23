@@ -24,7 +24,8 @@ mkdir -p "$SOLID_HOME" "$BIN_DIR"
 printf 'Installing solid (%s)...\n' "$PLATFORM"
 
 # 1. Install `solid` binary (prebuilt tarball if available, else build from source)
-if curl -fsSL "$BASE_URL/downloads/solid-${PLATFORM}.tar.gz" -o "$TMP_DIR/solid.tar.gz" 2>/dev/null; then
+CACHE_BUST="$(date +%s)"
+if curl -fsSL "$BASE_URL/downloads/solid-${PLATFORM}.tar.gz?v=${CACHE_BUST}" -o "$TMP_DIR/solid.tar.gz" 2>/dev/null; then
   tar -xzf "$TMP_DIR/solid.tar.gz" -C "$TMP_DIR"
   BIN_SRC="$(find "$TMP_DIR" -maxdepth 2 -type f -name solid | head -n 1)"
   mv "$BIN_SRC" "$SOLID_HOME/solid"
@@ -44,7 +45,7 @@ else
 fi
 
 # 2. Install all portable `.solid-plugin` plugins (11 languages + Grexie Pages)
-if curl -fsSL "$BASE_URL/downloads/solid-plugins.tar.gz" -o "$TMP_DIR/solid-plugins.tar.gz" 2>/dev/null; then
+if curl -fsSL "$BASE_URL/downloads/solid-plugins.tar.gz?v=${CACHE_BUST}" -o "$TMP_DIR/solid-plugins.tar.gz" 2>/dev/null; then
   tar -xzf "$TMP_DIR/solid-plugins.tar.gz" -C "$SOLID_HOME"
 else
   for p in typescript rust go c cpp swift java python cs vb ruby pages; do
