@@ -15,7 +15,8 @@
 
 use solid_compiler::build_pages_bundle;
 use solid_core::{
-    FsPolicy, MemFs, MeteringConfig, MountEntry, NetPolicy, SolidEngine, Supervisor, WorkerSpec,
+    EmbeddedFs, FsPolicy, MemFs, MeteringConfig, MountEntry, NetPolicy, SolidEngine, Supervisor,
+    WorkerSpec,
 };
 use solid_pkg::load_solid_bundle_bytes;
 use std::net::SocketAddr;
@@ -184,6 +185,12 @@ async fn grexie_pages_end_to_end_bundle_and_runtime() {
     let mut mounts = bundle.build_mount_entries();
     let writable_content = Arc::new(MemFs::new());
     mounts.push(MountEntry::new("/content", writable_content.clone(), false));
+    // Simulate a BYO S3 bucket mounted at `/s3` serving arbitrary assets like `/my-page.png`
+    let s3_bucket_fs = Arc::new(EmbeddedFs::from_files([(
+        "my-page.png",
+        b"\x89PNG\r\n\x1a\nFAKE_S3_PNG_BYTES".as_slice(),
+    )]));
+    mounts.push(MountEntry::new("/s3", s3_bucket_fs, true));
 
     let spec = WorkerSpec::from_component(component)
         .with_fs_policy(FsPolicy::MountTable(mounts))
@@ -332,6 +339,21 @@ async fn grexie_pages_end_to_end_bundle_and_runtime() {
     assert_eq!(st, 200);
     assert!(updated_body.contains("Live Edited Folder Two"), "live edit not reflected: {updated_body}");
     assert!(updated_body.contains("Edited via <strong>WordPress-style</strong> admin bar!"));
+
+    // 11. Arbitrary static asset `/my-page.png` streamed directly from S3 mount (`/s3/my-page.png`)
+    let (st, png_hdrs, png_body) = http_request(addr, "GET", "/my-page.png", &[], None).await;
+    assert_eq!(st, 200, "S3 static asset failed: {png_hdrs}");
+    assert!(
+        png_hdrs.to_ascii_lowercase().contains("content-type: image/png"),
+        "expected image/png header: {png_hdrs}"
+    );
+    assert!(png_body.contains("FAKE_S3_PNG_BYTES"), "S3 PNG bytes mismatch");
+
+    // 12. Dotfiles must NEVER be served (`404 Not Found`)
+    for dotpath in ["/.categories.yml", "/.tags.yml", "/.authors.yml", "/.env", "/sub/.hidden"] {
+        let (st, _, _) = http_request(addr, "GET", dotpath, &[], None).await;
+        assert_eq!(st, 404, "dotfile {dotpath} must return 404");
+    }
 
     srv.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);

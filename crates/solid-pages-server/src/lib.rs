@@ -14,7 +14,8 @@
 
 use pulldown_cmark::{html, BlockQuoteKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 use wasi::http::types::{
     Fields, IncomingRequest, Method, OutgoingBody, OutgoingResponse, ResponseOutparam,
@@ -76,6 +77,12 @@ impl wasi::exports::http::incoming_handler::Guest for PagesServer {
                 b"400 Bad Request",
                 &[],
             );
+            return;
+        }
+
+        // Never serve dotfiles (e.g. `/.categories.yml`, `/.tags.yml`, `/.authors.yml`, `/.env`, `/.git/...`).
+        if path.split('/').any(|seg| seg.starts_with('.')) {
+            send_not_found(response_out);
             return;
         }
 
@@ -373,7 +380,9 @@ impl wasi::exports::http::incoming_handler::Guest for PagesServer {
             }
         }
 
-        // 4. Direct static file in VFS (`/content/<trimmed>` then `/public/<trimmed>`)
+        // 4. Direct static file in S3 / writable VFS (`/content`, `/s3`, `/storage`) or embedded `/public`
+        //    Streams arbitrary assets (e.g., `/my-page.png`, `/video.mp4`, `/doc.pdf`) directly from S3/VFS
+        //    in 4 KiB chunks so large files never blow guest memory!
         if !trimmed.is_empty() {
             // Prevent bypassing draft/group checks by fetching raw `.md` files directly!
             if trimmed.ends_with(".md") {
@@ -392,9 +401,18 @@ impl wasi::exports::http::incoming_handler::Guest for PagesServer {
                     );
                     return;
                 }
-            } else if let Some(bytes) = read_vfs_bytes(trimmed) {
+            } else if let Some((file, len)) = open_vfs_file(trimmed) {
                 let ct = content_type_for(trimmed);
-                send_response(response_out, 200, ct, &bytes, &[]);
+                let head_only = matches!(method, Method::Head);
+                send_file_response(
+                    response_out,
+                    200,
+                    ct,
+                    len,
+                    file,
+                    head_only,
+                    &[("cache-control", "public, max-age=300")],
+                );
                 return;
             }
         }
@@ -435,8 +453,10 @@ fn resolve_markdown_page(page_dir: &str, auth_user: Option<&AuthUser>) -> PageRe
         format!("/{page_dir}/")
     };
 
-    // Check if there is a writable override in `/content/` first!
-    let content_override = load_markdown_from_root("/content", page_dir);
+    // Check S3 / writable content mounts first (`/content`, `/s3`, `/storage`, or env override)!
+    let content_override = overlay_storage_roots()
+        .iter()
+        .find_map(|r| load_markdown_from_root(r, page_dir));
     let source_md = content_override
         .clone()
         .or_else(|| load_markdown_from_root("/public", page_dir));
@@ -555,9 +575,43 @@ fn send_not_found(response_out: ResponseOutparam) {
     );
 }
 
+/// S3 / writable overlay mount roots checked BEFORE the embedded `/public` VFS.
+fn overlay_storage_roots() -> Vec<String> {
+    let mut roots = Vec::new();
+    for env_key in ["PAGES_CONTENT_DIR", "SOLID_STORAGE_MOUNT", "S3_MOUNT_DIR"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim().trim_end_matches('/');
+            if trimmed.starts_with('/') && !trimmed.is_empty() && trimmed != "/public" {
+                let s = trimmed.to_string();
+                if !roots.contains(&s) {
+                    roots.push(s);
+                }
+            }
+        }
+    }
+    for def in ["/content", "/s3", "/storage"] {
+        let s = def.to_string();
+        if !roots.contains(&s) {
+            roots.push(s);
+        }
+    }
+    roots
+}
+
+/// Ordered VFS roots (S3 / writable overlays first, embedded `/public` fallback last).
+fn all_storage_roots() -> Vec<String> {
+    let mut roots = overlay_storage_roots();
+    roots.push("/public".to_string());
+    roots
+}
+
 fn load_page_markdown(clean_dir: &str) -> Option<(String, String)> {
-    load_markdown_from_root("/content", clean_dir)
-        .or_else(|| load_markdown_from_root("/public", clean_dir))
+    for root in all_storage_roots() {
+        if let Some(found) = load_markdown_from_root(&root, clean_dir) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn load_markdown_from_root(root: &str, clean_dir: &str) -> Option<(String, String)> {
@@ -579,20 +633,40 @@ fn load_markdown_from_root(root: &str, clean_dir: &str) -> Option<(String, Strin
     None
 }
 
+fn open_vfs_file(rel: &str) -> Option<(File, u64)> {
+    for root in all_storage_roots() {
+        let full = format!("{root}/{rel}");
+        if let Ok(meta) = fs::metadata(&full) {
+            if meta.is_file() {
+                if let Ok(file) = File::open(&full) {
+                    return Some((file, meta.len()));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn read_vfs_bytes(rel: &str) -> Option<Vec<u8>> {
-    fs::read(format!("/content/{rel}"))
-        .ok()
-        .or_else(|| fs::read(format!("/public/{rel}")).ok())
+    for root in all_storage_roots() {
+        if let Ok(b) = fs::read(format!("{root}/{rel}")) {
+            return Some(b);
+        }
+    }
+    None
 }
 
 fn read_vfs_text(rel: &str) -> Option<String> {
-    fs::read_to_string(format!("/content/{rel}"))
-        .ok()
-        .or_else(|| fs::read_to_string(format!("/public/{rel}")).ok())
+    for root in all_storage_roots() {
+        if let Ok(s) = fs::read_to_string(format!("{root}/{rel}")) {
+            return Some(s);
+        }
+    }
+    None
 }
 
 fn is_storage_writable() -> bool {
-    for base in ["/content", "/public"] {
+    for base in all_storage_roots() {
         let probe = format!("{base}/.pages_write_probe");
         if fs::write(&probe, b"ok").is_ok() {
             let _ = fs::remove_file(&probe);
@@ -607,7 +681,7 @@ fn write_markdown_to_writable_vfs(rel_path: &str, content: &str) -> Result<Strin
         return Err("invalid relative markdown path".to_string());
     }
     let mut last_err = String::new();
-    for base in ["/content", "/public"] {
+    for base in all_storage_roots() {
         let full = format!("{base}/{rel_path}");
         if let Some(parent) = Path::new(&full).parent() {
             let _ = fs::create_dir_all(parent);
@@ -618,7 +692,7 @@ fn write_markdown_to_writable_vfs(rel_path: &str, content: &str) -> Result<Strin
         }
     }
     Err(format!(
-        "Storage is read-only ({last_err}); mount a writable local directory, VFS, or S3 bucket at /content to save edits."
+        "Storage is read-only ({last_err}); mount a writable local directory, VFS, or S3 bucket at /content or /s3 to save edits."
     ))
 }
 
@@ -1104,8 +1178,11 @@ fn collect_all_pages(auth_user: Option<&AuthUser>) -> Vec<(String, String, Front
             }
         }
     }
+    // Walk embedded `/public` first, then overlay S3/writable roots in reverse priority so highest-priority wins!
     walk("/public", "", &mut by_rel);
-    walk("/content", "", &mut by_rel);
+    for root in overlay_storage_roots().into_iter().rev() {
+        walk(&root, "", &mut by_rel);
+    }
 
     let cats_tree = load_categories_tree();
     let mut pages = Vec::new();
@@ -2907,39 +2984,117 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
 }
 
 fn content_type_for(path: &str) -> &'static str {
-    if path.ends_with(".html") || path.ends_with(".htm") {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".html") || lower.ends_with(".htm") {
         "text/html; charset=utf-8"
-    } else if path.ends_with(".css") {
+    } else if lower.ends_with(".css") {
         "text/css; charset=utf-8"
-    } else if path.ends_with(".js") || path.ends_with(".mjs") {
+    } else if lower.ends_with(".js") || lower.ends_with(".mjs") {
         "application/javascript; charset=utf-8"
-    } else if path.ends_with(".json") {
+    } else if lower.ends_with(".json") {
         "application/json; charset=utf-8"
-    } else if path.ends_with(".svg") {
+    } else if lower.ends_with(".svg") {
         "image/svg+xml"
-    } else if path.ends_with(".png") {
+    } else if lower.ends_with(".png") {
         "image/png"
-    } else if path.ends_with(".jpg") || path.ends_with(".jpeg") {
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
         "image/jpeg"
-    } else if path.ends_with(".webp") {
+    } else if lower.ends_with(".webp") {
         "image/webp"
-    } else if path.ends_with(".gif") {
+    } else if lower.ends_with(".avif") {
+        "image/avif"
+    } else if lower.ends_with(".gif") {
         "image/gif"
-    } else if path.ends_with(".ico") {
+    } else if lower.ends_with(".ico") {
         "image/x-icon"
-    } else if path.ends_with(".woff2") {
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if lower.ends_with(".webm") {
+        "video/webm"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".woff2") {
         "font/woff2"
-    } else if path.ends_with(".woff") {
+    } else if lower.ends_with(".woff") {
         "font/woff"
-    } else if path.ends_with(".wasm") {
+    } else if lower.ends_with(".ttf") {
+        "font/ttf"
+    } else if lower.ends_with(".otf") {
+        "font/otf"
+    } else if lower.ends_with(".wasm") {
         "application/wasm"
-    } else if path.ends_with(".md") {
+    } else if lower.ends_with(".zip") {
+        "application/zip"
+    } else if lower.ends_with(".gz") || lower.ends_with(".tgz") {
+        "application/gzip"
+    } else if lower.ends_with(".xml") {
+        "application/xml; charset=utf-8"
+    } else if lower.ends_with(".md") {
         "text/markdown; charset=utf-8"
-    } else if path.ends_with(".txt") || path.ends_with(".toml") || path.ends_with(".wit") {
+    } else if lower.ends_with(".sh") {
+        "text/x-shellscript; charset=utf-8"
+    } else if lower.ends_with(".txt")
+        || lower.ends_with(".toml")
+        || lower.ends_with(".wit")
+        || lower.ends_with(".yml")
+        || lower.ends_with(".yaml")
+    {
         "text/plain; charset=utf-8"
     } else {
         "application/octet-stream"
     }
+}
+
+fn send_file_response(
+    out: ResponseOutparam,
+    status: u16,
+    content_type: &str,
+    len: u64,
+    mut file: File,
+    head_only: bool,
+    extra: &[(&str, &str)],
+) {
+    let headers = Fields::new();
+    let _ = headers.set(
+        &"content-type".to_string(),
+        &[content_type.as_bytes().to_vec()],
+    );
+    let _ = headers.set(
+        &"content-length".to_string(),
+        &[len.to_string().into_bytes()],
+    );
+    let _ = headers.set(&"x-powered-by".to_string(), &[b"grexie-pages/solid".to_vec()]);
+    for (k, v) in extra {
+        let _ = headers.set(&(*k).to_string(), &[v.as_bytes().to_vec()]);
+    }
+
+    let resp = OutgoingResponse::new(headers);
+    let _ = resp.set_status_code(status);
+    let ob = resp.body().expect("outgoing body");
+    ResponseOutparam::set(out, Ok(resp));
+
+    if !head_only {
+        if let Ok(stream) = ob.write() {
+            let mut buf = [0u8; 4096];
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if stream.blocking_write_and_flush(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(stream);
+        }
+    }
+    let _ = OutgoingBody::finish(ob, None);
 }
 
 fn send_redirect_with_headers(
