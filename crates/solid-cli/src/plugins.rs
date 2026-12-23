@@ -136,8 +136,23 @@ impl PluginHost {
             }
         }
         if let Ok(exe) = std::env::current_exe() {
-            if let Some(exe_dir) = exe.parent() {
-                let canon = std::fs::canonicalize(exe_dir).unwrap_or_else(|_| exe_dir.to_path_buf());
+            // Follow symlinks (e.g. `~/.local/bin/solid -> ~/.solid/solid`) so plugins
+            // co-located with the real binary in `~/.solid/` are discovered automatically.
+            let resolved_exe = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+            for candidate_exe in [&resolved_exe, &exe] {
+                if let Some(exe_dir) = candidate_exe.parent() {
+                    let canon =
+                        std::fs::canonicalize(exe_dir).unwrap_or_else(|_| exe_dir.to_path_buf());
+                    if !dirs.contains(&canon) {
+                        dirs.push(canon);
+                    }
+                }
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let home_solid = PathBuf::from(home).join(".solid");
+            if home_solid.is_dir() {
+                let canon = std::fs::canonicalize(&home_solid).unwrap_or(home_solid);
                 if !dirs.contains(&canon) {
                     dirs.push(canon);
                 }

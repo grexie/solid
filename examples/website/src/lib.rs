@@ -5,7 +5,8 @@
 //! directly from read-only `EmbeddedFs` inside a single `solid pkg` executable
 //! with zero temp-dir extraction.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use wasi::http::types::{
     Fields, IncomingRequest, OutgoingBody, OutgoingResponse, ResponseOutparam,
 };
@@ -89,12 +90,12 @@ impl wasi::exports::http::incoming_handler::Guest for WebsiteServer {
             p => format!("/public/{}", p.trim_start_matches('/')),
         };
 
-        match fs::read(&clean) {
-            Ok(bytes) => {
+        match (fs::metadata(&clean), File::open(&clean)) {
+            (Ok(meta), Ok(file)) if meta.is_file() => {
                 let ct = content_type_for(&clean);
-                send_response(response_out, 200, ct, &bytes);
+                send_file_response(response_out, 200, ct, meta.len(), file);
             }
-            Err(_) => {
+            _ => {
                 send_response(
                     response_out,
                     404,
@@ -125,11 +126,53 @@ fn content_type_for(path: &str) -> &'static str {
         "application/wasm"
     } else if path.ends_with(".md") {
         "text/markdown; charset=utf-8"
+    } else if path.ends_with(".sh") {
+        "text/x-shellscript; charset=utf-8"
+    } else if path.ends_with(".gz") || path.ends_with(".tgz") {
+        "application/gzip"
     } else if path.ends_with(".wit") || path.ends_with(".txt") || path.ends_with(".toml") {
         "text/plain; charset=utf-8"
     } else {
         "application/octet-stream"
     }
+}
+
+fn send_file_response(
+    out: ResponseOutparam,
+    status: u16,
+    content_type: &str,
+    len: u64,
+    mut file: File,
+) {
+    let headers = Fields::new();
+    let _ = headers.set(&"content-type".to_string(), &[content_type.as_bytes().to_vec()]);
+    let _ = headers.set(
+        &"content-length".to_string(),
+        &[len.to_string().into_bytes()],
+    );
+    let _ = headers.set(&"x-powered-by".to_string(), &[b"solid-wasip2".to_vec()]);
+
+    let resp = OutgoingResponse::new(headers);
+    let _ = resp.set_status_code(status);
+    let ob = resp.body().expect("outgoing body");
+    ResponseOutparam::set(out, Ok(resp));
+
+    if let Ok(stream) = ob.write() {
+        let mut buf = [0u8; 4096];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if stream.blocking_write_and_flush(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        drop(stream);
+    }
+    let _ = OutgoingBody::finish(ob, None);
 }
 
 fn send_response(out: ResponseOutparam, status: u16, content_type: &str, body: &[u8]) {
