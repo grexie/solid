@@ -130,6 +130,7 @@ impl LoadedSolid {
             .await
             .map_err(|e| anyhow::anyhow!("vfs open failed for '{virtual_path}': {e}"))?;
 
+        const MAX_VFS_SOLID_BYTES: usize = 64 * 1024 * 1024;
         let mut bytes = Vec::new();
         let mut offset = 0u64;
         loop {
@@ -140,6 +141,12 @@ impl LoadedSolid {
                 .map_err(|e| anyhow::anyhow!("vfs read failed for '{virtual_path}': {e}"))?;
             if chunk.is_empty() {
                 break;
+            }
+            if bytes.len().saturating_add(chunk.len()) > MAX_VFS_SOLID_BYTES {
+                let _ = entry.fs.close(handle).await;
+                anyhow::bail!(
+                    "solid artifact '{virtual_path}' exceeds maximum VFS load size ({MAX_VFS_SOLID_BYTES} bytes)"
+                );
             }
             offset += chunk.len() as u64;
             bytes.extend_from_slice(&chunk);
@@ -501,6 +508,9 @@ impl HostExtension for SolidLoaderExtension {
                 let Some(sup) = store.data().supervisor.clone() else {
                     return Ok((Err("supervisor context unavailable".to_string()),));
                 };
+                if let Err(e) = sup.check_spawn_limits() {
+                    return Ok((Err(e.to_string()),));
+                }
                 let Some(solid) = store
                     .data()
                     .get_extension::<WorkerLoadedRegistry>()

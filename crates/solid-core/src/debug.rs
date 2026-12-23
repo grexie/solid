@@ -426,6 +426,10 @@ pub async fn start_debug_server(
     bind_addr: SocketAddr,
     auth_token: String,
 ) -> anyhow::Result<DebugServerHandle> {
+    anyhow::ensure!(
+        !auth_token.trim().is_empty(),
+        "debug server auth_token must be non-empty"
+    );
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();

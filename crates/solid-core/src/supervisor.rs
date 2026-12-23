@@ -825,6 +825,22 @@ impl Supervisor {
         self
     }
 
+    /// Verifies this supervisor has not exceeded `MAX_SPAWN_DEPTH` or `MAX_CHILD_WORKERS` (`[SW-H02]`).
+    pub fn check_spawn_limits(&self) -> SolidResult<()> {
+        if self.spawn_depth >= MAX_SPAWN_DEPTH {
+            return Err(SolidError::PrivilegeEscalation(format!(
+                "maximum worker spawn depth ({MAX_SPAWN_DEPTH}) exceeded"
+            )));
+        }
+        let active = self.registry.prune_completed_and_count_active();
+        if active >= MAX_CHILD_WORKERS {
+            return Err(SolidError::PrivilegeEscalation(format!(
+                "maximum active child workers ({MAX_CHILD_WORKERS}) reached"
+            )));
+        }
+        Ok(())
+    }
+
     /// Creates an isolated child supervisor with its own `ManagedRegistry` and cloned module map
     /// so untrusted bundles or child workers cannot overwrite parent modules or control
     /// sibling/parent workers.

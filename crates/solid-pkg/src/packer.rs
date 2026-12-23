@@ -174,7 +174,10 @@ impl PackedBundle {
         }
 
         // No pinned expected_key was provided.
-        if self.footer.sig_flags == 1 || manifest_key.is_some() {
+        if self.footer.sig_flags != 0 || manifest_key.is_some() {
+            if self.footer.sig_flags != 0 && self.footer.sig_flags != 1 {
+                bail!("unsupported bundle signature flags {}", self.footer.sig_flags);
+            }
             if !allow_self_signed {
                 bail!(
                     "signed bundle requires a pinned trusted verifying key (self-signed manifest key is not implicitly trusted)"
