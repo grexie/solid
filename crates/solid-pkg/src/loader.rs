@@ -10,7 +10,9 @@
 
 use crate::envelope::SolidArtifact;
 use crate::manifest::SolidManifest;
-use crate::packer::{is_solid_bundle, load_solid_bundle_bytes, PackedBundle};
+use crate::packer::{
+    is_solid_bundle, load_solid_bundle_bytes, resolve_confined_path, PackedBundle,
+};
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::VerifyingKey;
 use solid_core::{
@@ -19,8 +21,6 @@ use solid_core::{
 };
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wasmparser::{Parser, Payload};
 use wasmtime::component::{ComponentType, Lift, Linker, Lower};
@@ -77,6 +77,11 @@ pub struct ExecuteSolidOptions {
     pub timeout: Option<Duration>,
     pub max_memory_bytes: Option<usize>,
     pub capture_stdio: bool,
+    /// Optional pinned trusted Ed25519 key used to verify signed `.solid` bundles/artifacts.
+    pub trusted_verifying_key: Option<VerifyingKey>,
+    /// Explicitly allow verifying a signed bundle against its own self-declared `[signing].public_key`.
+    /// Defaults to `false` (fail-closed unless `trusted_verifying_key` is pinned or bundle is unsigned).
+    pub allow_self_signed: bool,
 }
 
 impl Default for ExecuteSolidOptions {
@@ -92,6 +97,8 @@ impl Default for ExecuteSolidOptions {
             timeout: None,
             max_memory_bytes: None,
             capture_stdio: false,
+            trusted_verifying_key: None,
+            allow_self_signed: false,
         }
     }
 }
@@ -163,17 +170,32 @@ impl LoadedSolid {
         }
     }
 
-    /// Verifies the Ed25519 signature (if signed or if `verifying_key` / `[signing].public_key` requires it).
+    /// Verifies the Ed25519 signature against a pinned trusted `verifying_key`.
+    /// Fails closed on signed bundles/artifacts when `verifying_key` is `None`.
     pub fn verify(&self, verifying_key: Option<&VerifyingKey>) -> Result<()> {
+        self.verify_with_options(verifying_key, false)
+    }
+
+    /// Verifies the Ed25519 signature with explicit self-signed policy control.
+    pub fn verify_with_options(
+        &self,
+        verifying_key: Option<&VerifyingKey>,
+        allow_self_signed: bool,
+    ) -> Result<()> {
         match self {
             Self::Single(art) => {
                 if let Some(vk) = verifying_key {
                     art.verify_signature(vk)
+                } else if art.signature.is_some() && !allow_self_signed {
+                    bail!(
+                        "signed .solid artifact '{}' requires a pinned trusted verifying key",
+                        art.metadata.name
+                    )
                 } else {
                     Ok(())
                 }
             }
-            Self::Bundle(bundle) => bundle.verify(verifying_key),
+            Self::Bundle(bundle) => bundle.verify_with_options(verifying_key, allow_self_signed),
         }
     }
 
@@ -243,13 +265,21 @@ impl LoadedSolid {
         }
     }
 
-    /// Spawns this loaded `.solid` artifact/bundle onto `supervisor` with explicit permission
-    /// and VFS-exposure controls (strictly subject to `supervisor.ceiling()` privilege attenuation).
+    /// Spawns this loaded `.solid` artifact/bundle onto an isolated child of `supervisor`
+    /// with explicit permission, signature verification, and VFS-exposure controls
+    /// (strictly subject to `supervisor.ceiling()` privilege attenuation and isolated so
+    /// untrusted bundles cannot overwrite parent modules).
     pub fn spawn_on(
         &self,
         supervisor: &Supervisor,
         opts: ExecuteSolidOptions,
     ) -> Result<WorkerHandle> {
+        self.verify_with_options(opts.trusted_verifying_key.as_ref(), opts.allow_self_signed)?;
+
+        // Always spawn on an isolated child supervisor so bundled sub-modules cannot pollute
+        // or overwrite the parent supervisor's module registry.
+        let child_sup = supervisor.isolated_child();
+
         let (name, entry_bytes, mut mounts) = match self {
             Self::Single(art) => (
                 art.metadata.name.clone(),
@@ -257,9 +287,6 @@ impl LoadedSolid {
                 Vec::new(),
             ),
             Self::Bundle(bundle) => {
-                // Verify bundle signature if `[signing].public_key` is declared in manifest.
-                bundle.verify(None)?;
-
                 if opts.expose_child_modules {
                     for (mod_name, raw) in &bundle.modules {
                         let comp_bytes = if SolidArtifact::is_solid_envelope(raw) {
@@ -268,7 +295,7 @@ impl LoadedSolid {
                             SolidArtifact::build_from_bytes(raw, mod_name, None, None)?
                                 .component_bytes
                         };
-                        supervisor.register_module_bytes(mod_name, &comp_bytes)?;
+                        child_sup.register_module_bytes(mod_name, &comp_bytes)?;
                     }
                 }
 
@@ -325,7 +352,7 @@ impl LoadedSolid {
             spec = spec.with_max_memory_bytes(m);
         }
 
-        Ok(supervisor.spawn(spec)?)
+        Ok(child_sup.spawn(spec)?)
     }
 
     /// Runs this loaded `.solid` artifact/bundle to completion on `supervisor`.
@@ -369,31 +396,37 @@ pub struct WitExecuteSolidOptions {
     pub expose_vfs_targets: Option<Vec<String>>,
 }
 
-struct LoadedRegistry {
-    next_id: AtomicU64,
-    items: Mutex<HashMap<u64, LoadedSolid>>,
+/// Per-worker handle registry stored inside `WorkerState` so workers can NEVER access or
+/// execute `.solid` handles loaded by another sibling/parent worker.
+#[derive(Default)]
+struct WorkerLoadedRegistry {
+    next_id: u64,
+    items: HashMap<u64, LoadedSolid>,
 }
 
-impl Default for LoadedRegistry {
-    fn default() -> Self {
-        Self {
-            next_id: AtomicU64::new(1),
-            items: Mutex::new(HashMap::new()),
-        }
+impl WorkerLoadedRegistry {
+    fn insert(&mut self, solid: LoadedSolid) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.items.insert(id, solid);
+        id
+    }
+
+    fn get(&self, id: u64) -> Option<&LoadedSolid> {
+        self.items.get(&id)
     }
 }
 
 /// `HostExtension` wiring `solid:supervisor/loader@0.1.0` so Wasm supervisor components can
-/// load `.solid` files from their own filesystem (VFS or host), inspect entrypoints/manifest/VFS,
-/// and execute them with attenuated permissions and optional embedded VFS exposure!
+/// load `.solid` files from their own filesystem (VFS or confined host dir), inspect
+/// entrypoints/manifest/VFS, and execute them with attenuated permissions and optional
+/// embedded VFS exposure!
 #[derive(Clone, Default)]
-pub struct SolidLoaderExtension {
-    loaded: Arc<LoadedRegistry>,
-}
+pub struct SolidLoaderExtension;
 
 impl SolidLoaderExtension {
     pub fn new() -> Self {
-        Self::default()
+        Self
     }
 }
 
@@ -402,32 +435,42 @@ impl HostExtension for SolidLoaderExtension {
         let mut inst = linker.instance("solid:supervisor/loader@0.1.0")?;
 
         // load-solid(path: string) -> result<u64, string>
-        let reg = self.loaded.clone();
-        inst.func_wrap_async("load-solid", move |store, (path,): (String,)| {
-            let reg = reg.clone();
+        inst.func_wrap_async("load-solid", move |mut store, (path,): (String,)| {
             Box::new(async move {
                 let loaded = if let Some(mt) = store.data().mount_table.clone() {
                     LoadedSolid::from_vfs(&mt, &path).await
                 } else {
-                    // Only allow host FS read when supervisor ceiling permits host FS.
-                    let host_allowed = store
+                    // Check BOTH the worker's own FsPolicy AND the supervisor ceiling!
+                    let ceiling_allows = store
                         .data()
                         .supervisor
                         .as_ref()
                         .map(|s| s.ceiling().allow_host_fs)
                         .unwrap_or(false);
-                    if !host_allowed {
+                    let host_root = match &store.data().fs_policy {
+                        FsPolicy::InheritHost { host_path, .. } if ceiling_allows => {
+                            Some(host_path.clone())
+                        }
+                        _ => None,
+                    };
+                    let Some(root) = host_root else {
                         return Ok((Err(
-                            "supervisor has no filesystem access to load .solid file".to_string()
+                            "worker has no filesystem access to load .solid file".to_string()
                         ),));
-                    }
-                    LoadedSolid::from_path(&path)
+                    };
+                    resolve_confined_path(&root, &path).and_then(LoadedSolid::from_path)
                 };
 
                 match loaded {
                     Ok(solid) => {
-                        let id = reg.next_id.fetch_add(1, Ordering::Relaxed);
-                        reg.items.lock().unwrap().insert(id, solid);
+                        let state = store.data_mut();
+                        if state.get_extension::<WorkerLoadedRegistry>().is_none() {
+                            state.insert_extension(WorkerLoadedRegistry::default());
+                        }
+                        let id = state
+                            .get_extension_mut::<WorkerLoadedRegistry>()
+                            .unwrap()
+                            .insert(solid);
                         Ok((Ok(id),))
                     }
                     Err(e) => Ok((Err(e.to_string()),)),
@@ -436,12 +479,13 @@ impl HostExtension for SolidLoaderExtension {
         })?;
 
         // inspect-solid(solid-id: u64) -> result<solid-inspection, string>
-        let reg = self.loaded.clone();
         inst.func_wrap(
             "inspect-solid",
-            move |_store, (solid_id,): (u64,)| -> wasmtime::Result<(Result<SolidInspection, String>,)> {
-                let guard = reg.items.lock().unwrap();
-                let Some(solid) = guard.get(&solid_id) else {
+            move |store, (solid_id,): (u64,)| -> wasmtime::Result<(Result<SolidInspection, String>,)> {
+                let Some(reg) = store.data().get_extension::<WorkerLoadedRegistry>() else {
+                    return Ok((Err(format!("loaded solid handle {solid_id} not found")),));
+                };
+                let Some(solid) = reg.get(solid_id) else {
                     return Ok((Err(format!("loaded solid handle {solid_id} not found")),));
                 };
                 Ok((solid.inspect().map_err(|e| e.to_string()),))
@@ -449,7 +493,6 @@ impl HostExtension for SolidLoaderExtension {
         )?;
 
         // execute-solid(solid-id: u64, opts: execute-solid-options) -> result<u64, string>
-        let reg = self.loaded.clone();
         inst.func_wrap(
             "execute-solid",
             move |store,
@@ -458,14 +501,13 @@ impl HostExtension for SolidLoaderExtension {
                 let Some(sup) = store.data().supervisor.clone() else {
                     return Ok((Err("supervisor context unavailable".to_string()),));
                 };
-                let solid = {
-                    let guard = reg.items.lock().unwrap();
-                    match guard.get(&solid_id) {
-                        Some(s) => s.clone(),
-                        None => {
-                            return Ok((Err(format!("loaded solid handle {solid_id} not found")),));
-                        }
-                    }
+                let Some(solid) = store
+                    .data()
+                    .get_extension::<WorkerLoadedRegistry>()
+                    .and_then(|r| r.get(solid_id))
+                    .cloned()
+                else {
+                    return Ok((Err(format!("loaded solid handle {solid_id} not found")),));
                 };
 
                 let expose_embedded_vfs = if let Some(targets) = wit_opts.expose_vfs_targets {
@@ -493,6 +535,8 @@ impl HostExtension for SolidLoaderExtension {
                     timeout: wit_opts.timeout_ms.map(Duration::from_millis),
                     max_memory_bytes: wit_opts.max_memory_bytes.map(|b| b as usize),
                     capture_stdio: false,
+                    trusted_verifying_key: None,
+                    allow_self_signed: false,
                 };
 
                 match solid.spawn_on(&sup, opts) {

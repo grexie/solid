@@ -19,7 +19,11 @@ impl wasi::exports::http::incoming_handler::Guest for WebsiteServer {
         let raw_path = request
             .path_with_query()
             .unwrap_or_else(|| "/".to_string());
-        let path = raw_path.split('?').next().unwrap_or("/");
+        let (path, query) = match raw_path.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (raw_path.as_str(), ""),
+        };
+        let wants_raw = query.split('&').any(|kv| kv == "raw=1" || kv == "raw=true");
 
         if path == "/healthz" {
             send_response(
@@ -45,6 +49,43 @@ impl wasi::exports::http::incoming_handler::Guest for WebsiteServer {
         let clean = match path {
             "/" | "/index.html" => "/public/index.html".to_string(),
             "/skill" | "/skill/" => "/public/skill/SKILL.md".to_string(),
+            "/langs" | "/langs/" => {
+                if wants_raw {
+                    "/public/langs/index.md".to_string()
+                } else {
+                    "/public/langs/index.html".to_string()
+                }
+            }
+            p if p.starts_with("/langs/") => {
+                let rest = p.trim_start_matches("/langs/").trim_end_matches('/');
+                if rest.is_empty() {
+                    if wants_raw {
+                        "/public/langs/index.md".to_string()
+                    } else {
+                        "/public/langs/index.html".to_string()
+                    }
+                } else if rest.ends_with(".md") {
+                    if wants_raw {
+                        format!("/public/langs/{rest}")
+                    } else {
+                        format!("/public/langs/{}.html", rest.trim_end_matches(".md"))
+                    }
+                } else if rest.ends_with(".html") {
+                    if wants_raw {
+                        format!("/public/langs/{}.md", rest.trim_end_matches(".html"))
+                    } else {
+                        format!("/public/langs/{rest}")
+                    }
+                } else if !rest.contains('.') {
+                    if wants_raw {
+                        format!("/public/langs/{rest}.md")
+                    } else {
+                        format!("/public/langs/{rest}.html")
+                    }
+                } else {
+                    format!("/public/langs/{rest}")
+                }
+            }
             p => format!("/public/{}", p.trim_start_matches('/')),
         };
 
@@ -76,6 +117,12 @@ fn content_type_for(path: &str) -> &'static str {
         "application/json; charset=utf-8"
     } else if path.ends_with(".svg") {
         "image/svg+xml"
+    } else if path.ends_with(".png") {
+        "image/png"
+    } else if path.ends_with(".ico") {
+        "image/x-icon"
+    } else if path.ends_with(".wasm") {
+        "application/wasm"
     } else if path.ends_with(".md") {
         "text/markdown; charset=utf-8"
     } else if path.ends_with(".wit") || path.ends_with(".txt") || path.ends_with(".toml") {

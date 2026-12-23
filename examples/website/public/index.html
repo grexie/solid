@@ -17,11 +17,12 @@
       </a>
       <nav class="nav-links" aria-label="Primary">
         <a href="#targets">Overview</a>
+        <a href="#languages">Languages</a>
         <a href="#architecture">Architecture</a>
         <a href="#playground">Live Sandbox</a>
+        <a href="/langs/">Language Specs</a>
         <a href="#docs">Documentation</a>
         <a href="#agent-skill">Agent Skill</a>
-        <a href="/wit/supervisor.wit">WIT Specs</a>
         <a class="nav-cta" href="#playground">Try Live Runtime</a>
       </nav>
     </div>
@@ -40,25 +41,25 @@
       </p>
       <div class="hero-actions">
         <a class="btn btn-primary" href="#playground">Launch Metered Sandbox</a>
+        <a class="btn btn-secondary" href="/langs/">11 Language Compilers</a>
         <a class="btn btn-secondary" href="#docs">Read Documentation</a>
-        <a class="btn btn-secondary" href="#agent-skill">Get Agent Skill</a>
       </div>
 
       <div class="hero-terminal" aria-label="Unified Solid CLI">
         <div class="win-chrome">
           <div class="traffic"><span></span><span></span><span></span></div>
-          <span>solid — unified build, run &amp; pkg toolchain</span>
+          <span>solid — unified 11-language compiler, watch runner &amp; packager</span>
           <span>wasip2</span>
         </div>
-        <pre><span class="tok-dim"># 1. Compile any .wat or .wasm into a portable, signed .solid envelope</span>
-<span class="tok-cmd">solid build</span> <span class="tok-arg">target/wasm32-wasip2/release/app.wasm -o app.solid --precompile</span>
+        <pre><span class="tok-dim"># 1. Compile TypeScript (strict zero-any, number -> f64), Rust, Go, Java, Python, Ruby, C/C++, Swift, C#, VB</span>
+<span class="tok-cmd">solid build</span> <span class="tok-arg">--typescript . -o app.solid</span>
 
-<span class="tok-dim"># 2. Execute .solid directly — no packaging step required</span>
-<span class="tok-cmd">solid run</span> <span class="tok-arg">app.solid --fuel 10000000 --timeout-ms 250</span>
+<span class="tok-dim"># 2. Incremental watch-and-reload (retains last successful build on error)</span>
+<span class="tok-cmd">solid run</span> <span class="tok-arg">--typescript .</span>
 
-<span class="tok-dim"># 3. Bundle manifest + child .solid workers + EmbeddedFs assets into one executable</span>
+<span class="tok-dim"># 3. Package manifest + child .solid workers (auto-dedupes language runtime stubs!)</span>
 <span class="tok-cmd">solid pkg</span> <span class="tok-arg">solid.toml -o dist/my-app --sign-key "$SOLID_KEY"</span>
-<span class="tok-ok">✓ Packaged dist/my-app — zero temp-dir extraction, Ed25519 verified at boot</span></pre>
+<span class="tok-ok">✓ Packaged dist/my-app — deduped language stubs, zero temp-dir extraction, Ed25519 verified</span></pre>
       </div>
     </div>
   </section>
@@ -87,6 +88,60 @@
           <h3>Packaged &amp; Portable UI</h3>
           <p><code>solid pkg</code> appends your manifest, modules, and assets to a prebuilt stub with an Ed25519 footer. One declarative <code>solid:ui</code> tree adapts across CLI, Desktop, Mobile, and the DOM.</p>
         </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- Embedded 11-Language Compiler Infrastructure -->
+  <section id="languages" class="section section-subtle">
+    <div class="container">
+      <div class="section-head centered">
+        <div class="eyebrow">One Compiler Infrastructure · 11 Languages · Zero LLVM</div>
+        <h2>Write in your language. Compile to one canonical Solid IR.</h2>
+        <p>Every language frontend parses its modern native packaging standard into Solid's shared <code>IrType</code> and <code>IrProgram</code>, emits a compact WASI Preview 2 <code>.solid</code> artifact with deduplicated runtime stubs, and ships as a lazy-loaded browser Wasm compiler.</p>
+      </div>
+      <div class="grid-3" style="margin-bottom: 28px;">
+        <a class="card" href="/langs/typescript" style="text-decoration:none;color:inherit;">
+          <div class="card-icon">TS</div>
+          <h3>TypeScript <code>--typescript</code></h3>
+          <p>npm <code>package.json</code> (with <code>"solid"</code> manifest key) &amp; <code>tsconfig.json</code>. Strict zero-<code>any</code>, <code>number</code> → <code>f64</code>, deep static type traversal.</p>
+        </a>
+        <a class="card" href="/langs/rust" style="text-decoration:none;color:inherit;">
+          <div class="card-icon">RS</div>
+          <h3>Rust <code>--rust</code></h3>
+          <p>Cargo <code>Cargo.toml</code> &amp; <code>[package.metadata.solid]</code>. Fast zero-LLVM Solid-focused Rust lowering directly to compact WASI P2.</p>
+        </a>
+        <a class="card" href="/langs/go" style="text-decoration:none;color:inherit;">
+          <div class="card-icon">GO</div>
+          <h3>Go <code>--go</code></h3>
+          <p>Go Modules (<code>go.mod</code>, <code>replace</code>) compiled into KiB-sized components with zero GC runtime bloat.</p>
+        </a>
+        <a class="card" href="/langs/c" style="text-decoration:none;color:inherit;">
+          <div class="card-icon">C</div>
+          <h3>C &amp; C++ <code>--c</code> / <code>--cpp</code></h3>
+          <p><code>CMakeLists.txt</code>, <code>meson.build</code>, <code>vcpkg.json</code>. Safe deterministic structs, classes, and vectors without LLVM.</p>
+        </a>
+        <a class="card" href="/langs/java" style="text-decoration:none;color:inherit;">
+          <div class="card-icon">JV</div>
+          <h3>Java <code>--java</code></h3>
+          <p>Modern Gradle (<code>settings.gradle.kts</code>, <code>build.gradle.kts</code>) ahead-of-time Wasm with zero JVM startup overhead.</p>
+        </a>
+        <a class="card" href="/langs/python" style="text-decoration:none;color:inherit;">
+          <div class="card-icon">PY</div>
+          <h3>Python <code>--python</code></h3>
+          <p>PEP 621 <code>pyproject.toml</code> &amp; <code>[tool.solid]</code>. Strictly typed (zero <code>Any</code>) ahead-of-time Wasm without CPython.</p>
+        </a>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;justify-content:center;gap:10px;margin-bottom:28px;">
+        <a class="btn btn-secondary" href="/langs/swift">Swift <code>--swift</code></a>
+        <a class="btn btn-secondary" href="/langs/cpp">C++ <code>--cpp</code></a>
+        <a class="btn btn-secondary" href="/langs/cs">C# <code>--cs</code></a>
+        <a class="btn btn-secondary" href="/langs/vb">Visual Basic <code>--vb</code></a>
+        <a class="btn btn-secondary" href="/langs/ruby">Ruby <code>--ruby</code></a>
+        <a class="btn btn-secondary" href="/langs/pages">Grexie Pages <code>--pages</code></a>
+      </div>
+      <div style="text-align:center;">
+        <a class="btn btn-primary" href="/langs/">Explore All 11 Language Specs &amp; Live Browser Compilers →</a>
       </div>
     </div>
   </section>
@@ -527,6 +582,7 @@ impl solid_core::NetworkTunnel for MyMeshTunnel {
     <div class="container footer-inner">
       <div><strong>Solid</strong> · Composable WASI Preview 2 Runtime · Pure Rust · MIT / Apache-2.0</div>
       <div class="footer-links">
+        <a href="/langs/">Language Compilers</a>
         <a href="/skill/SKILL.md">Agent Skill</a>
         <a href="/llms.txt">llms.txt</a>
         <a href="/wit/supervisor.wit">supervisor.wit</a>

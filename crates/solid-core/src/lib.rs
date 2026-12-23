@@ -27,6 +27,6 @@ pub use supervisor::{
     WorkerStatus,
 };
 pub use vfs::{
-    DenyFs, DirEntry, EmbeddedFs, FileStat, FileType, FsError, FsPolicy, FsResult, MemFs,
-    MountEntry, MountTable, OpenFlags, VfsHandle, VirtualFs,
+    DenyFs, DirEntry, EmbeddedFs, FileStat, FileType, FsError, FsPolicy, FsResult, HostDirFs,
+    MemFs, MountEntry, MountTable, OpenFlags, VfsHandle, VirtualFs,
 };

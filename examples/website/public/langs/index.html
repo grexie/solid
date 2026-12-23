@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Solid Multi-Language Compilers &amp; Bindings · Solid</title>
+  <link rel="alternate" type="text/markdown" href="/langs/index.md?raw=1">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/reader.css">
+  <script defer src="/lang-runner.js"></script>
+</head>
+<body class="reader">
+  <a class="skip" href="#article">Skip to content</a>
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="/">
+        <span class="brand-mark">S</span>
+        <span>Solid</span>
+      </a>
+      <a class="catalog" href="/langs/">Language Compilers</a>
+      <a class="raw" href="/langs/index.md?raw=1" type="text/markdown">
+        <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-4-13-3 16"/></svg>
+        <span>View </span>Markdown
+      </a>
+    </div>
+    <div class="progress" aria-hidden="true"></div>
+  </header>
+  <main>
+    <div class="mast">
+      <div class="measure">
+        <div class="identity">
+          <strong>SOLID-COMP</strong>
+          <span class="status">Embedded Pure Rust · Zero LLVM</span>
+          <span class="category">Architecture</span>
+        </div>
+        <h1>Solid Multi-Language Compilers &amp; Bindings</h1>
+        <div class="seal" aria-hidden="true">
+          <svg viewBox="0 0 260 260" fill="none">
+            <circle cx="130" cy="130" r="118" stroke="#2997ff" stroke-opacity=".24" stroke-dasharray="2 7"/>
+            <circle cx="130" cy="130" r="92" stroke="#64d2ff" stroke-opacity=".35"/>
+            <polygon points="130,38 208,83 208,177 130,222 52,177 52,83" stroke="#2997ff" stroke-width="1.6" stroke-opacity=".65" fill="rgba(0,113,227,0.10)"/>
+            <polygon points="130,68 182,98 182,162 130,192 78,162 78,98" stroke="#64d2ff" stroke-width="1.4" stroke-opacity=".8" fill="rgba(41,151,255,0.16)"/>
+            <circle cx="130" cy="130" r="14" fill="#64d2ff" fill-opacity=".85"/>
+          </svg>
+        </div>
+      </div>
+    </div>
+    <div class="measure layout">
+      <aside>
+        <details open><summary>On this page</summary><nav aria-label="Contents"><a href="#overview">Overview</a><a href="#supported-languages">Supported Languages</a><a href="#unified-compiler-architecture">Unified Compiler Architecture</a><a href="#plugin-architecture-solid-plugin-language-hosts-csolid-cache">Plugin Architecture: .solid-plugin Language Hosts &amp; .csolid Cache</a><a href="#watch-and-reload-development-solid-run-lang">Watch-and-Reload Development (solid run --&lt;lang&gt;)</a><a href="#runtime-stub-deduplication-in-solid-pkg">Runtime Stub Deduplication in solid pkg</a><a href="#multi-language-projects-without-runtime-bridges">Multi-Language Projects Without Runtime Bridges</a><a href="#browser-runnable-lazy-loaded-compilers">Browser-Runnable Lazy-Loaded Compilers</a></nav></details>
+        <div class="aside-links"><a class="back" href="/">← Solid Runtime Home</a></div>
+      </aside>
+      <article id="article">
+        <dl class="metadata"><dt>Architecture</dt><dd>Shared <code>LanguageFrontend</code> trait + Canonical <code>IrType</code> / <code>IrProgram</code> + Compact WASI Preview 2 Backend</dd><dt>Languages</dt><dd>11 embedded pure-Rust frontends (TypeScript, Rust, Go, C, C++, Swift, Java, Python, C#, Visual Basic, Ruby)</dd><dt>Toolchain</dt><dd>Zero LLVM, zero JVM, zero CLR, zero external runtimes embedded in <code>solid</code></dd><dt>Packaging</dt><dd>Modern per-language packaging standards + deduplicated per-language runtime stubs in <code>solid pkg</code></dd><dt>Interactive Playground</dt><dd>Lazy-loaded per-language browser Wasm compilers (<code>/compilers/solid-&lt;lang&gt;.wasm</code>) + metered backend sandbox (<code>/api/playground/compile</code>)</dd></dl>
+<h2 id="overview">Overview<a class="anchor" href="#overview" aria-label="Link to Overview">#</a></h2>
+<p>Solid embeds a unified, pure-Rust multi-language compiler infrastructure directly inside the <code>solid</code> CLI. Rather than maintaining eleven separate compilers or bundling heavy external toolchains like LLVM, V8, or a JVM, every language frontend parses its native project tree and idioms into <strong>one canonical type system (<code>IrType</code>)</strong> and <strong>one canonical intermediate representation (<code>IrProgram</code>)</strong>.</p>
+<p>A single compact WebAssembly backend compiles canonical IR directly into validated WASI Preview 2 (<code>wasip2</code>) components with deterministic memory layout, minimal binary size, and zero ambient host authority.</p>
+<h2 id="supported-languages">Supported Languages<a class="anchor" href="#supported-languages" aria-label="Link to Supported Languages">#</a></h2>
+<p>Click any language specification below to inspect its packaging standard, type mappings, Solid manifest integration, differences from the official compiler, and live runnable code snippets.</p>
+<div class="lang-grid">
+<a class="lang-card" href="/langs/typescript"><div class="lang-card-top"><span class="lang-code">SOL-TS</span><span class="lang-flag">solid build --typescript</span></div><h3>TypeScript</h3><p>Strict zero-any TypeScript compiler with number -&gt; f64, deep type traversal, and package.json solid manifests.</p><div class="lang-pkg">npm package.json + tsconfig.json</div></a>
+<a class="lang-card" href="/langs/rust"><div class="lang-card-top"><span class="lang-code">SOL-RS</span><span class="lang-flag">solid build --rust</span></div><h3>Rust</h3><p>Solid-focused Rust syntax lowering directly to canonical Solid IR with zero LLVM dependency.</p><div class="lang-pkg">Cargo.toml + [package.metadata.solid]</div></a>
+<a class="lang-card" href="/langs/go"><div class="lang-card-top"><span class="lang-code">SOL-GO</span><span class="lang-flag">solid build --go</span></div><h3>Go</h3><p>Go module packages, structs, methods, slices, and defer compiled directly into compact WASI P2 components.</p><div class="lang-pkg">go.mod + multi-file packages</div></a>
+<a class="lang-card" href="/langs/c"><div class="lang-card-top"><span class="lang-code">SOL-C</span><span class="lang-flag">solid build --c</span></div><h3>C</h3><p>Deterministic C11-style procedural code with structs, arrays, and printf without libc bloat or LLVM.</p><div class="lang-pkg">CMakeLists.txt / meson.build / Makefile</div></a>
+<a class="lang-card" href="/langs/cpp"><div class="lang-card-top"><span class="lang-code">SOL-CPP</span><span class="lang-flag">solid build --cpp</span></div><h3>C++</h3><p>Modern C++ classes, namespaces, auto, std::cout, and std::vector compiled to compact Solid IR.</p><div class="lang-pkg">CMakeLists.txt / vcpkg.json / meson.build</div></a>
+<a class="lang-card" href="/langs/swift"><div class="lang-card-top"><span class="lang-code">SOL-SW</span><span class="lang-flag">solid build --swift</span></div><h3>Swift</h3><p>Expressive Swift functions, structs, classes, optionals, and string interpolation targeting WASI Preview 2.</p><div class="lang-pkg">SwiftPM Package.swift</div></a>
+<a class="lang-card" href="/langs/java"><div class="lang-card-top"><span class="lang-code">SOL-JV</span><span class="lang-flag">solid build --java</span></div><h3>Java</h3><p>Modern Gradle multi-project Java classes, methods, records, and collections with zero JVM startup overhead.</p><div class="lang-pkg">Gradle build.gradle.kts / pom.xml</div></a>
+<a class="lang-card" href="/langs/python"><div class="lang-card-top"><span class="lang-code">SOL-PY</span><span class="lang-flag">solid build --python</span></div><h3>Python</h3><p>Typed Python with strict zero-Any enforcement, f-strings, dataclasses, and list comprehensions.</p><div class="lang-pkg">PEP 621 pyproject.toml + [tool.solid]</div></a>
+<a class="lang-card" href="/langs/cs"><div class="lang-card-top"><span class="lang-code">SOL-CS</span><span class="lang-flag">solid build --cs</span></div><h3>C#</h3><p>Modern C# classes, records, properties, string interpolation, and Console.WriteLine without a CLR runtime.</p><div class="lang-pkg">SDK-style *.csproj + ProjectReference</div></a>
+<a class="lang-card" href="/langs/vb"><div class="lang-card-top"><span class="lang-code">SOL-VB</span><span class="lang-flag">solid build --vb</span></div><h3>Visual Basic</h3><p>Visual Basic Module/Sub/Function/Class programs compiled straight into deterministic WASI P2 modules.</p><div class="lang-pkg">SDK-style *.vbproj + ProjectReference</div></a>
+<a class="lang-card" href="/langs/ruby"><div class="lang-card-top"><span class="lang-code">SOL-RB</span><span class="lang-flag">solid build --ruby</span></div><h3>Ruby</h3><p>Idiomatic Ruby classes, def/end methods, string interpolation, and arrays compiled to compact Wasm.</p><div class="lang-pkg">Bundler Gemfile + *.gemspec</div></a>
+<a class="lang-card" href="/langs/pages"><div class="lang-card-top"><span class="lang-code">SOL-PG</span><span class="lang-flag">solid build --pages</span></div><h3>Grexie Pages</h3><p>Compile a directory of GitHub Markdown, header/sidebar/footer layouts, cascading CSS, social embeds, and [login] into a portable .solid site.</p><div class="lang-pkg">GitHub Markdown + Cascading CSS (pages.grexie.com)</div></a>
+</div>
+<h2 id="unified-compiler-architecture">Unified Compiler Architecture<a class="anchor" href="#unified-compiler-architecture" aria-label="Link to Unified Compiler Architecture">#</a></h2>
+<div class="listing"><div class="tools"><span>text</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>  TypeScript (.ts / package.json)  ─┐
+  Rust (.rs / Cargo.toml)          ─┤
+  Go (.go / go.mod)                ─┤
+  C / C++ (CMake / Meson / vcpkg)  ─┤
+  Swift (.swift / Package.swift)   ─┼─► LanguageFrontend ─► Canonical IrProgram
+  Java (.java / Gradle)            ─┤                           │
+  Python (.py / pyproject.toml)    ─┤                 Cross-Language IR Linker
+  C# (.cs / *.csproj)              ─┤                           │
+  Visual Basic (.vb / *.vbproj)    ─┤                 Compact Core Wasm Codegen
+  Ruby (.rb / Gemfile / gemspec)   ─┘                           │
+                                                     WASI Preview 2 Component
+                                                                │
+                                                  .solid Artifact + Runtime Stub
+                                                   (deduped on `solid pkg`)</code></pre></div>
+<h3 id="shared-canonical-type-system-irtype">Shared Canonical Type System (<code>IrType</code>)<a class="anchor" href="#shared-canonical-type-system-irtype" aria-label="Link to Shared Canonical Type System (`IrType`)">#</a></h3>
+<p>All eleven languages map their native primitive and composite types onto one canonical ABI so modules written in different languages can interoperate without marshaling across multiple language runtimes:</p>
+<div class="table-scroll" role="region" tabindex="0"><table><thead><tr><th>Canonical Solid IR Type</th><th>Core Wasm Representation</th><th>Notes</th></tr></thead><tbody><tr><td><code>IrType::Number</code></td><td><code>f64</code></td><td>IEEE-754 double precision (<code>number</code> in TS, <code>f64</code>/<code>float64</code>/<code>double</code>/<code>float</code> across languages)</td></tr><tr><td><code>IrType::BigInt</code></td><td><code>i64</code></td><td>64-bit signed integer (<code>bigint</code>, <code>i64</code>, <code>int64</code>, <code>long</code>, <code>Long</code>)</td></tr><tr><td><code>IrType::Int32</code></td><td><code>i32</code></td><td>32-bit signed integer (<code>i32</code>, <code>int32</code>, <code>int</code>, <code>Integer</code>)</td></tr><tr><td><code>IrType::Boolean</code></td><td><code>i32</code> (<code>0</code> or <code>1</code>)</td><td>Strict boolean semantics</td></tr><tr><td><code>IrType::String</code></td><td><code>i32</code> (len-prefixed UTF-8 heap ptr)</td><td>Immutable UTF-8 strings in shared bump-allocated linear memory</td></tr><tr><td><code>IrType::Array&lt;T&gt;</code></td><td><code>i32</code> (<code>[len, cap, data_ptr]</code>)</td><td>Contiguous typed growable arrays</td></tr><tr><td><code>IrType::Object</code> / <code>IrType::Class</code></td><td><code>i32</code> (aligned field record)</td><td>Deterministic field offsets and class tags</td></tr><tr><td><code>IrType::Union</code></td><td>Unboxed scalar, nullable ptr, or tagged box</td><td>Discriminated unions &amp; optionals with zero dynamic <code>any</code></td></tr></tbody></table></div>
+<h2 id="plugin-architecture-solid-plugin-language-hosts-csolid-cache">Plugin Architecture: <code>.solid-plugin</code> Language Hosts &amp; <code>.csolid</code> Cache<a class="anchor" href="#plugin-architecture-solid-plugin-language-hosts-csolid-cache" aria-label="Link to Plugin Architecture: `.solid-plugin` Language Hosts &amp; `.csolid` Cache">#</a></h2>
+<p>Each of the 11 language compilers is individually compiled into a standalone WASI Preview 2 <strong>Language Host Plugin</strong> (<code>&lt;lang&gt;.solid-plugin</code>) placed in the same directory as the <code>solid</code> runtime binary:</p>
+<div class="listing"><div class="tools"><span>text</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>bin/
+├── solid
+├── typescript.solid-plugin
+├── rust.solid-plugin
+├── go.solid-plugin
+├── c.solid-plugin
+├── cpp.solid-plugin
+├── swift.solid-plugin
+├── java.solid-plugin
+├── python.solid-plugin
+├── cs.solid-plugin
+├── vb.solid-plugin
+└── ruby.solid-plugin</code></pre></div>
+<p>Solid cleanly separates <strong>plugin discovery</strong> from <strong>on-demand Wasmtime compilation and execution</strong>:</p>
+<ol><li><strong>Fast Header-Only Enumeration:</strong> Every <code>.solid-plugin</code> embeds a compact JSON <code>PluginManifestMeta</code> header (<code>protocol</code>, <code>kind</code>, <code>language</code>, <code>cli_flags</code>, <code>extensions</code>, <code>manifests</code>, <code>description</code>) at the front of the file. Running <code>solid --help</code> never touches plugins at all, and <code>solid plugins</code> enumerates all installed plugins in microseconds by reading only ~300 bytes per header — <strong>without reading Wasm payloads or initializing Wasmtime</strong>.</li><li><strong>On-Demand Wasmtime Compilation &amp; <code>.csolid</code> Cache in <code>tmp</code>:</strong> When <code>solid build --&lt;lang&gt;</code> or <code>solid run --&lt;lang&gt;</code> actually invokes a language host, Solid compiles ONLY that plugin with Wasmtime and atomically caches the precompiled native artifact as <code>&lt;name&gt;-&lt;sha16&gt;-&lt;os&gt;-&lt;arch&gt;-wt50.csolid</code> (with <code>CSOLID01</code> magic + source &amp; payload SHA-256 verification) in <code>tmp/solid-csolid-cache/</code>. Subsequent invocations deserialize the <code>.csolid</code> in milliseconds; watch mode keeps the component hot in memory across every incremental rebuild.</li><li><strong>Sandboxed &amp; Extensible for Future Plugins:</strong> Every <code>.solid-plugin</code> executes inside Solid&#x27;s own Wasmtime <code>Supervisor</code> with <code>NetPolicy::Deny</code> (a compiler plugin can never make outbound network calls). Future plugin kinds (linters, formatters, deployers, code generators) use the exact same <code>.solid-plugin</code> envelope, header enumeration, <code>.csolid</code> cache, and <code>solid plugins &lt;name&gt; [args...]</code> execution path.</li></ol>
+<div class="listing"><div class="tools"><span>bash</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code># Fast header-only enumeration of all installed .solid-plugin files
+solid plugins
+
+# Optionally pre-warm all plugins into .csolid files in tmp
+solid plugins --warm
+
+# Inspect any .solid-plugin manifest or .csolid cache file
+solid inspect ./ruby.solid-plugin</code></pre></div>
+<h2 id="watch-and-reload-development-solid-run-lang">Watch-and-Reload Development (<code>solid run --&lt;lang&gt;</code>)<a class="anchor" href="#watch-and-reload-development-solid-run-lang" aria-label="Link to Watch-and-Reload Development (`solid run --&lt;lang&gt;`)">#</a></h2>
+<p>Every language supports instant incremental watch-and-reload execution:</p>
+<div class="listing"><div class="tools"><span>bash</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>solid run --typescript .
+solid run --rust .
+solid run --java .
+solid run --ruby .</code></pre></div>
+<p>The watcher tracks SHA-256 content fingerprints across all resolved source files, project manifests, and newly added files:</p>
+<ol><li><strong>Incremental Recompilation:</strong> Only recompiles when content hashes change.</li><li><strong>Last-Good Build Retention:</strong> If a save introduces a syntax or type error (such as an implicit <code>any</code> in TypeScript), Solid prints the diagnostic and <strong>retains the last successful build</strong> without tearing down the running service.</li><li><strong>Atomic Restart:</strong> Execution restarts only after the replacement WASI Preview 2 component compiles and validates cleanly.</li><li><strong>Single-Shot Mode:</strong> Pass <code>--once</code> to compile and execute once without watching (ideal for CI and tests).</li></ol>
+<h2 id="runtime-stub-deduplication-in-solid-pkg">Runtime Stub Deduplication in <code>solid pkg</code><a class="anchor" href="#runtime-stub-deduplication-in-solid-pkg" aria-label="Link to Runtime Stub Deduplication in `solid pkg`">#</a></h2>
+<p>Each language <code>.solid</code> artifact embeds a small deterministic language runtime reference stub (<code>SRT1</code> section with SHA-256 digest and version). When <code>solid pkg</code> or <code>solid bundle</code> merges multiple <code>.solid</code> artifacts into a single portable bundle or self-booting executable (<code>SOLARC02</code>), identical language runtime stubs are <strong>automatically deduplicated into a shared archive runtime table</strong> and stripped from individual module envelopes.</p>
+<p>Inspect any artifact or bundle to verify deduplication:</p>
+<div class="listing"><div class="tools"><span>bash</span><button type="button" class="btn-copy-static">Copy</button></div><pre><code>solid inspect dist/my-bundle.solid</code></pre></div>
+<h2 id="multi-language-projects-without-runtime-bridges">Multi-Language Projects Without Runtime Bridges<a class="anchor" href="#multi-language-projects-without-runtime-bridges" aria-label="Link to Multi-Language Projects Without Runtime Bridges">#</a></h2>
+<p>Because every frontend lowers into <code>IrProgram</code>, Solid&#x27;s IR linker (<code>link_ir_programs</code>) can combine modules authored in TypeScript, Rust, Python, Go, or Ruby into one WASI Preview 2 component with shared linear memory, shared function tables, and zero FFI boundary overhead.</p>
+<h2 id="browser-runnable-lazy-loaded-compilers">Browser-Runnable Lazy-Loaded Compilers<a class="anchor" href="#browser-runnable-lazy-loaded-compilers" aria-label="Link to Browser-Runnable Lazy-Loaded Compilers">#</a></h2>
+<p>Every runnable snippet on these documentation pages supports two execution modes:</p>
+<ul><li><strong>Run in Browser (Wasm):</strong> Lazy-loads ONLY the active language&#x27;s compiler binary (<code>/compilers/solid-&lt;lang&gt;.wasm</code>), compiles your code directly in your browser tab, and executes the resulting Wasm module locally via a lightweight JS WASI Preview 2 shim. Experimenting with Ruby never downloads the C++ or TypeScript compiler frontend.</li><li><strong>Run in Metered Sandbox:</strong> Sends your code to <code>POST /api/playground/compile</code>, compiles it to a validated WASI Preview 2 component on Solid&#x27;s backend, and runs it inside an isolated <code>FsPolicy::Deny</code> + <code>NetPolicy::Deny</code> sandbox reporting exact Wasmtime fuel consumption and wall-clock execution time.</li></ul>
+      </article>
+    </div>
+  </main>
+  <footer class="measure">
+    <a href="/langs/">Solid Language Compilers (11 Languages)</a>
+    <a href="/#playground">Live Metered Sandbox</a>
+    <a href="#top">Back to top ↑</a>
+  </footer>
+</body>
+</html>

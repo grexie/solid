@@ -1,7 +1,14 @@
+mod deploy;
 mod playground;
+mod plugins;
+mod stack_runner;
 
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use sha2::{Digest, Sha256};
+use solid_compiler::{
+    build_with_pipeline, compile_to_memory, Language, PipelineOptions,
+};
 use solid_core::{
     generate_debug_token, FsPolicy, MeteringConfig, NetPolicy, SolidEngine, Supervisor,
     WorkerOutcome, WorkerSpec,
@@ -11,10 +18,93 @@ use solid_pkg::{
     load_solid_bundle_bytes, package_bundle, package_executable, parse_ed25519_signing_key,
     AppMode, PackedBundle, SolidArtifact,
 };
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+#[derive(Args, Debug, Clone, Default)]
+#[group(multiple = false)]
+struct LangFlags {
+    /// Compile/run a TypeScript project or file (npm package.json / tsconfig.json, strict no-any).
+    #[arg(long, visible_alias = "ts")]
+    typescript: bool,
+
+    /// Compile/run a Solid-focused Rust project or file (Cargo.toml).
+    #[arg(long)]
+    rust: bool,
+
+    /// Compile/run a Solid-focused Go project or file (go.mod).
+    #[arg(long)]
+    go: bool,
+
+    /// Compile/run a Solid-focused C project or file (CMakeLists.txt / meson.build / Makefile).
+    #[arg(long)]
+    c: bool,
+
+    /// Compile/run a Solid-focused C++ project or file (CMakeLists.txt / meson.build / vcpkg.json).
+    #[arg(long)]
+    cpp: bool,
+
+    /// Compile/run a Solid-focused Swift project or file (Package.swift).
+    #[arg(long)]
+    swift: bool,
+
+    /// Compile/run a Solid-focused Java project or file (Gradle build.gradle.kts / pom.xml).
+    #[arg(long)]
+    java: bool,
+
+    /// Compile/run a Solid-focused Python project or file (PEP 621 pyproject.toml, strict no-Any).
+    #[arg(long)]
+    python: bool,
+
+    /// Compile/run a Solid-focused C# project or file (SDK-style *.csproj).
+    #[arg(long, visible_alias = "csharp")]
+    cs: bool,
+
+    /// Compile/run a Solid-focused Visual Basic project or file (SDK-style *.vbproj).
+    #[arg(long, visible_alias = "visual-basic")]
+    vb: bool,
+
+    /// Compile/run a Solid-focused Ruby project or file (Bundler Gemfile / *.gemspec).
+    #[arg(long)]
+    ruby: bool,
+
+    /// Compile/serve a Grexie Pages Markdown site (https://pages.grexie.com: GFM, cascading CSS, header/sidebar/footer, social embeds, [login]).
+    #[arg(long)]
+    pages: bool,
+}
+
+impl LangFlags {
+    fn selected(&self) -> Option<Language> {
+        if self.typescript {
+            Some(Language::TypeScript)
+        } else if self.rust {
+            Some(Language::Rust)
+        } else if self.go {
+            Some(Language::Go)
+        } else if self.c {
+            Some(Language::C)
+        } else if self.cpp {
+            Some(Language::Cpp)
+        } else if self.swift {
+            Some(Language::Swift)
+        } else if self.java {
+            Some(Language::Java)
+        } else if self.python {
+            Some(Language::Python)
+        } else if self.cs {
+            Some(Language::CSharp)
+        } else if self.vb {
+            Some(Language::VisualBasic)
+        } else if self.ruby {
+            Some(Language::Ruby)
+        } else {
+            None
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -29,10 +119,17 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Run a .solid artifact, .wasm component, or .wat source file.
+    /// Run a .solid artifact, .wasm component, .wat file, or watch-and-run a source project (--typescript, --rust, --go, ...).
     Run {
-        /// Path to the .solid, .wasm, or .wat file.
+        /// Path to the .solid, .wasm, .wat, solid.toml, or source directory/file.
         input: PathBuf,
+
+        #[command(flatten)]
+        lang: LangFlags,
+
+        /// Run source project once and exit without watching for file changes.
+        #[arg(long, alias = "no-watch")]
+        once: bool,
 
         /// Fuel instruction budget for execution (enables fuel metering).
         #[arg(long)]
@@ -75,16 +172,19 @@ enum Commands {
         args: Vec<String>,
     },
 
-    /// Compile a .wat or .wasm file into a portable .solid envelope artifact.
+    /// Compile a .wat, .wasm, solid.toml, or source language project (--typescript, --rust, --go, --c, --cpp, --swift, --java, --python, --cs, --vb, --ruby) into a compact .solid artifact.
     Build {
-        /// Input .wat or .wasm file.
+        /// Input .wat, .wasm, solid.toml, or source project directory/file.
         input: PathBuf,
 
-        /// Output .solid file path.
-        #[arg(short, long)]
-        output: PathBuf,
+        #[command(flatten)]
+        lang: LangFlags,
 
-        /// Optional artifact name (defaults to input file stem).
+        /// Output .solid file path (defaults to `<name>.solid` when building a source project).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+
+        /// Optional artifact name (defaults to package/manifest name or input file stem).
         #[arg(long)]
         name: Option<String>,
 
@@ -95,6 +195,18 @@ enum Commands {
         /// Optional 32-byte hex Ed25519 signing seed to sign the .solid envelope.
         #[arg(long)]
         sign_key: Option<String>,
+
+        /// Optional plugin kind metadata to embed in a `.solid-plugin` header (e.g. `language-host`, `linter`).
+        #[arg(long)]
+        plugin_kind: Option<String>,
+
+        /// Optional language name when building a `language-host` `.solid-plugin`.
+        #[arg(long)]
+        plugin_lang: Option<String>,
+
+        /// Optional one-line description stored in the `.solid-plugin` manifest header.
+        #[arg(long)]
+        plugin_desc: Option<String>,
     },
 
     /// Package a solid.toml manifest, .solid modules, and VFS mounts into a single executable
@@ -165,12 +277,63 @@ enum Commands {
         token: Option<String>,
     },
 
+    /// List discovered .solid-plugin extensions (fast header-only enumeration) or execute one via Wasmtime.
+    Plugins {
+        /// Optional plugin name (or language) to execute directly via Wasmtime (`solid plugins <name> [args...]`).
+        name: Option<String>,
+
+        /// Precompile all discovered plugins into `.csolid` cache files in tmp.
+        #[arg(long)]
+        warm: bool,
+
+        /// Arguments passed to the plugin when executing directly.
+        #[arg(trailing_var_arg = true)]
+        args: Vec<String>,
+    },
+
+    /// Deploy a solid-stack.yml / solid-stack.yaml stack (atomically) or single app to Solid Hosted
+    /// with browser WebAuthn Passkey authentication.
+    Deploy {
+        /// Path to solid-stack.yml, solid-stack.yaml, solid.toml, .solid file, or directory (defaults to '.').
+        path: Option<PathBuf>,
+
+        /// Solid Hosted endpoint URL (defaults to SOLID_HOSTED_URL or https://solid.grexie.com).
+        #[arg(long)]
+        endpoint: Option<String>,
+
+        /// Optional stack or app name override.
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Optional explicit bearer token override (or SOLID_TOKEN env var).
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Force fresh browser Passkey authentication even if credentials are cached.
+        #[arg(long)]
+        login: bool,
+    },
+
+    /// Authenticate with Solid Hosted via WebAuthn Passkey in your browser.
+    Login {
+        /// Solid Hosted endpoint URL (defaults to SOLID_HOSTED_URL or https://solid.grexie.com).
+        #[arg(long)]
+        endpoint: Option<String>,
+    },
+
+    /// Clear cached Solid Hosted CLI credentials.
+    Logout {
+        /// Solid Hosted endpoint URL (defaults to SOLID_HOSTED_URL or https://solid.grexie.com).
+        #[arg(long)]
+        endpoint: Option<String>,
+    },
+
     /// Generate a fresh Ed25519 keypair for signing .solid artifacts and packaged executables.
     Keygen,
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
-enum UiModeArg {
+pub(crate) enum UiModeArg {
     Cli,
     Dom,
     Mock,
@@ -194,9 +357,15 @@ async fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
+    // Phase 1: Fast header-only discovery of `*.solid-plugin` manifests next to the solid runtime
+    // (does NOT read Wasm payloads or initialize Wasmtime; `solid --help` never even reaches here!).
+    let plugin_host = Arc::new(plugins::PluginHost::discover_at_startup()?);
+
     match cli.command {
         Commands::Run {
             input,
+            lang,
+            once,
             fuel,
             timeout_ms,
             epoch_ms,
@@ -208,28 +377,80 @@ async fn main() -> Result<()> {
             debug_token,
             args,
         } => {
-            cmd_run(
-                input,
-                fuel,
-                timeout_ms,
-                epoch_ms,
-                max_memory,
-                bind,
-                sandbox,
-                ui,
-                debug_addr,
-                debug_token,
-                args,
-            )
-            .await
+            if lang.pages {
+                cmd_run_pages_watched(
+                    input,
+                    once,
+                    fuel,
+                    timeout_ms,
+                    epoch_ms,
+                    max_memory,
+                    bind,
+                    debug_addr,
+                    debug_token,
+                )
+                .await
+            } else if let Some(language) = lang.selected() {
+                cmd_run_source_watched(
+                    plugin_host,
+                    language,
+                    input,
+                    once,
+                    fuel,
+                    timeout_ms,
+                    epoch_ms,
+                    max_memory,
+                    bind,
+                    sandbox,
+                    ui,
+                    debug_addr,
+                    debug_token,
+                    args,
+                )
+                .await
+            } else {
+                cmd_run(
+                    input,
+                    fuel,
+                    timeout_ms,
+                    epoch_ms,
+                    max_memory,
+                    bind,
+                    sandbox,
+                    ui,
+                    debug_addr,
+                    debug_token,
+                    args,
+                )
+                .await
+            }
         }
         Commands::Build {
             input,
+            lang,
             output,
             name,
             precompile,
             sign_key,
-        } => cmd_build(input, output, name, precompile, sign_key),
+            plugin_kind,
+            plugin_lang,
+            plugin_desc,
+        } => {
+            cmd_build(
+                plugin_host,
+                input,
+                lang.selected(),
+                lang.pages,
+                output,
+                name,
+                precompile,
+                sign_key,
+                plugin_kind,
+                plugin_lang,
+                plugin_desc,
+            )
+            .await
+        }
         Commands::Pkg {
             manifest,
             output,
@@ -247,11 +468,38 @@ async fn main() -> Result<()> {
         } => cmd_bundle(entry, modules, output, name, mounts, sign_key),
         Commands::Inspect { path } => cmd_inspect(path),
         Commands::Debug { url, action, token } => cmd_debug(url, action, token).await,
+        Commands::Plugins { name, warm, args } => cmd_plugins(&plugin_host, name, warm, args).await,
+        Commands::Deploy {
+            path,
+            endpoint,
+            name,
+            token,
+            login,
+        } => {
+            let ep = resolve_hosted_endpoint(endpoint);
+            deploy::cmd_deploy(path, ep, name, token, login).await
+        }
+        Commands::Login { endpoint } => {
+            let ep = resolve_hosted_endpoint(endpoint);
+            deploy::browser_passkey_login(&ep).await?;
+            Ok(())
+        }
+        Commands::Logout { endpoint } => {
+            let ep = resolve_hosted_endpoint(endpoint);
+            deploy::cmd_logout(&ep)
+        }
         Commands::Keygen => cmd_keygen(),
     }
 }
 
-fn attach_optional_extensions(supervisor: &Supervisor, ui_mode: UiModeArg) {
+fn resolve_hosted_endpoint(explicit: Option<String>) -> String {
+    explicit
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("SOLID_HOSTED_URL").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| deploy::DEFAULT_HOSTED_ENDPOINT.to_string())
+}
+
+pub(crate) fn attach_optional_extensions(supervisor: &Supervisor, ui_mode: UiModeArg) {
     supervisor.add_extension(Arc::new(solid_pkg::SolidLoaderExtension::new()));
     #[cfg(feature = "crypto")]
     {
@@ -302,7 +550,16 @@ async fn boot_embedded_bundle(
     extra_args: Vec<String>,
 ) -> Result<()> {
     if verify_sig {
-        bundle.verify(None)?;
+        if let Ok(trusted_str) = std::env::var("SOLID_TRUSTED_KEY") {
+            if !trusted_str.trim().is_empty() {
+                let vk = solid_pkg::parse_ed25519_public_key(&trusted_str)?;
+                bundle.verify(Some(&vk))?;
+            } else {
+                bundle.verify_self_signed()?;
+            }
+        } else {
+            bundle.verify_self_signed()?;
+        }
     }
 
     let metering = bundle.manifest.metering_config();
@@ -393,6 +650,21 @@ async fn cmd_run(
     debug_token: Option<String>,
     args: Vec<String>,
 ) -> Result<()> {
+    // Support running a solid-stack.yml / solid-stack.yaml stack locally!
+    if let Some(stack_file) = solid_pkg::SolidStackManifest::find_in_path(&input) {
+        return stack_runner::cmd_run_stack(
+            stack_file,
+            fuel,
+            timeout_ms,
+            epoch_ms,
+            max_memory,
+            bind,
+            sandbox,
+            ui,
+        )
+        .await;
+    }
+
     // Support running a solid.toml manifest directly without a `solid pkg` step!
     if input.extension().and_then(|s| s.to_str()) == Some("toml") {
         let manifest_raw = std::fs::read_to_string(&input)
@@ -444,6 +716,7 @@ async fn cmd_run(
             manifest,
             manifest_raw,
             modules,
+            runtimes: BTreeMap::new(),
             mounts,
             footer: solid_pkg::PackageFooter {
                 version: 1,
@@ -531,6 +804,624 @@ async fn cmd_run(
     handle_outcome(&report.outcome)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn cmd_run_pages_watched(
+    input: PathBuf,
+    once: bool,
+    fuel: Option<u64>,
+    timeout_ms: Option<u64>,
+    epoch_ms: Option<u64>,
+    max_memory: Option<usize>,
+    bind: String,
+    debug_addr: Option<String>,
+    debug_token: Option<String>,
+) -> Result<()> {
+    let mut last_good = solid_compiler::compile_pages_tree(&input, None)
+        .with_context(|| format!("failed to compile Grexie Pages site '{}'", input.display()))?;
+    let mut snapshot = snapshot_pages_dir(&last_good.project_root, &last_good.watched_files);
+
+    let epoch_interval = epoch_ms
+        .or_else(|| timeout_ms.map(|_| 10))
+        .map(Duration::from_millis);
+    let metering = MeteringConfig {
+        fuel,
+        epoch_interval,
+        max_memory_bytes: max_memory,
+    };
+    let engine = SolidEngine::new(metering)?;
+    let supervisor = Supervisor::new_root(engine.clone());
+    let _debug_srv = maybe_start_debug_server(&supervisor, debug_addr, debug_token).await?;
+    attach_optional_extensions(&supervisor, UiModeArg::Cli);
+
+    let component = engine.compile_component(solid_compiler::PAGES_SERVER_WASM)?;
+    let addr: SocketAddr = bind
+        .parse()
+        .with_context(|| format!("invalid bind address '{bind}'"))?;
+
+    let build_pages_spec = |site: &solid_compiler::CompiledPagesSite| -> Result<WorkerSpec> {
+        let mut public_files = BTreeMap::new();
+        for (k, v) in &site.vfs_files {
+            public_files.insert(k.clone(), bytes::Bytes::from(v.clone()));
+        }
+        let mut mounts = vec![solid_core::MountEntry::new(
+            "/public",
+            Arc::new(solid_core::EmbeddedFs::from_files(public_files)),
+            true,
+        )];
+        if let Ok(host_fs) = solid_core::HostDirFs::new(&site.project_root, false) {
+            mounts.push(solid_core::MountEntry::new(
+                "/content",
+                Arc::new(host_fs),
+                false,
+            ));
+        }
+        let mut spec = WorkerSpec::from_component(component.clone())
+            .with_args(vec![site.artifact_name.clone()])
+            .with_env(std::env::vars().collect())
+            .with_fs_policy(FsPolicy::MountTable(mounts))
+            .with_net_policy(NetPolicy::Deny);
+        if let Some(f) = fuel {
+            spec = spec.with_fuel(f);
+        }
+        if let Some(ms) = timeout_ms {
+            spec = spec.with_timeout(Duration::from_millis(ms));
+        }
+        if let Some(mem) = max_memory {
+            spec = spec.with_max_memory_bytes(mem);
+        }
+        Ok(spec)
+    };
+
+    let spec = build_pages_spec(&last_good)?;
+    let mut running_http = Some(supervisor.serve_http(spec, addr).await?);
+    let local_addr = running_http.as_ref().unwrap().local_addr();
+    eprintln!(
+        "solid: serving Grexie Pages '{}' ({} page(s)) on http://{} (https://pages.grexie.com)",
+        last_good.artifact_name, last_good.page_count, local_addr
+    );
+
+    if once {
+        tokio::signal::ctrl_c().await?;
+        if let Some(srv) = running_http.take() {
+            srv.shutdown().await;
+        }
+        return Ok(());
+    }
+
+    eprintln!(
+        "solid: watching '{}' ({} file(s); live admin edits write to local directory) — press Ctrl-C to stop",
+        last_good.project_root.display(),
+        snapshot.len()
+    );
+
+    let shutdown = tokio::signal::ctrl_c();
+    tokio::pin!(shutdown);
+    let mut interval = tokio::time::interval(Duration::from_millis(250));
+    interval.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                if let Some(srv) = running_http.take() {
+                    srv.shutdown().await;
+                }
+                break;
+            }
+            _ = interval.tick() => {
+                let current = snapshot_pages_dir(&last_good.project_root, &last_good.watched_files);
+                if current == snapshot {
+                    continue;
+                }
+                let changed: Vec<PathBuf> = current
+                    .iter()
+                    .filter(|(k, v)| snapshot.get(*k) != Some(*v))
+                    .map(|(k, _)| k.clone())
+                    .chain(
+                        snapshot
+                            .keys()
+                            .filter(|k| !current.contains_key(*k))
+                            .cloned(),
+                    )
+                    .collect();
+                snapshot = current;
+                eprintln!(
+                    "solid: detected change in {} ({} file(s)); rebuilding Grexie Pages...",
+                    changed.first().map(|p| p.display().to_string()).unwrap_or_else(|| "site".into()),
+                    changed.len()
+                );
+                match solid_compiler::compile_pages_tree(&input, None) {
+                    Ok(replacement) => {
+                        match build_pages_spec(&replacement) {
+                            Ok(new_spec) => {
+                                last_good = replacement;
+                                snapshot = snapshot_pages_dir(&last_good.project_root, &last_good.watched_files);
+                                if let Some(srv) = running_http.take() {
+                                    srv.shutdown().await;
+                                }
+                                let srv = supervisor.serve_http(new_spec, addr).await?;
+                                eprintln!(
+                                    "solid: Grexie Pages reloaded ({} page(s)) on http://{}",
+                                    last_good.page_count,
+                                    srv.local_addr()
+                                );
+                                running_http = Some(srv);
+                            }
+                            Err(e) => {
+                                eprintln!("solid: pages reload spec error (retaining last good build): {e}");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("solid: pages rebuild failed (retaining last good build): {e}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn snapshot_pages_dir(
+    root: &std::path::Path,
+    extra_watched: &[PathBuf],
+) -> BTreeMap<PathBuf, (u64, u128)> {
+    let mut out = BTreeMap::new();
+    fn walk(dir: &std::path::Path, out: &mut BTreeMap<PathBuf, (u64, u128)>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            if matches!(fname.as_str(), ".git" | "node_modules" | "target" | "dist" | ".DS_Store")
+                || (fname.starts_with('.')
+                    && !matches!(
+                        fname.as_str(),
+                        ".well-known" | ".categories.yml" | ".tags.yml" | ".authors.yml"
+                    ))
+            {
+                continue;
+            }
+            if p.is_dir() {
+                walk(&p, out);
+            } else if let Ok(meta) = std::fs::metadata(&p) {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                out.insert(p, (meta.len(), mtime));
+            }
+        }
+    }
+    walk(root, &mut out);
+    for p in extra_watched {
+        if let Ok(meta) = std::fs::metadata(p) {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            out.insert(p.clone(), (meta.len(), mtime));
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_run_source_watched(
+    plugin_host: Arc<plugins::PluginHost>,
+    language: Language,
+    input: PathBuf,
+    once: bool,
+    fuel: Option<u64>,
+    timeout_ms: Option<u64>,
+    epoch_ms: Option<u64>,
+    max_memory: Option<usize>,
+    bind: String,
+    sandbox: bool,
+    ui: UiModeArg,
+    debug_addr: Option<String>,
+    debug_token: Option<String>,
+    args: Vec<String>,
+) -> Result<()> {
+    let compile_once = |ph: Arc<plugins::PluginHost>, lang: Language, inp: PathBuf| async move {
+        if ph.has_language_host(lang) {
+            ph.compile_project_to_memory(lang, &inp, None)
+                .await
+                .map(|(art, _)| art)
+        } else {
+            compile_to_memory(lang, &inp, None).map_err(|e| anyhow::anyhow!("{e}"))
+        }
+    };
+
+    let compiled = compile_once(plugin_host.clone(), language, input.clone())
+        .await
+        .with_context(|| format!("failed to compile {language} project '{}'", input.display()))?;
+
+    let mut last_good = compiled;
+    let mut snapshot = snapshot_watched_files(language, &last_good.project_root, &last_good.watched_files);
+
+    let effective_fuel = fuel.or_else(|| {
+        last_good
+            .manifest
+            .as_ref()
+            .and_then(|m| m.metering.fuel_default)
+    });
+    let effective_timeout_ms = timeout_ms;
+    let effective_max_memory = max_memory.or_else(|| {
+        last_good
+            .manifest
+            .as_ref()
+            .and_then(|m| m.metering.max_memory_bytes)
+    });
+    let epoch_interval = epoch_ms
+        .or_else(|| {
+            last_good
+                .manifest
+                .as_ref()
+                .and_then(|m| m.metering.epoch_interval_ms)
+        })
+        .or_else(|| effective_timeout_ms.map(|_| 10))
+        .map(Duration::from_millis);
+    let metering = MeteringConfig {
+        fuel: effective_fuel,
+        epoch_interval,
+        max_memory_bytes: effective_max_memory,
+    };
+    let engine = SolidEngine::new(metering)?;
+    let supervisor = Supervisor::new_root(engine.clone());
+    let _debug_srv = maybe_start_debug_server(&supervisor, debug_addr, debug_token).await?;
+    attach_optional_extensions(&supervisor, ui);
+
+    let mut active_component = engine.compile_component(&last_good.component_bytes)?;
+
+    if once {
+        let spec = build_watched_worker_spec(
+            active_component.clone(),
+            &last_good,
+            &args,
+            sandbox,
+            effective_fuel,
+            effective_timeout_ms,
+            effective_max_memory,
+        )?;
+        if supervisor.component_exports_http(&active_component) {
+            let addr: SocketAddr = bind
+                .parse()
+                .with_context(|| format!("invalid bind address '{bind}'"))?;
+            let server = supervisor.serve_http(spec, addr).await?;
+            eprintln!(
+                "solid: running {} '{}' on http://{}",
+                language,
+                last_good.artifact_name,
+                server.local_addr()
+            );
+            tokio::signal::ctrl_c().await?;
+            server.shutdown().await;
+            return Ok(());
+        }
+        let report = supervisor.run_component(spec).await?;
+        return handle_outcome(&report.outcome);
+    }
+
+    eprintln!(
+        "solid: watching {} project '{}' ({} files) — press Ctrl-C to stop",
+        language,
+        last_good.artifact_name,
+        snapshot.len()
+    );
+
+    let mut running_http: Option<solid_core::HttpServerHandle> = None;
+
+    // Initial launch of the validated build.
+    {
+        let spec = build_watched_worker_spec(
+            active_component.clone(),
+            &last_good,
+            &args,
+            sandbox,
+            effective_fuel,
+            effective_timeout_ms,
+            effective_max_memory,
+        )?;
+        if supervisor.component_exports_http(&active_component) {
+            let addr: SocketAddr = bind
+                .parse()
+                .with_context(|| format!("invalid bind address '{bind}'"))?;
+            let srv = supervisor.serve_http(spec, addr).await?;
+            eprintln!("solid: serving HTTP on http://{}", srv.local_addr());
+            running_http = Some(srv);
+        } else {
+            let report = supervisor.run_component(spec).await?;
+            if !matches!(report.outcome, WorkerOutcome::Completed) {
+                eprintln!("solid: initial run ended with {:?}", report.outcome);
+            }
+        }
+    }
+
+    let shutdown = tokio::signal::ctrl_c();
+    tokio::pin!(shutdown);
+    let mut interval = tokio::time::interval(Duration::from_millis(250));
+    interval.tick().await; // consume immediate first tick
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                if let Some(srv) = running_http.take() {
+                    srv.shutdown().await;
+                }
+                break;
+            }
+            _ = interval.tick() => {
+                let current = snapshot_watched_files(language, &last_good.project_root, &last_good.watched_files);
+                if current == snapshot {
+                    continue;
+                }
+                let changed = diff_changed_paths(&snapshot, &current);
+                snapshot = current;
+                eprintln!(
+                    "solid: detected change in {} ({} file(s)); recompiling incrementally...",
+                    changed.first().map(|p| p.display().to_string()).unwrap_or_else(|| "project".into()),
+                    changed.len()
+                );
+
+                // Compile replacement in memory BEFORE disturbing the active running artifact
+                // (invoking the cached .csolid language host plugin via Wasmtime on demand!).
+                match compile_once(plugin_host.clone(), language, input.clone()).await {
+                    Ok(replacement) => {
+                        match engine.compile_component(&replacement.component_bytes) {
+                            Ok(new_comp) => {
+                                // Only swap and restart once the replacement artifact is fully valid!
+                                last_good = replacement;
+                                active_component = new_comp;
+                                snapshot = snapshot_watched_files(
+                                    language,
+                                    &last_good.project_root,
+                                    &last_good.watched_files,
+                                );
+
+                                if let Some(srv) = running_http.take() {
+                                    srv.shutdown().await;
+                                }
+
+                                let spec = match build_watched_worker_spec(
+                                    active_component.clone(),
+                                    &last_good,
+                                    &args,
+                                    sandbox,
+                                    effective_fuel,
+                                    effective_timeout_ms,
+                                    effective_max_memory,
+                                ) {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        eprintln!("solid: reload spec error (retaining last good build): {e}");
+                                        continue;
+                                    }
+                                };
+
+                                eprintln!(
+                                    "solid: reload succeeded ({} bytes); restarting '{}'...",
+                                    last_good.component_bytes.len(),
+                                    last_good.artifact_name
+                                );
+
+                                if supervisor.component_exports_http(&active_component) {
+                                    let addr: SocketAddr = bind.parse()?;
+                                    let srv = supervisor.serve_http(spec, addr).await?;
+                                    eprintln!("solid: serving HTTP on http://{}", srv.local_addr());
+                                    running_http = Some(srv);
+                                } else {
+                                    match supervisor.run_component(spec).await {
+                                        Ok(report) => {
+                                            if !matches!(report.outcome, WorkerOutcome::Completed) {
+                                                eprintln!("solid: run ended with {:?}", report.outcome);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            eprintln!("solid: execution error: {e}");
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "solid: Wasm validation failed; retaining last successful build:\n  {e}"
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "solid: compilation failed; retaining last successful build:\n  {e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn build_watched_worker_spec(
+    component: wasmtime::component::Component,
+    compiled: &solid_compiler::CompiledMemoryArtifact,
+    extra_args: &[String],
+    sandbox: bool,
+    fuel: Option<u64>,
+    timeout_ms: Option<u64>,
+    max_memory: Option<usize>,
+) -> Result<WorkerSpec> {
+    let mut guest_args = vec![compiled.artifact_name.clone()];
+    guest_args.extend(extra_args.iter().cloned());
+
+    let fs_policy = if sandbox {
+        FsPolicy::Deny
+    } else if let Some(manifest) = &compiled.manifest {
+        if !manifest.embed.mounts.is_empty() {
+            let mut mount_entries = Vec::new();
+            for m in &manifest.embed.mounts {
+                let src = compiled.project_root.join(&m.source);
+                let mut files = BTreeMap::new();
+                if src.is_dir() {
+                    collect_dir_for_run(&src, &src, &mut files)?;
+                    mount_entries.push(solid_core::MountEntry::new(
+                        m.target.clone(),
+                        Arc::new(solid_core::EmbeddedFs::from_files(files)),
+                        m.readonly,
+                    ));
+                } else if src.is_file() {
+                    let data = std::fs::read(&src)?;
+                    let trimmed = m.target.trim_end_matches('/');
+                    let (dir, fname) = match trimmed.rfind('/') {
+                        Some(0) => ("/".to_string(), trimmed[1..].to_string()),
+                        Some(i) => (trimmed[..i].to_string(), trimmed[i + 1..].to_string()),
+                        None => ("/".to_string(), trimmed.to_string()),
+                    };
+                    files.insert(fname, bytes::Bytes::from(data));
+                    mount_entries.push(solid_core::MountEntry::new(
+                        dir,
+                        Arc::new(solid_core::EmbeddedFs::from_files(files)),
+                        m.readonly,
+                    ));
+                }
+            }
+            FsPolicy::MountTable(mount_entries)
+        } else {
+            FsPolicy::inherit_cwd()?
+        }
+    } else {
+        FsPolicy::inherit_cwd()?
+    };
+
+    let net_policy = if sandbox {
+        NetPolicy::Deny
+    } else {
+        NetPolicy::InheritRaw
+    };
+
+    let mut spec = WorkerSpec::from_component(component)
+        .with_args(guest_args)
+        .with_env(std::env::vars().collect())
+        .with_fs_policy(fs_policy)
+        .with_net_policy(net_policy);
+    if let Some(f) = fuel {
+        spec = spec.with_fuel(f);
+    }
+    if let Some(ms) = timeout_ms {
+        spec = spec.with_timeout(Duration::from_millis(ms));
+    }
+    if let Some(mem) = max_memory {
+        spec = spec.with_max_memory_bytes(mem);
+    }
+    Ok(spec)
+}
+
+fn snapshot_watched_files(
+    language: Language,
+    project_root: &Path,
+    explicit_watched: &[PathBuf],
+) -> BTreeMap<PathBuf, [u8; 32]> {
+    let mut files = BTreeMap::new();
+    for p in explicit_watched {
+        if let Ok(bytes) = std::fs::read(p) {
+            files.insert(p.clone(), sha256_bytes(&bytes));
+        }
+    }
+    if project_root.is_dir() {
+        scan_watch_dir(language, project_root, &mut files, 0);
+    }
+    files
+}
+
+fn scan_watch_dir(
+    language: Language,
+    dir: &Path,
+    out: &mut BTreeMap<PathBuf, [u8; 32]>,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if p.is_dir() {
+            if matches!(
+                fname.as_str(),
+                ".git" | "node_modules" | "target" | "build" | "dist" | "bin" | "obj" | ".gradle"
+            ) {
+                continue;
+            }
+            scan_watch_dir(language, &p, out, depth + 1);
+        } else if p.is_file() {
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+            let is_manifest = matches!(
+                fname.as_str(),
+                "package.json"
+                    | "tsconfig.json"
+                    | "solid.toml"
+                    | "Cargo.toml"
+                    | "go.mod"
+                    | "CMakeLists.txt"
+                    | "meson.build"
+                    | "vcpkg.json"
+                    | "Makefile"
+                    | "Package.swift"
+                    | "build.gradle"
+                    | "build.gradle.kts"
+                    | "settings.gradle"
+                    | "settings.gradle.kts"
+                    | "pom.xml"
+                    | "pyproject.toml"
+                    | "Gemfile"
+            ) || fname.ends_with(".csproj")
+                || fname.ends_with(".vbproj")
+                || fname.ends_with(".gemspec");
+
+            if is_manifest || language.extensions().contains(&ext) {
+                let canon = std::fs::canonicalize(&p).unwrap_or(p);
+                if !out.contains_key(&canon) {
+                    if let Ok(bytes) = std::fs::read(&canon) {
+                        out.insert(canon, sha256_bytes(&bytes));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().into()
+}
+
+fn diff_changed_paths(
+    old: &BTreeMap<PathBuf, [u8; 32]>,
+    new: &BTreeMap<PathBuf, [u8; 32]>,
+) -> Vec<PathBuf> {
+    let mut changed = Vec::new();
+    for (p, hash) in new {
+        if old.get(p) != Some(hash) {
+            changed.push(p.clone());
+        }
+    }
+    for p in old.keys() {
+        if !new.contains_key(p) {
+            changed.push(p.clone());
+        }
+    }
+    changed
+}
+
 fn collect_dir_for_run(
     root: &std::path::Path,
     dir: &std::path::Path,
@@ -562,13 +1453,107 @@ fn handle_outcome(outcome: &WorkerOutcome) -> Result<()> {
     }
 }
 
-fn cmd_build(
+#[allow(clippy::too_many_arguments)]
+async fn cmd_build(
+    plugin_host: Arc<plugins::PluginHost>,
     input: PathBuf,
-    output: PathBuf,
+    language: Option<Language>,
+    is_pages: bool,
+    output: Option<PathBuf>,
     name: Option<String>,
     precompile: bool,
     sign_key: Option<String>,
+    plugin_kind: Option<String>,
+    plugin_lang: Option<String>,
+    plugin_desc: Option<String>,
 ) -> Result<()> {
+    // Grexie Pages (`solid build --pages <dir>`): GitHub Markdown + cascading CSS + embedded VFS
+    if is_pages {
+        let sk = sign_key
+            .as_deref()
+            .map(parse_ed25519_signing_key)
+            .transpose()?;
+        let summary = solid_compiler::build_pages_bundle(
+            &input,
+            output,
+            name.as_deref(),
+            precompile,
+            sk.as_ref(),
+        )?;
+        println!(
+            "Built Grexie Pages .solid bundle {} ({} bytes, app={}, signed={}, sha256={}...)",
+            summary.output_path.display(),
+            summary.bytes_written,
+            summary.artifact_name,
+            summary.signed,
+            summary.sha256_prefix,
+        );
+        return Ok(());
+    }
+
+    // Source-language compilation through Solid's .solid-plugin language host (loaded on demand,
+    // cached as .csolid in tmp, and executed via Wasmtime), with embedded fallback if not installed.
+    if let Some(lang) = language {
+        let sk = sign_key
+            .as_deref()
+            .map(parse_ed25519_signing_key)
+            .transpose()?;
+        let (summary, via_plugin) = if plugin_host.has_language_host(lang) {
+            let (s, plug) = plugin_host
+                .build_project_to_disk(lang, &input, output, name.as_deref(), precompile, sk.as_ref())
+                .await?;
+            (s, Some(plug))
+        } else {
+            let s = build_with_pipeline(&PipelineOptions {
+                language: lang,
+                input,
+                output,
+                name,
+                precompile,
+                signing_key: sk,
+            })?;
+            (s, None)
+        };
+        let host_note = match via_plugin {
+            Some(p) => format!(
+                ", host={}.solid-plugin ({})",
+                lang.display_name(),
+                if p.cache_hit { "csolid-hit" } else { "csolid-compiled" }
+            ),
+            None => String::new(),
+        };
+        if summary.is_bundle {
+            println!(
+                "Built {} portable .solid bundle {} ({} bytes, app={}, signed={}, sha256={}...{host_note})",
+                summary.language,
+                summary.output_path.display(),
+                summary.bytes_written,
+                summary.artifact_name,
+                summary.signed,
+                summary.sha256_prefix,
+            );
+        } else {
+            println!(
+                "Built {} .solid artifact {} ({} bytes, entry={}, signed={}, sha256={}...{host_note})",
+                summary.language,
+                summary.output_path.display(),
+                summary.bytes_written,
+                summary.entry,
+                summary.signed,
+                summary.sha256_prefix,
+            );
+        }
+        return Ok(());
+    }
+
+    let output = output.unwrap_or_else(|| {
+        let stem = input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("module");
+        PathBuf::from(format!("{stem}.solid"))
+    });
+
     // Building from a solid.toml manifest produces a portable runtime-less .solid bundle
     // containing the manifest, entry/child modules, and all embedded VFS mounts!
     if input.extension().and_then(|s| s.to_str()) == Some("toml") {
@@ -606,8 +1591,27 @@ fn cmd_build(
         None
     };
 
-    let artifact =
+    let mut artifact =
         SolidArtifact::build_from_bytes(&raw, artifact_name, engine.as_ref(), sk.as_ref())?;
+    if let Some(kind) = plugin_kind {
+        let lang_parsed = plugin_lang.as_deref().and_then(Language::parse_name);
+        let (cli_flags, extensions, manifests, default_desc) = match lang_parsed {
+            Some(l) => language_plugin_manifest_fields(l),
+            None => (vec![], vec![], vec![], format!("Solid {kind} plugin")),
+        };
+        artifact = artifact.with_plugin_metadata(
+            solid_pkg::PluginManifestMeta {
+                protocol: "solid-plugin/1".to_string(),
+                kind,
+                language: plugin_lang,
+                cli_flags,
+                extensions,
+                manifests,
+                description: plugin_desc.unwrap_or(default_desc),
+            },
+            sk.as_ref(),
+        )?;
+    }
     let encoded = artifact.to_bytes()?;
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
@@ -718,15 +1722,57 @@ fn cmd_bundle(
 
 fn cmd_inspect(path: PathBuf) -> Result<()> {
     let raw = std::fs::read(&path)?;
+    if let Some(cinfo) = plugins::inspect_csolid_bytes(&raw) {
+        println!("Type: .csolid precompiled plugin cache");
+        println!("Source SHA-256: {}", cinfo.source_sha256);
+        println!("Payload SHA-256: {}", cinfo.payload_sha256);
+        println!("Precompiled bytes: {}", cinfo.payload_len);
+        println!("Integrity OK: {}", cinfo.integrity_ok);
+        return Ok(());
+    }
     if SolidArtifact::is_solid_envelope(&raw) {
         let art = SolidArtifact::from_bytes(&raw)?;
-        println!("Type: .solid artifact");
+        let is_plugin = path.extension().and_then(|s| s.to_str()) == Some("solid-plugin");
+        println!("Type: {}", if is_plugin { ".solid-plugin" } else { ".solid artifact" });
         println!("Name: {}", art.metadata.name);
         println!("Version: {}", art.metadata.version);
         println!("Entry: {}", art.metadata.entry);
         println!("Component bytes: {}", art.component_bytes.len());
         println!("SHA-256: {}", art.metadata.component_sha256);
         println!("Precompiled (.cwasm): {}", art.cwasm_bytes.is_some());
+        if let Some(rt) = &art.metadata.runtime_stub {
+            println!(
+                "Runtime stub: {}@{} ({} bytes, sha256={}..., embedded={})",
+                rt.language,
+                rt.version,
+                rt.size,
+                &rt.sha256[..12.min(rt.sha256.len())],
+                art.runtime_stub_bytes.is_some()
+            );
+        }
+        if let Some(pm) = &art.metadata.plugin {
+            println!(
+                "Plugin manifest: {} ({}{})",
+                pm.kind,
+                pm.protocol,
+                pm.language
+                    .as_deref()
+                    .map(|l| format!(", lang={l}"))
+                    .unwrap_or_default()
+            );
+            if !pm.cli_flags.is_empty() {
+                println!("  Flags: {}", pm.cli_flags.join(", "));
+            }
+            if !pm.extensions.is_empty() {
+                println!("  Extensions: {}", pm.extensions.join(", "));
+            }
+            if !pm.manifests.is_empty() {
+                println!("  Project manifests: {}", pm.manifests.join(", "));
+            }
+            if !pm.description.is_empty() {
+                println!("  Description: {}", pm.description);
+            }
+        }
         println!("Signed: {}", art.signature.is_some());
         return Ok(());
     }
@@ -742,6 +1788,12 @@ fn cmd_inspect(path: PathBuf) -> Result<()> {
         println!("Modules: {}", bundle.modules.len());
         for (name, data) in &bundle.modules {
             println!("  - {} ({} bytes)", name, data.len());
+        }
+        if !bundle.runtimes.is_empty() {
+            println!("Deduplicated runtimes: {}", bundle.runtimes.len());
+            for (sha, data) in &bundle.runtimes {
+                println!("  - sha256:{}... ({} bytes)", &sha[..12.min(sha.len())], data.len());
+            }
         }
         println!("Mounts: {}", bundle.mounts.len());
         for m in &bundle.mounts {
@@ -839,6 +1891,156 @@ async fn cmd_debug(url: String, action: String, token: Option<String>) -> Result
         .unwrap_or(text.as_ref());
     println!("{resp_body}");
     Ok(())
+}
+
+async fn cmd_plugins(
+    plugin_host: &plugins::PluginHost,
+    name: Option<String>,
+    warm: bool,
+    args: Vec<String>,
+) -> Result<()> {
+    if let Some(plugin_name) = name {
+        let plugin = plugin_host.ensure_loaded(&plugin_name)?;
+        let mut guest_args = vec![plugin.descriptor.name.clone()];
+        guest_args.extend(args);
+        let (outcome, stdout, stderr) = plugin_host
+            .run_plugin_raw(&plugin, guest_args, FsPolicy::inherit_cwd()?)
+            .await?;
+        if !stdout.is_empty() {
+            use std::io::Write;
+            std::io::stdout().write_all(&stdout)?;
+        }
+        if !stderr.is_empty() {
+            use std::io::Write;
+            std::io::stderr().write_all(&stderr)?;
+        }
+        return handle_outcome(&outcome);
+    }
+
+    if warm {
+        let loaded = plugin_host.warm_all()?;
+        println!(
+            "Warmed {} plugin(s) into {}",
+            loaded.len(),
+            plugin_host.cache_dir().display()
+        );
+        for p in loaded {
+            println!(
+                "  - {} [{}] {} ({}B csolid) -> {}",
+                p.descriptor.name,
+                p.descriptor.kind.label(),
+                if p.cache_hit { "cache-hit" } else { "compiled" },
+                p.csolid_bytes_len,
+                p.descriptor.cache_path.display()
+            );
+        }
+        return Ok(());
+    }
+
+    // Fast header-only enumeration — zero Wasmtime compilation or instantiation!
+    let list = plugin_host.list_descriptors();
+    println!("Plugin search dirs: {:?}", plugin_host.plugin_dirs());
+    println!("Precompiled .csolid cache dir: {}", plugin_host.cache_dir().display());
+    println!("Discovered plugins: {} (header-only enumeration; compiled on demand)", list.len());
+    for d in list {
+        let flags = d
+            .manifest
+            .as_ref()
+            .filter(|m| !m.cli_flags.is_empty())
+            .map(|m| format!(" flags=[{}]", m.cli_flags.join(", ")))
+            .unwrap_or_default();
+        let desc = d
+            .manifest
+            .as_ref()
+            .filter(|m| !m.description.is_empty())
+            .map(|m| format!(" — {}", m.description))
+            .unwrap_or_default();
+        println!(
+            "  - {} [{}] sha256={}... plugin={}B csolid={}{}{}",
+            d.name,
+            d.kind.label(),
+            &d.source_sha256[..12.min(d.source_sha256.len())],
+            d.plugin_file_bytes,
+            if d.csolid_cached_on_disk { "cached" } else { "lazy" },
+            flags,
+            desc
+        );
+    }
+    Ok(())
+}
+
+fn language_plugin_manifest_fields(
+    lang: Language,
+) -> (Vec<String>, Vec<String>, Vec<String>, String) {
+    let exts = lang.extensions().iter().map(|s| s.to_string()).collect();
+    match lang {
+        Language::TypeScript => (
+            vec!["--typescript".into(), "--ts".into()],
+            exts,
+            vec!["package.json".into(), "tsconfig.json".into()],
+            "Strict zero-any TypeScript language host (number -> f64, npm/package.json)".into(),
+        ),
+        Language::Rust => (
+            vec!["--rust".into()],
+            exts,
+            vec!["Cargo.toml".into()],
+            "Solid-focused Rust language host (Cargo.toml, zero LLVM)".into(),
+        ),
+        Language::Go => (
+            vec!["--go".into()],
+            exts,
+            vec!["go.mod".into()],
+            "Solid-focused Go language host (go.mod)".into(),
+        ),
+        Language::C => (
+            vec!["--c".into()],
+            exts,
+            vec!["CMakeLists.txt".into(), "meson.build".into(), "Makefile".into()],
+            "Solid-focused C language host (CMake/Meson/Make, zero LLVM)".into(),
+        ),
+        Language::Cpp => (
+            vec!["--cpp".into()],
+            exts,
+            vec!["CMakeLists.txt".into(), "vcpkg.json".into(), "meson.build".into()],
+            "Solid-focused C++ language host (CMake/vcpkg/Meson, zero LLVM)".into(),
+        ),
+        Language::Swift => (
+            vec!["--swift".into()],
+            exts,
+            vec!["Package.swift".into()],
+            "Solid-focused Swift language host (SwiftPM Package.swift)".into(),
+        ),
+        Language::Java => (
+            vec!["--java".into()],
+            exts,
+            vec!["settings.gradle.kts".into(), "build.gradle.kts".into(), "pom.xml".into()],
+            "Solid-focused Java language host (Gradle / Maven, zero JVM)".into(),
+        ),
+        Language::Python => (
+            vec!["--python".into()],
+            exts,
+            vec!["pyproject.toml".into()],
+            "Strict zero-Any Python language host (PEP 621 pyproject.toml)".into(),
+        ),
+        Language::CSharp => (
+            vec!["--cs".into(), "--csharp".into()],
+            exts,
+            vec!["*.csproj".into()],
+            "Solid-focused C# language host (SDK-style *.csproj, zero CLR)".into(),
+        ),
+        Language::VisualBasic => (
+            vec!["--vb".into(), "--visual-basic".into()],
+            exts,
+            vec!["*.vbproj".into()],
+            "Solid-focused Visual Basic language host (SDK-style *.vbproj, zero CLR)".into(),
+        ),
+        Language::Ruby => (
+            vec!["--ruby".into()],
+            exts,
+            vec!["Gemfile".into(), "*.gemspec".into()],
+            "Solid-focused Ruby language host (Bundler Gemfile / gemspec)".into(),
+        ),
+    }
 }
 
 fn cmd_keygen() -> Result<()> {

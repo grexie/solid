@@ -26,6 +26,21 @@ interface store {
         scanned-bytes: u64,
     }
 
+    record query-page-request {
+        table: string,
+        pk: string,
+        sk-prefix: option<string>,
+        after-sk: option<string>,
+        limit: option<u32>,
+        consistent-read: bool,
+    }
+
+    record query-page-result {
+        items: list<item>,
+        scanned-bytes: u64,
+        next-sk: option<string>,
+    }
+
     variant write-op {
         put(item),
         delete(key-value),
@@ -56,6 +71,10 @@ interface store {
 
     /// Query items sharing a partition key with optional sort-key prefix.
     query: func(req: query-request) -> result<query-result, string>;
+
+    /// Paginated partition query with optional sort-key prefix and exclusive `after-sk` cursor.
+    /// Returns `next-sk` whenever more items remain past the page boundary (item limit or 1 MiB page).
+    query-page: func(req: query-page-request) -> result<query-page-result, string>;
 
     /// Full table scan (REJECTED by default when `allow_scan == false`).
     scan: func(table: string, limit: option<u32>) -> result<query-result, string>;

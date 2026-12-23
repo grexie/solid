@@ -1,6 +1,10 @@
-/target
+target/
 /dist
 **/*.rs.bk
 .DS_Store
 *.solid
+*.solid-plugin
+*.csolid
+*.cwasm
 Cargo.lock
+node_modules/

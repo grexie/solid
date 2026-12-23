@@ -107,6 +107,7 @@ Standard `wasip2` does not include shared-memory threads. Solid models "managed 
 
 Minimal `solid:crypto` WIT interface modeled after `wasi-crypto` for blockchain workloads:
 
+- **Fixed-Width Integer Types (`solid:crypto/types`):** Canonical little-endian fixed-width integers up to 256-bit (`uint8`–`uint256` and signed two's-complement `int8`–`int256`, with explicit `uint128`, `int128`, `uint256`, and `int256` 64-bit limb records alongside native WIT `u8`/`s8`..`u64`/`s64`) for bit-exact deterministic cross-architecture arithmetic without floating-point representation.
 - **Hashing:** `sha256`, `sha512`, `keccak256`, `blake3`.
 - **Signatures:** `ed25519` and `secp256k1` (`ecdsa_k256`) verification and public key recovery.
 - **Managed Key Handles:** Optional `sign(key_id, payload)` where private keys never leave host memory.

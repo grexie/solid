@@ -24,12 +24,26 @@ struct OpenFile {
     flags: OpenFlags,
 }
 
-/// Thread-safe in-memory `VirtualFs` implementation for isolated workers and tests.
+/// Default total byte quota across all files in a `MemFs` (64 MiB).
+pub const DEFAULT_MEMFS_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+/// Default single-file byte quota in a `MemFs` (16 MiB).
+pub const DEFAULT_MEMFS_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug)]
+struct MemState {
+    nodes: BTreeMap<String, MemNode>,
+    total_bytes: usize,
+}
+
+/// Thread-safe in-memory `VirtualFs` implementation for isolated workers and tests,
+/// enforcing strict per-file and total byte quotas to prevent host OOM.
 #[derive(Debug)]
 pub struct MemFs {
-    nodes: RwLock<BTreeMap<String, MemNode>>,
+    state: RwLock<MemState>,
     handles: RwLock<HashMap<VfsHandle, OpenFile>>,
     next_handle: AtomicU64,
+    max_total_bytes: usize,
+    max_file_bytes: usize,
 }
 
 impl Default for MemFs {
@@ -40,6 +54,10 @@ impl Default for MemFs {
 
 impl MemFs {
     pub fn new() -> Self {
+        Self::with_limits(DEFAULT_MEMFS_MAX_TOTAL_BYTES, DEFAULT_MEMFS_MAX_FILE_BYTES)
+    }
+
+    pub fn with_limits(max_total_bytes: usize, max_file_bytes: usize) -> Self {
         let mut nodes = BTreeMap::new();
         nodes.insert(
             String::new(),
@@ -48,21 +66,48 @@ impl MemFs {
             },
         );
         Self {
-            nodes: RwLock::new(nodes),
+            state: RwLock::new(MemState {
+                nodes,
+                total_bytes: 0,
+            }),
             handles: RwLock::new(HashMap::new()),
             next_handle: AtomicU64::new(1),
+            max_total_bytes,
+            max_file_bytes,
         }
+    }
+
+    pub fn max_total_bytes(&self) -> usize {
+        self.max_total_bytes
+    }
+
+    pub fn max_file_bytes(&self) -> usize {
+        self.max_file_bytes
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.state.read().unwrap().total_bytes
     }
 
     /// Convenience helper to seed a file (creating parent directories automatically).
     pub fn insert_file(&self, path: &str, data: impl Into<Vec<u8>>) {
         let key = clean_rel(path);
-        let mut nodes = self.nodes.write().unwrap();
-        ensure_parents(&mut nodes, &key);
-        nodes.insert(
+        let data = data.into();
+        let mut st = self.state.write().unwrap();
+        ensure_parents(&mut st.nodes, &key);
+        let new_len = data.len();
+        let old_len = match st.nodes.get(&key) {
+            Some(MemNode::File { data: prev, .. }) => prev.len(),
+            _ => 0,
+        };
+        st.total_bytes = st
+            .total_bytes
+            .saturating_sub(old_len)
+            .saturating_add(new_len);
+        st.nodes.insert(
             key,
             MemNode::File {
-                data: data.into(),
+                data,
                 modified: SystemTime::now(),
             },
         );
@@ -71,8 +116,8 @@ impl MemFs {
     /// Convenience helper to read a file synchronously from host code / tests.
     pub fn get_file(&self, path: &str) -> Option<Vec<u8>> {
         let key = clean_rel(path);
-        let nodes = self.nodes.read().unwrap();
-        match nodes.get(&key) {
+        let st = self.state.read().unwrap();
+        match st.nodes.get(&key) {
             Some(MemNode::File { data, .. }) => Some(data.clone()),
             _ => None,
         }
@@ -115,16 +160,18 @@ fn ensure_parents(nodes: &mut BTreeMap<String, MemNode>, key: &str) {
 impl VirtualFs for MemFs {
     async fn open(&self, path: &str, flags: OpenFlags) -> FsResult<VfsHandle> {
         let key = clean_rel(path);
-        let mut nodes = self.nodes.write().unwrap();
+        let mut st = self.state.write().unwrap();
 
-        match nodes.get_mut(&key) {
+        match st.nodes.get_mut(&key) {
             Some(MemNode::File { data, modified }) => {
                 if flags.directory {
                     return Err(FsError::NotDirectory(key));
                 }
                 if flags.truncate && flags.write {
+                    let freed = data.len();
                     data.clear();
                     *modified = SystemTime::now();
+                    st.total_bytes = st.total_bytes.saturating_sub(freed);
                 }
             }
             Some(MemNode::Dir { .. }) => {
@@ -136,13 +183,13 @@ impl VirtualFs for MemFs {
                 if flags.create && !flags.directory {
                     // Parent directory must exist.
                     if let Some(parent) = parent_of(&key) {
-                        match nodes.get(&parent) {
+                        match st.nodes.get(&parent) {
                             Some(MemNode::Dir { .. }) => {}
                             Some(_) => return Err(FsError::NotDirectory(parent)),
                             None => return Err(FsError::NotFound(parent)),
                         }
                     }
-                    nodes.insert(
+                    st.nodes.insert(
                         key.clone(),
                         MemNode::File {
                             data: Vec::new(),
@@ -172,10 +219,10 @@ impl VirtualFs for MemFs {
             .cloned()
             .ok_or(FsError::InvalidHandle(handle))?;
 
-        let nodes = self.nodes.read().unwrap();
-        match nodes.get(&open.path) {
+        let st = self.state.read().unwrap();
+        match st.nodes.get(&open.path) {
             Some(MemNode::File { data, .. }) => {
-                let start = (offset as usize).min(data.len());
+                let start = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
                 let end = start.saturating_add(len).min(data.len());
                 Ok(data[start..end].to_vec())
             }
@@ -197,8 +244,9 @@ impl VirtualFs for MemFs {
             return Err(FsError::PermissionDenied(open.path));
         }
 
-        let mut nodes = self.nodes.write().unwrap();
-        match nodes.get_mut(&open.path) {
+        let mut st = self.state.write().unwrap();
+        let cur_total = st.total_bytes;
+        match st.nodes.get_mut(&open.path) {
             Some(MemNode::File {
                 data: buf,
                 modified,
@@ -206,15 +254,149 @@ impl VirtualFs for MemFs {
                 let start = if open.flags.append {
                     buf.len()
                 } else {
-                    offset as usize
+                    usize::try_from(offset).map_err(|_| {
+                        FsError::Io(format!(
+                            "write offset {offset} exceeds max_file_bytes {}",
+                            self.max_file_bytes
+                        ))
+                    })?
                 };
-                let end = start.saturating_add(data.len());
+                let end = start.checked_add(data.len()).ok_or_else(|| {
+                    FsError::Io(format!(
+                        "write length overflow exceeding max_file_bytes {}",
+                        self.max_file_bytes
+                    ))
+                })?;
+                if end > self.max_file_bytes {
+                    return Err(FsError::Io(format!(
+                        "file size {end} exceeds max_file_bytes {}",
+                        self.max_file_bytes
+                    )));
+                }
+                let growth = end.saturating_sub(buf.len());
+                let new_total = cur_total.checked_add(growth).ok_or_else(|| {
+                    FsError::Io("MemFs total byte quota overflow".to_string())
+                })?;
+                if new_total > self.max_total_bytes {
+                    return Err(FsError::Io(format!(
+                        "MemFs total size {new_total} exceeds max_total_bytes {}",
+                        self.max_total_bytes
+                    )));
+                }
                 if end > buf.len() {
                     buf.resize(end, 0);
                 }
                 buf[start..end].copy_from_slice(data);
                 *modified = SystemTime::now();
+                st.total_bytes = new_total;
                 Ok(data.len())
+            }
+            Some(MemNode::Dir { .. }) => Err(FsError::IsDirectory(open.path)),
+            None => Err(FsError::NotFound(open.path)),
+        }
+    }
+
+    async fn append(&self, handle: VfsHandle, data: &[u8]) -> FsResult<usize> {
+        let open = self
+            .handles
+            .read()
+            .unwrap()
+            .get(&handle)
+            .cloned()
+            .ok_or(FsError::InvalidHandle(handle))?;
+
+        if !open.flags.write {
+            return Err(FsError::PermissionDenied(open.path));
+        }
+
+        let mut st = self.state.write().unwrap();
+        let cur_total = st.total_bytes;
+        match st.nodes.get_mut(&open.path) {
+            Some(MemNode::File {
+                data: buf,
+                modified,
+            }) => {
+                let end = buf.len().checked_add(data.len()).ok_or_else(|| {
+                    FsError::Io("file size overflow on append".to_string())
+                })?;
+                if end > self.max_file_bytes {
+                    return Err(FsError::Io(format!(
+                        "file size {end} exceeds max_file_bytes {}",
+                        self.max_file_bytes
+                    )));
+                }
+                let new_total = cur_total.checked_add(data.len()).ok_or_else(|| {
+                    FsError::Io("MemFs total byte quota overflow".to_string())
+                })?;
+                if new_total > self.max_total_bytes {
+                    return Err(FsError::Io(format!(
+                        "MemFs total size {new_total} exceeds max_total_bytes {}",
+                        self.max_total_bytes
+                    )));
+                }
+                buf.extend_from_slice(data);
+                *modified = SystemTime::now();
+                st.total_bytes = new_total;
+                Ok(data.len())
+            }
+            Some(MemNode::Dir { .. }) => Err(FsError::IsDirectory(open.path)),
+            None => Err(FsError::NotFound(open.path)),
+        }
+    }
+
+    async fn set_size(&self, handle: VfsHandle, size: u64) -> FsResult<()> {
+        let open = self
+            .handles
+            .read()
+            .unwrap()
+            .get(&handle)
+            .cloned()
+            .ok_or(FsError::InvalidHandle(handle))?;
+
+        if !open.flags.write {
+            return Err(FsError::PermissionDenied(open.path));
+        }
+
+        let target = usize::try_from(size).map_err(|_| {
+            FsError::Io(format!(
+                "target size {size} exceeds max_file_bytes {}",
+                self.max_file_bytes
+            ))
+        })?;
+        if target > self.max_file_bytes {
+            return Err(FsError::Io(format!(
+                "target size {target} exceeds max_file_bytes {}",
+                self.max_file_bytes
+            )));
+        }
+
+        let mut st = self.state.write().unwrap();
+        let cur_total = st.total_bytes;
+        match st.nodes.get_mut(&open.path) {
+            Some(MemNode::File {
+                data: buf,
+                modified,
+            }) => {
+                let old_len = buf.len();
+                let new_total = if target >= old_len {
+                    let growth = target - old_len;
+                    let nt = cur_total.checked_add(growth).ok_or_else(|| {
+                        FsError::Io("MemFs total byte quota overflow".to_string())
+                    })?;
+                    if nt > self.max_total_bytes {
+                        return Err(FsError::Io(format!(
+                            "MemFs total size {nt} exceeds max_total_bytes {}",
+                            self.max_total_bytes
+                        )));
+                    }
+                    nt
+                } else {
+                    cur_total.saturating_sub(old_len - target)
+                };
+                buf.resize(target, 0);
+                *modified = SystemTime::now();
+                st.total_bytes = new_total;
+                Ok(())
             }
             Some(MemNode::Dir { .. }) => Err(FsError::IsDirectory(open.path)),
             None => Err(FsError::NotFound(open.path)),
@@ -223,8 +405,8 @@ impl VirtualFs for MemFs {
 
     async fn stat(&self, path: &str) -> FsResult<FileStat> {
         let key = clean_rel(path);
-        let nodes = self.nodes.read().unwrap();
-        match nodes.get(&key) {
+        let st = self.state.read().unwrap();
+        match st.nodes.get(&key) {
             Some(MemNode::File { data, modified }) => Ok(FileStat {
                 file_type: FileType::File,
                 size: data.len() as u64,
@@ -245,8 +427,8 @@ impl VirtualFs for MemFs {
 
     async fn readdir(&self, path: &str) -> FsResult<Vec<DirEntry>> {
         let key = clean_rel(path);
-        let nodes = self.nodes.read().unwrap();
-        match nodes.get(&key) {
+        let st = self.state.read().unwrap();
+        match st.nodes.get(&key) {
             Some(MemNode::Dir { .. }) => {}
             Some(MemNode::File { .. }) => return Err(FsError::NotDirectory(key)),
             None => return Err(FsError::NotFound(key)),
@@ -259,7 +441,7 @@ impl VirtualFs for MemFs {
         };
 
         let mut entries = Vec::new();
-        for (k, node) in nodes.iter() {
+        for (k, node) in st.nodes.iter() {
             if k.is_empty() || k == &key {
                 continue;
             }
@@ -284,18 +466,18 @@ impl VirtualFs for MemFs {
         if key.is_empty() {
             return Err(FsError::AlreadyExists("/".to_string()));
         }
-        let mut nodes = self.nodes.write().unwrap();
-        if nodes.contains_key(&key) {
+        let mut st = self.state.write().unwrap();
+        if st.nodes.contains_key(&key) {
             return Err(FsError::AlreadyExists(key));
         }
         if let Some(parent) = parent_of(&key) {
-            match nodes.get(&parent) {
+            match st.nodes.get(&parent) {
                 Some(MemNode::Dir { .. }) => {}
                 Some(_) => return Err(FsError::NotDirectory(parent)),
                 None => return Err(FsError::NotFound(parent)),
             }
         }
-        nodes.insert(
+        st.nodes.insert(
             key,
             MemNode::Dir {
                 modified: SystemTime::now(),
@@ -309,18 +491,20 @@ impl VirtualFs for MemFs {
         if key.is_empty() {
             return Err(FsError::PermissionDenied("cannot remove root".to_string()));
         }
-        let mut nodes = self.nodes.write().unwrap();
-        match nodes.get(&key) {
+        let mut st = self.state.write().unwrap();
+        match st.nodes.get(&key) {
             Some(MemNode::Dir { .. }) => {
                 let prefix = format!("{key}/");
-                if nodes.keys().any(|k| k.starts_with(&prefix)) {
+                if st.nodes.keys().any(|k| k.starts_with(&prefix)) {
                     return Err(FsError::NotEmpty(key));
                 }
-                nodes.remove(&key);
+                st.nodes.remove(&key);
                 Ok(())
             }
-            Some(MemNode::File { .. }) => {
-                nodes.remove(&key);
+            Some(MemNode::File { data, .. }) => {
+                let freed = data.len();
+                st.nodes.remove(&key);
+                st.total_bytes = st.total_bytes.saturating_sub(freed);
                 Ok(())
             }
             None => Err(FsError::NotFound(key)),
@@ -334,5 +518,52 @@ impl VirtualFs for MemFs {
             .remove(&handle)
             .ok_or(FsError::InvalidHandle(handle))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfs::join_virtual_path;
+
+    #[tokio::test]
+    async fn enforces_file_and_total_quotas_and_rejects_sparse_oom() {
+        let fs = MemFs::with_limits(4096, 2048);
+        let h = fs.open("a.bin", OpenFlags::read_write_create()).await.unwrap();
+        // Attempting sparse write at 4 GiB offset must fail immediately without allocating!
+        assert!(fs.write(h, 4 * 1024 * 1024 * 1024, b"x").await.is_err());
+        assert_eq!(fs.total_bytes(), 0);
+
+        // Exceeding max_file_bytes rejected
+        assert!(fs.write(h, 0, &vec![1u8; 2049]).await.is_err());
+        // Within limit succeeds
+        assert_eq!(fs.write(h, 0, &vec![1u8; 2000]).await.unwrap(), 2000);
+        assert_eq!(fs.total_bytes(), 2000);
+
+        // Second file pushing over max_total_bytes (4096) rejected
+        let h2 = fs.open("b.bin", OpenFlags::read_write_create()).await.unwrap();
+        assert_eq!(fs.write(h2, 0, &vec![2u8; 2000]).await.unwrap(), 2000);
+        assert!(fs.write(h2, 2000, &vec![2u8; 100]).await.is_err());
+
+        // set_size truncates and frees quota
+        fs.set_size(h, 500).await.unwrap();
+        assert_eq!(fs.total_bytes(), 2500);
+        assert_eq!(fs.get_file("a.bin").unwrap().len(), 500);
+
+        // append writes to EOF
+        fs.append(h, b"tail").await.unwrap();
+        let data = fs.get_file("a.bin").unwrap();
+        assert_eq!(data.len(), 504);
+        assert_eq!(&data[500..], b"tail");
+    }
+
+    #[test]
+    fn join_virtual_path_blocks_absolute_and_parent_escape() {
+        assert_eq!(join_virtual_path("/public", "a/b.txt").unwrap(), "/public/a/b.txt");
+        assert_eq!(join_virtual_path("/public", "a/../b.txt").unwrap(), "/public/b.txt");
+        assert!(join_virtual_path("/public", "/etc/secret").is_err());
+        assert!(join_virtual_path("/public", "../etc/secret").is_err());
+        assert!(join_virtual_path("/public", "a/../../etc/secret").is_err());
+        assert_eq!(join_virtual_path("/", "public/hello.txt").unwrap(), "/public/hello.txt");
     }
 }

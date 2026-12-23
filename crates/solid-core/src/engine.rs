@@ -92,12 +92,24 @@ impl SolidEngine {
         config.epoch_interruption(false);
         config.memory_init_cow(false);
         config.cranelift_nan_canonicalization(true);
+        config.cranelift_opt_level(wasmtime::OptLevel::Speed);
         config.max_wasm_stack(chain_config.max_wasm_stack);
 
         // Pin exact Wasm proposal feature flags for cross-architecture consensus determinism.
         config.wasm_threads(false);
+        config.wasm_shared_everything_threads(false);
         config.wasm_relaxed_simd(false);
         config.wasm_simd(false);
+        config.wasm_tail_call(false);
+        config.wasm_exceptions(false);
+        config.wasm_gc(false);
+        config.wasm_memory64(false);
+        config.wasm_multi_memory(false);
+        config.wasm_function_references(false);
+        config.wasm_extended_const(false);
+        config.wasm_wide_arithmetic(false);
+        config.wasm_custom_page_sizes(false);
+        config.wasm_stack_switching(false);
         config.wasm_multi_value(true);
         config.wasm_bulk_memory(true);
         config.wasm_reference_types(true);

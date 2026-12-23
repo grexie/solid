@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use solid_core::SolidEngine;
@@ -12,6 +12,47 @@ use wasmparser::{Parser, Payload, Validator};
 
 pub const SOLID_MAGIC: &[u8; 8] = b"SOLID01\0";
 pub const SOLID_ENVELOPE_VERSION: u32 = 1;
+pub const RUNTIME_STUB_MAGIC: &[u8; 4] = b"SRT1";
+
+/// Reference to a language runtime stub embedded in (or deduplicated from) a `.solid` artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeStubRef {
+    pub language: String,
+    pub version: String,
+    pub sha256: String,
+    pub size: usize,
+}
+
+impl RuntimeStubRef {
+    pub fn dedupe_key(&self) -> String {
+        format!("{}@{}:{}", self.language, self.version, self.sha256)
+    }
+}
+
+/// Plugin manifest metadata embedded in a `.solid-plugin` header for fast, zero-Wasmtime
+/// enumeration at startup (`solid --help`, `solid plugins`, on-demand dispatch).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginManifestMeta {
+    /// Plugin protocol version (e.g. `"solid-plugin/1"`).
+    pub protocol: String,
+    /// Plugin role/kind (e.g. `"language-host"`, `"linter"`, `"formatter"`, `"deployer"`).
+    pub kind: String,
+    /// Optional language identifier when `kind == "language-host"` (e.g. `"typescript"`, `"ruby"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// CLI flags / aliases advertised by this plugin (e.g. `["--typescript", "--ts"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cli_flags: Vec<String>,
+    /// File extensions handled by this plugin (e.g. `["ts", "mts", "cts", "tsx"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
+    /// Project manifest files recognized by this plugin (e.g. `["package.json", "tsconfig.json"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manifests: Vec<String>,
+    /// Human-readable one-line summary for fast enumeration.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
 
 /// Metadata header stored inside a `.solid` artifact envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,16 +62,23 @@ pub struct SolidMetadata {
     pub entry: String,
     pub component_sha256: String,
     pub cwasm_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwasm_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_stub: Option<RuntimeStubRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<PluginManifestMeta>,
 }
 
 /// Decoded `.solid` artifact containing portable `wasip2` component bytes,
-/// optional precompiled `.cwasm` slice, and optional Ed25519 signature.
+/// optional precompiled `.cwasm` slice, optional Ed25519 signature, and optional language runtime stub.
 #[derive(Debug, Clone)]
 pub struct SolidArtifact {
     pub metadata: SolidMetadata,
     pub component_bytes: Vec<u8>,
     pub cwasm_bytes: Option<Vec<u8>>,
     pub signature: Option<[u8; 64]>,
+    pub runtime_stub_bytes: Option<Vec<u8>>,
 }
 
 impl SolidArtifact {
@@ -53,19 +101,21 @@ impl SolidArtifact {
         let entry = detect_entry_export(&component_bytes);
         let component_sha256 = hex::encode(Sha256::digest(&component_bytes));
 
-        let (cwasm_bytes, cwasm_target) = if let Some(engine) = precompile_engine {
+        let (cwasm_bytes, cwasm_target, cwasm_sha256) = if let Some(engine) = precompile_engine {
             let compiled = engine
                 .compile_component(&component_bytes)
                 .context("failed to compile component for .cwasm precompilation")?;
             let serialized = engine
                 .serialize_component(&compiled)
                 .context("failed to serialize .cwasm slice")?;
+            let sha = hex::encode(Sha256::digest(&serialized));
             (
                 Some(serialized),
                 Some(format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)),
+                Some(sha),
             )
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let metadata = SolidMetadata {
@@ -74,6 +124,9 @@ impl SolidArtifact {
             entry,
             component_sha256,
             cwasm_target,
+            cwasm_sha256,
+            runtime_stub: None,
+            plugin: None,
         };
 
         let mut artifact = Self {
@@ -81,6 +134,7 @@ impl SolidArtifact {
             component_bytes,
             cwasm_bytes,
             signature: None,
+            runtime_stub_bytes: None,
         };
 
         if let Some(sk) = signing_key {
@@ -92,6 +146,80 @@ impl SolidArtifact {
         Ok(artifact)
     }
 
+    /// Attaches plugin manifest metadata to a `.solid-plugin` envelope (re-signing if needed).
+    pub fn with_plugin_metadata(
+        mut self,
+        plugin: PluginManifestMeta,
+        signing_key: Option<&SigningKey>,
+    ) -> Result<Self> {
+        self.metadata.plugin = Some(plugin);
+        if let Some(sk) = signing_key {
+            let digest = self.signing_digest()?;
+            let sig = sk.sign(&digest);
+            self.signature = Some(sig.to_bytes());
+        }
+        Ok(self)
+    }
+
+    /// Reads ONLY the JSON metadata header from the start of a `.solid` or `.solid-plugin` file
+    /// without reading or hashing the Wasm component payload (fast microsecond enumeration!).
+    pub fn read_metadata_from_file(path: &std::path::Path) -> Result<SolidMetadata> {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path)
+            .with_context(|| format!("failed to open '{}'", path.display()))?;
+        let mut prefix = [0u8; 12];
+        f.read_exact(&mut prefix)
+            .context("file too short for .solid header")?;
+        if &prefix[..8] != SOLID_MAGIC {
+            bail!("not a .solid envelope (invalid magic)");
+        }
+        let header_len = u32::from_le_bytes(prefix[8..12].try_into().unwrap()) as usize;
+        if header_len == 0 || header_len > 1024 * 1024 {
+            bail!("invalid .solid metadata header length: {header_len}");
+        }
+        let mut header_buf = vec![0u8; header_len];
+        f.read_exact(&mut header_buf)
+            .context("truncated .solid metadata header")?;
+        let metadata: SolidMetadata =
+            serde_json::from_slice(&header_buf).context("corrupt .solid metadata header")?;
+        if metadata.version != SOLID_ENVELOPE_VERSION {
+            bail!("unsupported .solid envelope version: {}", metadata.version);
+        }
+        Ok(metadata)
+    }
+
+    /// Attaches a language runtime stub to this `.solid` artifact (re-signing if `signing_key` is provided).
+    pub fn with_runtime_stub(
+        mut self,
+        language: impl Into<String>,
+        version: impl Into<String>,
+        stub_bytes: Vec<u8>,
+        signing_key: Option<&SigningKey>,
+    ) -> Result<Self> {
+        let sha256 = hex::encode(Sha256::digest(&stub_bytes));
+        self.metadata.runtime_stub = Some(RuntimeStubRef {
+            language: language.into(),
+            version: version.into(),
+            sha256,
+            size: stub_bytes.len(),
+        });
+        self.runtime_stub_bytes = Some(stub_bytes);
+        if let Some(sk) = signing_key {
+            let digest = self.signing_digest()?;
+            let sig = sk.sign(&digest);
+            self.signature = Some(sig.to_bytes());
+        }
+        Ok(self)
+    }
+
+    /// Strips the inline runtime stub payload bytes (preserving `metadata.runtime_stub` reference)
+    /// when `solid pkg` deduplicates the shared runtime stub into the bundle's runtime table.
+    pub fn strip_runtime_stub_bytes(&mut self) -> Option<(RuntimeStubRef, Vec<u8>)> {
+        let stub_ref = self.metadata.runtime_stub.clone()?;
+        let bytes = self.runtime_stub_bytes.take()?;
+        Some((stub_ref, bytes))
+    }
+
     fn signing_digest(&self) -> Result<[u8; 32]> {
         let header_json = serde_json::to_vec(&self.metadata)?;
         let mut hasher = Sha256::new();
@@ -100,23 +228,79 @@ impl SolidArtifact {
         hasher.update(&header_json);
         hasher.update((self.component_bytes.len() as u64).to_le_bytes());
         hasher.update(&self.component_bytes);
+        let cwasm_slice = self.cwasm_bytes.as_deref().unwrap_or(&[]);
+        hasher.update((cwasm_slice.len() as u64).to_le_bytes());
+        hasher.update(cwasm_slice);
         Ok(hasher.finalize().into())
     }
 
-    /// Verifies the artifact's Ed25519 signature against `verifying_key`.
+    fn verify_payload_hashes(&self) -> Result<()> {
+        let actual_comp = hex::encode(Sha256::digest(&self.component_bytes));
+        if actual_comp != self.metadata.component_sha256 {
+            bail!(
+                ".solid component SHA-256 mismatch: expected {}, got {}",
+                self.metadata.component_sha256,
+                actual_comp
+            );
+        }
+        match (&self.cwasm_bytes, &self.metadata.cwasm_sha256) {
+            (Some(cwasm), Some(expected)) => {
+                let actual_cwasm = hex::encode(Sha256::digest(cwasm));
+                if &actual_cwasm != expected {
+                    bail!(
+                        ".solid cwasm SHA-256 mismatch: expected {expected}, got {actual_cwasm}"
+                    );
+                }
+            }
+            (Some(_), None) => {
+                bail!(".solid envelope contains .cwasm payload without cwasm_sha256 in metadata");
+            }
+            (None, Some(_)) => {
+                bail!(".solid metadata declares cwasm_sha256 but .cwasm payload is absent");
+            }
+            (None, None) => {}
+        }
+        if let Some(ref stub) = self.runtime_stub_bytes {
+            let meta_stub = self.metadata.runtime_stub.as_ref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    ".solid envelope contains inline runtime stub bytes without metadata.runtime_stub"
+                )
+            })?;
+            if stub.len() != meta_stub.size {
+                bail!(
+                    ".solid runtime stub size mismatch: expected {}, got {}",
+                    meta_stub.size,
+                    stub.len()
+                );
+            }
+            let actual_stub = hex::encode(Sha256::digest(stub));
+            if actual_stub != meta_stub.sha256 {
+                bail!(
+                    ".solid runtime stub SHA-256 mismatch: expected {}, got {}",
+                    meta_stub.sha256,
+                    actual_stub
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifies the artifact's payload hashes and strict Ed25519 signature against `verifying_key`.
     pub fn verify_signature(&self, verifying_key: &VerifyingKey) -> Result<()> {
+        self.verify_payload_hashes()?;
         let sig_bytes = self
             .signature
             .ok_or_else(|| anyhow::anyhow!("artifact '{}' is unsigned", self.metadata.name))?;
         let digest = self.signing_digest()?;
         let sig = Signature::from_bytes(&sig_bytes);
         verifying_key
-            .verify(&digest, &sig)
+            .verify_strict(&digest, &sig)
             .context("Ed25519 signature verification failed for .solid artifact")
     }
 
     /// Encodes this artifact into the binary `.solid` envelope format.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        self.verify_payload_hashes()?;
         let header_json = serde_json::to_vec(&self.metadata)?;
         let cwasm_len = self.cwasm_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
         let mut out = Vec::with_capacity(
@@ -136,6 +320,11 @@ impl SolidArtifact {
             out.extend_from_slice(sig);
         } else {
             out.push(0u8);
+        }
+        if let Some(stub) = &self.runtime_stub_bytes {
+            out.extend_from_slice(RUNTIME_STUB_MAGIC);
+            out.extend_from_slice(&(stub.len() as u64).to_le_bytes());
+            out.extend_from_slice(stub);
         }
         Ok(out)
     }
@@ -158,15 +347,6 @@ impl SolidArtifact {
         let comp_len = read_u64(bytes, &mut cursor)? as usize;
         let component_bytes = read_slice(bytes, &mut cursor, comp_len)?.to_vec();
 
-        let actual_sha = hex::encode(Sha256::digest(&component_bytes));
-        if actual_sha != metadata.component_sha256 {
-            bail!(
-                ".solid component SHA-256 mismatch: expected {}, got {}",
-                metadata.component_sha256,
-                actual_sha
-            );
-        }
-
         let cwasm_len = read_u64(bytes, &mut cursor)? as usize;
         let cwasm_bytes = if cwasm_len > 0 {
             Some(read_slice(bytes, &mut cursor, cwasm_len)?.to_vec())
@@ -174,24 +354,49 @@ impl SolidArtifact {
             None
         };
 
-        let has_sig = *read_slice(bytes, &mut cursor, 1)?
-            .first()
-            .unwrap_or(&0);
-        let signature = if has_sig == 1 {
-            let sig_slice = read_slice(bytes, &mut cursor, 64)?;
-            let mut arr = [0u8; 64];
-            arr.copy_from_slice(sig_slice);
-            Some(arr)
+        let has_sig = read_slice(bytes, &mut cursor, 1)?[0];
+        let signature = match has_sig {
+            0 => None,
+            1 => {
+                let sig_slice = read_slice(bytes, &mut cursor, 64)?;
+                let mut arr = [0u8; 64];
+                arr.copy_from_slice(sig_slice);
+                Some(arr)
+            }
+            other => bail!("invalid .solid signature flag byte: {other}"),
+        };
+
+        let runtime_stub_bytes = if cursor < bytes.len() {
+            let magic = read_slice(bytes, &mut cursor, 4)?;
+            if magic != RUNTIME_STUB_MAGIC {
+                bail!("unexpected trailing bytes in .solid envelope");
+            }
+            if metadata.runtime_stub.is_none() {
+                bail!("inline SRT1 runtime stub bytes present without metadata.runtime_stub");
+            }
+            let slen = read_u64(bytes, &mut cursor)? as usize;
+            let stub = read_slice(bytes, &mut cursor, slen)?.to_vec();
+            Some(stub)
         } else {
             None
         };
 
-        Ok(Self {
+        if cursor != bytes.len() {
+            bail!(
+                "unexpected trailing bytes in .solid envelope ({} extra bytes)",
+                bytes.len() - cursor
+            );
+        }
+
+        let artifact = Self {
             metadata,
             component_bytes,
             cwasm_bytes,
             signature,
-        })
+            runtime_stub_bytes,
+        };
+        artifact.verify_payload_hashes()?;
+        Ok(artifact)
     }
 
     pub fn is_solid_envelope(bytes: &[u8]) -> bool {
@@ -330,4 +535,59 @@ fn detect_entry_export(component_bytes: &[u8]) -> String {
         }
     }
     "wasi:cli/run".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solid_core::MeteringConfig;
+
+    #[test]
+    fn signature_binds_cwasm_and_rejects_tampering_trailing_bytes_and_orphan_stub() {
+        let engine = SolidEngine::new(MeteringConfig::unmetered()).unwrap();
+        let sk = SigningKey::from_bytes(&[42u8; 32]);
+        let vk = sk.verifying_key();
+
+        let art = SolidArtifact::build_from_bytes(
+            b"(module (func (export \"run\") (nop)))",
+            "signed-cwasm",
+            Some(&engine),
+            Some(&sk),
+        )
+        .unwrap();
+        assert!(art.cwasm_bytes.is_some());
+        assert!(art.metadata.cwasm_sha256.is_some());
+        art.verify_signature(&vk).unwrap();
+
+        let encoded = art.to_bytes().unwrap();
+        let decoded = SolidArtifact::from_bytes(&encoded).unwrap();
+        decoded.verify_signature(&vk).unwrap();
+
+        // 1. Tampering with .cwasm bytes in memory must fail verify_signature!
+        let mut tampered = decoded.clone();
+        if let Some(ref mut cw) = tampered.cwasm_bytes {
+            cw[0] ^= 0xff;
+        }
+        assert!(tampered.verify_signature(&vk).is_err());
+
+        // 2. Tampering with .cwasm bytes in serialized envelope must fail from_bytes!
+        let mut raw_tampered = encoded.clone();
+        // Flip a byte inside the cwasm region (well before the trailing 65-byte sig)
+        let cwasm_len = art.cwasm_bytes.as_ref().unwrap().len();
+        let flip_idx = raw_tampered.len() - 65 - cwasm_len / 2;
+        raw_tampered[flip_idx] ^= 0x01;
+        assert!(SolidArtifact::from_bytes(&raw_tampered).is_err());
+
+        // 3. Arbitrary trailing bytes must be rejected by from_bytes!
+        let mut with_trailing = encoded.clone();
+        with_trailing.extend_from_slice(b"EXTRA_GARBAGE");
+        assert!(SolidArtifact::from_bytes(&with_trailing).is_err());
+
+        // 4. Inline SRT1 runtime stub without metadata.runtime_stub must be rejected!
+        let mut with_orphan_stub = encoded.clone();
+        with_orphan_stub.extend_from_slice(RUNTIME_STUB_MAGIC);
+        with_orphan_stub.extend_from_slice(&(4u64).to_le_bytes());
+        with_orphan_stub.extend_from_slice(b"evil");
+        assert!(SolidArtifact::from_bytes(&with_orphan_stub).is_err());
+    }
 }

@@ -4,7 +4,8 @@
 //! exposing the exact same DynamoDB-style `DbProvider` contract as cloud DynamoDB buckets.
 
 use crate::provider::{
-    DbError, DbProvider, DbResult, Item, KeyValue, QueryRequest, QueryResult, WriteOp,
+    DbError, DbProvider, DbResult, Item, KeyValue, QueryPageRequest, QueryPageResult, QueryRequest,
+    QueryResult, WriteOp,
 };
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -54,6 +55,22 @@ impl SqliteDbProvider {
             conn: Arc::new(Mutex::new(conn)),
         })
     }
+}
+
+/// Maximum total item bytes returned by a single `query_page` or `scan` call (1 MiB, DynamoDB cap).
+pub const MAX_PAGE_BYTES: u64 = 1024 * 1024;
+
+/// Computes the exclusive lexicographical upper bound for an exact UTF-8 prefix range
+/// (`scoped_table >= prefix AND scoped_table < upper`), avoiding SQL `LIKE` wildcard injection.
+fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(c) = chars.pop() {
+        if let Some(next) = char::from_u32(c as u32 + 1) {
+            chars.push(next);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
 }
 
 fn sk_or_empty(sk: &Option<String>) -> &str {
@@ -222,79 +239,143 @@ impl DbProvider for SqliteDbProvider {
     }
 
     async fn query(&self, scoped_table: &str, req: &QueryRequest) -> DbResult<QueryResult> {
+        let page = self
+            .query_page(
+                scoped_table,
+                &QueryPageRequest {
+                    table: req.table.clone(),
+                    pk: req.pk.clone(),
+                    sk_prefix: req.sk_prefix.clone(),
+                    after_sk: None,
+                    limit: req.limit,
+                    consistent_read: req.consistent_read,
+                },
+            )
+            .await?;
+        Ok(QueryResult {
+            items: page.items,
+            scanned_bytes: page.scanned_bytes,
+        })
+    }
+
+    async fn query_page(
+        &self,
+        scoped_table: &str,
+        req: &QueryPageRequest,
+    ) -> DbResult<QueryPageResult> {
         let conn = self.conn.clone();
         let table = scoped_table.to_string();
         let pk = req.pk.clone();
-        let sk_prefix = req.sk_prefix.clone();
-        let limit = req.limit.unwrap_or(100).min(1000) as i64;
+        let sk_prefix = req.sk_prefix.clone().filter(|s| !s.is_empty());
+        // Preserve `Some("")` cursor so pagination past an item with `sk == None` (stored as "")
+        // continues cleanly via `sk > ''` without truncating results!
+        let after_sk = req.after_sk.clone();
+        let limit = req.limit.unwrap_or(100).clamp(1, 1000) as usize;
+        let fetch_limit = (limit + 1) as i64;
 
         tokio::task::spawn_blocking(move || {
             let guard = conn.lock().unwrap();
             let mut items = Vec::new();
             let mut scanned_bytes = 0u64;
 
-            if let Some(prefix) = sk_prefix {
-                let pattern = format!("{prefix}%");
-                let mut stmt = guard
-                    .prepare(
-                        "SELECT pk, sk, attrs_json, size_bytes FROM solid_kv_items
-                         WHERE scoped_table = ?1 AND pk = ?2 AND sk LIKE ?3
-                         ORDER BY sk ASC LIMIT ?4",
-                    )
-                    .map_err(|e| DbError::Backend(e.to_string()))?;
-                let rows = stmt
-                    .query_map(params![table, pk, pattern, limit], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, i64>(3)?,
-                        ))
-                    })
-                    .map_err(|e| DbError::Backend(e.to_string()))?;
-                for row in rows {
-                    let (pk, sk, attributes_json, sz) =
-                        row.map_err(|e| DbError::Backend(e.to_string()))?;
-                    scanned_bytes += sz.max(0) as u64;
-                    items.push(Item {
-                        pk,
-                        sk: empty_to_none(sk),
-                        attributes_json,
-                    });
+            let rows_vec: Vec<(String, String, String, i64)> = match (sk_prefix, after_sk) {
+                (Some(prefix), Some(after)) => {
+                    let mut stmt = guard
+                        .prepare(
+                            "SELECT pk, sk, attrs_json, size_bytes FROM solid_kv_items
+                             WHERE scoped_table = ?1 AND pk = ?2
+                               AND substr(sk, 1, length(?3)) = ?3
+                               AND sk > ?4
+                             ORDER BY sk ASC LIMIT ?5",
+                        )
+                        .map_err(|e| DbError::Backend(e.to_string()))?;
+                    let mapped = stmt
+                        .query_map(params![table, pk, prefix, after, fetch_limit], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                        })
+                        .map_err(|e| DbError::Backend(e.to_string()))?;
+                    mapped
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| DbError::Backend(e.to_string()))?
                 }
-            } else {
-                let mut stmt = guard
-                    .prepare(
-                        "SELECT pk, sk, attrs_json, size_bytes FROM solid_kv_items
-                         WHERE scoped_table = ?1 AND pk = ?2
-                         ORDER BY sk ASC LIMIT ?3",
-                    )
-                    .map_err(|e| DbError::Backend(e.to_string()))?;
-                let rows = stmt
-                    .query_map(params![table, pk, limit], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, i64>(3)?,
-                        ))
-                    })
-                    .map_err(|e| DbError::Backend(e.to_string()))?;
-                for row in rows {
-                    let (pk, sk, attributes_json, sz) =
-                        row.map_err(|e| DbError::Backend(e.to_string()))?;
-                    scanned_bytes += sz.max(0) as u64;
-                    items.push(Item {
-                        pk,
-                        sk: empty_to_none(sk),
-                        attributes_json,
-                    });
+                (Some(prefix), None) => {
+                    let mut stmt = guard
+                        .prepare(
+                            "SELECT pk, sk, attrs_json, size_bytes FROM solid_kv_items
+                             WHERE scoped_table = ?1 AND pk = ?2
+                               AND substr(sk, 1, length(?3)) = ?3
+                             ORDER BY sk ASC LIMIT ?4",
+                        )
+                        .map_err(|e| DbError::Backend(e.to_string()))?;
+                    let mapped = stmt
+                        .query_map(params![table, pk, prefix, fetch_limit], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                        })
+                        .map_err(|e| DbError::Backend(e.to_string()))?;
+                    mapped
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| DbError::Backend(e.to_string()))?
                 }
-            }
+                (None, Some(after)) => {
+                    let mut stmt = guard
+                        .prepare(
+                            "SELECT pk, sk, attrs_json, size_bytes FROM solid_kv_items
+                             WHERE scoped_table = ?1 AND pk = ?2 AND sk > ?3
+                             ORDER BY sk ASC LIMIT ?4",
+                        )
+                        .map_err(|e| DbError::Backend(e.to_string()))?;
+                    let mapped = stmt
+                        .query_map(params![table, pk, after, fetch_limit], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                        })
+                        .map_err(|e| DbError::Backend(e.to_string()))?;
+                    mapped
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| DbError::Backend(e.to_string()))?
+                }
+                (None, None) => {
+                    let mut stmt = guard
+                        .prepare(
+                            "SELECT pk, sk, attrs_json, size_bytes FROM solid_kv_items
+                             WHERE scoped_table = ?1 AND pk = ?2
+                             ORDER BY sk ASC LIMIT ?3",
+                        )
+                        .map_err(|e| DbError::Backend(e.to_string()))?;
+                    let mapped = stmt
+                        .query_map(params![table, pk, fetch_limit], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                        })
+                        .map_err(|e| DbError::Backend(e.to_string()))?;
+                    mapped
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| DbError::Backend(e.to_string()))?
+                }
+            };
 
-            Ok(QueryResult {
+            let mut has_more = rows_vec.len() > limit;
+            for (pk, sk, attributes_json, sz) in rows_vec.into_iter().take(limit) {
+                let row_bytes = sz.max(0) as u64;
+                if !items.is_empty() && scanned_bytes.saturating_add(row_bytes) > MAX_PAGE_BYTES {
+                    has_more = true;
+                    break;
+                }
+                scanned_bytes = scanned_bytes.saturating_add(row_bytes);
+                items.push(Item {
+                    pk,
+                    sk: empty_to_none(sk),
+                    attributes_json,
+                });
+            }
+            let next_sk = if has_more {
+                items.last().map(|it| it.sk.clone().unwrap_or_default())
+            } else {
+                None
+            };
+
+            Ok(QueryPageResult {
                 items,
                 scanned_bytes,
+                next_sk,
             })
         })
         .await
@@ -330,7 +411,11 @@ impl DbProvider for SqliteDbProvider {
             for row in rows {
                 let (pk, sk, attributes_json, sz) =
                     row.map_err(|e| DbError::Backend(e.to_string()))?;
-                scanned_bytes += sz.max(0) as u64;
+                let row_bytes = sz.max(0) as u64;
+                if !items.is_empty() && scanned_bytes.saturating_add(row_bytes) > MAX_PAGE_BYTES {
+                    break;
+                }
+                scanned_bytes = scanned_bytes.saturating_add(row_bytes);
                 items.push(Item {
                     pk,
                     sk: empty_to_none(sk),
@@ -393,20 +478,240 @@ impl DbProvider for SqliteDbProvider {
 
     async fn storage_bytes(&self, table_prefix: &str) -> DbResult<u64> {
         let conn = self.conn.clone();
-        let pattern = format!("{table_prefix}%");
+        let prefix = table_prefix.to_string();
+        let upper = prefix_upper_bound(&prefix);
 
         tokio::task::spawn_blocking(move || {
             let guard = conn.lock().unwrap();
-            let total: i64 = guard
-                .query_row(
-                    "SELECT COALESCE(SUM(size_bytes), 0) FROM solid_kv_items WHERE scoped_table LIKE ?1",
-                    params![pattern],
-                    |r| r.get(0),
-                )
-                .map_err(|e| DbError::Backend(e.to_string()))?;
+            let total: i64 = if let Some(hi) = upper {
+                guard
+                    .query_row(
+                        "SELECT COALESCE(SUM(size_bytes), 0) FROM solid_kv_items
+                         WHERE scoped_table >= ?1 AND scoped_table < ?2",
+                        params![prefix, hi],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| DbError::Backend(e.to_string()))?
+            } else {
+                guard
+                    .query_row(
+                        "SELECT COALESCE(SUM(size_bytes), 0) FROM solid_kv_items
+                         WHERE substr(scoped_table, 1, length(?1)) = ?1",
+                        params![prefix],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| DbError::Backend(e.to_string()))?
+            };
             Ok(total.max(0) as u64)
         })
         .await
         .map_err(|e| DbError::Backend(e.to_string()))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn query_page_paginates_with_after_sk_and_prefix() {
+        let db = SqliteDbProvider::in_memory().unwrap();
+        for i in 1..=5 {
+            db.put_item(
+                "t::wc",
+                &Item {
+                    pk: "WC#topic1".into(),
+                    sk: Some(format!("000{i}#msg")),
+                    attributes_json: format!(r#"{{"i":{i}}}"#),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        db.put_item(
+            "t::wc",
+            &Item {
+                pk: "WC#topic1".into(),
+                sk: Some("other#9".into()),
+                attributes_json: r#"{"other":true}"#.into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let p1 = db
+            .query_page(
+                "t::wc",
+                &QueryPageRequest {
+                    table: "wc".into(),
+                    pk: "WC#topic1".into(),
+                    sk_prefix: Some("000".into()),
+                    after_sk: None,
+                    limit: Some(2),
+                    consistent_read: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(p1.items.len(), 2);
+        assert_eq!(p1.items[0].sk.as_deref(), Some("0001#msg"));
+        assert_eq!(p1.items[1].sk.as_deref(), Some("0002#msg"));
+        assert_eq!(p1.next_sk.as_deref(), Some("0002#msg"));
+
+        let p2 = db
+            .query_page(
+                "t::wc",
+                &QueryPageRequest {
+                    table: "wc".into(),
+                    pk: "WC#topic1".into(),
+                    sk_prefix: Some("000".into()),
+                    after_sk: p1.next_sk.clone(),
+                    limit: Some(2),
+                    consistent_read: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(p2.items.len(), 2);
+        assert_eq!(p2.items[0].sk.as_deref(), Some("0003#msg"));
+        assert_eq!(p2.items[1].sk.as_deref(), Some("0004#msg"));
+        assert_eq!(p2.next_sk.as_deref(), Some("0004#msg"));
+
+        let p3 = db
+            .query_page(
+                "t::wc",
+                &QueryPageRequest {
+                    table: "wc".into(),
+                    pk: "WC#topic1".into(),
+                    sk_prefix: Some("000".into()),
+                    after_sk: p2.next_sk.clone(),
+                    limit: Some(2),
+                    consistent_read: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(p3.items.len(), 1);
+        assert_eq!(p3.items[0].sk.as_deref(), Some("0005#msg"));
+        assert_eq!(p3.next_sk, None);
+    }
+
+    #[tokio::test]
+    async fn storage_bytes_ignores_like_wildcards_and_pagination_handles_empty_sk_and_1mib_cap() {
+        let db = SqliteDbProvider::in_memory().unwrap();
+        // Wildcard isolation: tenant "a_b" must NOT count tenant "axb"!
+        db.put_item(
+            "a_b::_::t",
+            &Item {
+                pk: "k1".into(),
+                sk: None,
+                attributes_json: r#"{"v":"1234"}"#.into(),
+            },
+        )
+        .await
+        .unwrap();
+        db.put_item(
+            "axb::_::t",
+            &Item {
+                pk: "k1".into(),
+                sk: None,
+                attributes_json: format!(r#"{{"v":"{}"}}"#, "z".repeat(2000)),
+            },
+        )
+        .await
+        .unwrap();
+        let ab_bytes = db.storage_bytes("a_b::_::").await.unwrap();
+        let axb_bytes = db.storage_bytes("axb::_::").await.unwrap();
+        assert!(ab_bytes < 100);
+        assert!(axb_bytes > 2000);
+
+        // Pagination starting at sk == None continues to subsequent items with non-empty sk!
+        db.put_item(
+            "p::_::t",
+            &Item {
+                pk: "row".into(),
+                sk: None,
+                attributes_json: r#"{"i":0}"#.into(),
+            },
+        )
+        .await
+        .unwrap();
+        db.put_item(
+            "p::_::t",
+            &Item {
+                pk: "row".into(),
+                sk: Some("a".into()),
+                attributes_json: r#"{"i":1}"#.into(),
+            },
+        )
+        .await
+        .unwrap();
+        let page1 = db
+            .query_page(
+                "p::_::t",
+                &QueryPageRequest {
+                    table: "t".into(),
+                    pk: "row".into(),
+                    sk_prefix: None,
+                    after_sk: None,
+                    limit: Some(1),
+                    consistent_read: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page1.items.len(), 1);
+        assert_eq!(page1.items[0].sk, None);
+        assert_eq!(page1.next_sk.as_deref(), Some(""));
+
+        let page2 = db
+            .query_page(
+                "p::_::t",
+                &QueryPageRequest {
+                    table: "t".into(),
+                    pk: "row".into(),
+                    sk_prefix: None,
+                    after_sk: page1.next_sk.clone(),
+                    limit: Some(1),
+                    consistent_read: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page2.items.len(), 1);
+        assert_eq!(page2.items[0].sk.as_deref(), Some("a"));
+        assert_eq!(page2.next_sk, None);
+
+        // 1 MiB page byte cap in query_page
+        let big_payload = format!(r#"{{"d":"{}"}}"#, "x".repeat(380 * 1024));
+        for i in 0..4 {
+            db.put_item(
+                "cap::_::t",
+                &Item {
+                    pk: "big".into(),
+                    sk: Some(format!("k{i}")),
+                    attributes_json: big_payload.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let capped = db
+            .query_page(
+                "cap::_::t",
+                &QueryPageRequest {
+                    table: "t".into(),
+                    pk: "big".into(),
+                    sk_prefix: None,
+                    after_sk: None,
+                    limit: Some(10),
+                    consistent_read: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(capped.scanned_bytes <= MAX_PAGE_BYTES);
+        assert_eq!(capped.items.len(), 2);
+        assert!(capped.next_sk.is_some());
     }
 }

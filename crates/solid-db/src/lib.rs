@@ -6,7 +6,8 @@ pub mod provider;
 pub mod sqlite;
 
 pub use provider::{
-    DbError, DbExtension, DbPolicy, DbProvider, DbResult, DbUsage, GuardedDb, Item, KeyValue,
-    QueryRequest, QueryResult, TransactItem, WorkerDbState, WriteOp,
+    DbError, DbExtension, DbPolicy, DbProvider, DbResult, DbUsage, DbUsageDelta, GuardedDb, Item,
+    KeyValue, QueryPageRequest, QueryPageResult, QueryRequest, QueryResult, TransactItem,
+    WorkerDbState, WriteOp,
 };
 pub use sqlite::SqliteDbProvider;

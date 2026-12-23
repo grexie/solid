@@ -1,175 +1,37 @@
-# Fortitude (FORT) — Quantum-Resistant, Privacy-Preserving Solid Chain Brief
+# Fortitude (`FORT`) — Solid Chain Mode Runtime Integration (v0.5.1)
 
-**Companion to:** `SPEC.md` & `HOSTED.md` (`github.com:grexie/solid`)  
-**Ticker / Native Unit:** `FORT` (smallest indivisible unit: integer `u128`, e.g., `1 FORT = 10^18` base units)  
-**Execution Engine:** `solid-core` (deterministic **Chain Mode** profile, **integer arithmetic only**)  
-**Hosting & RPC:** Deployed on **`solid-hosted`** (`node-1` bootstrap, behind `bastion` TCPPROXY)  
+**Canonical Specification:** See [`github.com/grexie/fortitude` `FORTITUDE.md`](https://github.com/grexie/fortitude/blob/main/FORTITUDE.md) for the complete Fortitude protocol, Plonky3 FRI-STARK shielded ZK circuit, HotStuff BFT consensus, and `forc` smart-contract language specification.
 
----
-
-## 1. Vision & Design Principles
-
-**Fortitude (`FORT`)** is an ultra-fast, low-gas, privacy-preserving smart contract network built directly on the **Solid** runtime, engineered around five hard constraints:
-
-1. **Bit-for-Bit Determinism (Integer Only):** Smart contracts are restricted to **integer arithmetic only** (`i32` / `i64` / `i128`-via-emulation). Floating-point opcodes are rejected at deploy/validation time so every validator produces identical state roots and fuel/gas counts across all CPU architectures.
-2. **Post-Quantum Security First:** Accounts, transactions, validators, and host crypto primitives use **NIST-standardized post-quantum cryptography** instead of classical `secp256k1` / `ed25519`.
-3. **Privacy-Preserving & Unlinkable by Default:** Balances, transfers, and smart-contract invocations use shielded note commitments, unlinkable nullifiers, fresh one-time ML-KEM-768 stealth note encryption, ephemeral one-time ML-DSA-65 tx-binding keys, and anonymous `caller-tag` pseudonyms—so a transaction to one user cannot be correlated with a transaction to another user and contracts never learn a user's real address.
-4. **Ultra-Fast & Low Gas:** Sub-second block times, parallel transaction execution across pooled Wasmtime slots, zero-JIT `.cwasm` hot paths, witness separation, and local fee markets keep confirmation fast and costs fractions of a cent.
-5. **Runs on `solid-hosted`:** Validator/RPC nodes, block explorers, and dApp frontends run cleanly as `.solid` services on `solid-hosted` (`node-1` initially behind `bastion` TCPPROXY), using `solid:chain-state` for state and `solid-daemon` bounded queues for RPC traffic protection.
+This document summarizes the deterministic **Chain Mode** execution guarantees provided by `solid-wasm` (`solid-core`, `solid-pkg`, and `solid-crypto`) for `fort-vm` in Fortitude **v0.5.1**.
 
 ---
 
-## 2. Deterministic Chain Mode (`solid-core` Profile)
+## 1. Deterministic Chain Mode (`solid-core`)
 
-Fortitude configures `solid-core` with a locked-down `ChainConfig` profile so contracts behave identically on every node:
+`SolidEngine::new_chain_mode(ChainConfig)` and `Supervisor::new_chain(engine)` enforce bit-for-bit consensus determinism across CPU architectures:
 
-- **Integer Arithmetic Only (Validation Gate):**
-  - Run `wasmparser` over every contract `.solid` module at deployment.
-  - **Reject** all floating-point instructions (`f32.*`, `f64.*`, float conversions, float globals/locals/params) and reject `relaxed_simd` / `threads`.
-  - Enable `cranelift_nan_canonicalization(true)` as defense-in-depth, though no float opcodes are permitted through validation.
-- **Deterministic Metering (Gas = Fuel):**
-  - Enable `config.consume_fuel(true)` for exact instruction-level gas accounting.
-  - **Disable** `epoch_interruption` inside consensus execution (wall-clock time is non-deterministic across nodes).
-  - Set `config.memory_init_cow(false)` so instantiation fuel is identical across platforms.
-  - Pin exact Wasmtime version and Wasm proposal feature flags in code.
-- **Deterministic Memory & Limits:**
-  - Validate fixed or bounded memory limits up front (reject unbounded `memory.grow` / `table.grow` ambiguity).
-  - Hard-cap contract bytecode size, max stack depth, max call depth, and max memory per transaction.
-- **Zero Ambient Authority:**
-  - `FsPolicy::Deny`
-  - `NetPolicy::Deny`
-  - `MlPolicy::Deny`
-  - Only expose: `solid:chain-state` (transactional Merkleized KV), `solid:crypto-pq` (post-quantum primitives), and `solid:chain-ctx` (block height, deterministic block timestamp from consensus header, anonymous `caller-tag`, hiding `attached-value-commitment`, gas remaining, and `emit-shielded-output`).
+- **Pinned Wasmtime 50 Configuration:**
+  - `consume_fuel(true)` (exact instruction-level gas metering)
+  - `epoch_interruption(false)` (zero wall-clock non-determinism)
+  - `memory_init_cow(false)` (identical instantiation costs across platforms)
+  - `cranelift_nan_canonicalization(true)` and `cranelift_opt_level(OptLevel::Speed)`
+  - Explicitly disabled non-MVP / non-deterministic proposals: `wasm_threads(false)`, `wasm_shared_everything_threads(false)`, `wasm_simd(false)`, `wasm_relaxed_simd(false)`, `wasm_tail_call(false)`, `wasm_exceptions(false)`, `wasm_gc(false)`, `wasm_memory64(false)`, `wasm_multi_memory(false)`, `wasm_function_references(false)`, `wasm_extended_const(false)`, `wasm_wide_arithmetic(false)`, `wasm_custom_page_sizes(false)`, `wasm_stack_switching(false)`.
+- **Strict Integer-Only & Anti-Compile-Bomb Validation (`validate_chain_wasm`):**
+  - Default-deny operator allow-list rejecting all `f32`/`f64`, SIMD, atomics, GC, exceptions, and tail-call instructions.
+  - Recursive validation of `ComponentType::Instance`, `ComponentType::Component`, `CoreType`, `ComponentImportSection`, `TableInit::Expr`, `DataSection`, and `ElementSection` so floats cannot leak through component interfaces.
+  - Rejects `Payload::TagSection`, GC `Array`/`Struct`/`Cont`, custom memory page sizes, `memory64`, `table64`, and shared tables.
+  - Enforces **cumulative** linear memory and table bounds across all core modules in a component (`validate_chain_wasm` + cumulative `MemoryLimiter`).
+  - Caps total functions (`<= 4096`), locals per function (`<= 4096`), and nested core modules (`<= 64`).
+- **Zero Ambient Authority (`CapabilityCeiling::chain_mode`):**
+  - Strips WASI filesystem, HTTP, sockets, clocks, randomness, and `solid:supervisor/control`; only explicitly registered `HostExtension`s (`solid:chain-state`, `solid:crypto-pq`, `solid:chain-ctx`) are linked via `build_chain_linker` / `build_chain_store`.
 
----
+## 2. Authenticated `.solid` Envelopes (`solid-pkg`)
 
-## 3. Post-Quantum Cryptography & Privacy (`solid:crypto-pq`)
+- `SolidMetadata.cwasm_sha256` and `SolidArtifact::signing_digest()` cryptographically bind both `component_bytes` and precompiled `cwasm_bytes` (`cwasm_len || cwasm_bytes`).
+- `SolidArtifact::from_bytes` rejects `.cwasm` hash mismatches, arbitrary trailing bytes, and orphan inline `SRT1` stubs.
+- `PackedBundle::verify` and `LoadedSolid::spawn_on` fail closed on signed bundles unless a pinned trusted `VerifyingKey` is supplied (or explicit opt-in `allow_self_signed` is enabled for local CLI use).
 
-Replace classical ECDSA (`secp256k1`) and Ed25519 with NIST post-quantum algorithms exposed as host-accelerated, fuel-metered WIT primitives:
+## 3. Canonical Fixed-Width Integers & Hardened Crypto (`solid-crypto`)
 
-| Role | Algorithm | Notes |
-|---|---|---|
-| **Account & Tx Signatures** | **ML-DSA-65** (FIPS 204 / Dilithium) | Primary user/contract signing scheme; fresh one-time ephemeral keys bind shielded transactions. |
-| **Validator / Block Signatures** | **ML-DSA-65** (or **ML-DSA-87** for higher security margin) | Used by validators to sign block headers and finality votes. |
-| **Long-Lived / Fallback Signatures** | **SLH-DSA** (FIPS 205 / SPHINCS+) | Optional stateless hash-based option for high-value multisig/treasury accounts (zero lattice assumption). |
-| **Key Encapsulation (Shielded Notes & P2P)** | **ML-KEM-768** (FIPS 203 / Kyber) | Used for unlinkable one-time stealth note encryption and post-quantum validator P2P transport. |
-| **Hashing & Merkle Trees** | **SHA-3 (SHA3-256 / SHAKE256)** or **BLAKE3** | Quantum-resistant collision/preimage resistance (256-bit security against Grover's algorithm). |
-
-- **Address Derivation:** `addr = SHA3-256(domain_sep || pubkey_bytes)[0..32]` (32-byte address, hex-encoded with a `fort1...` Bech32m display prefix).
-- **Shielded Notes & Unlinkability:**
-  - Notes commit via `cm = SHA3-256("fort:note:cm:v1:" || value_le || stealth_pk_hash || asset_id || blinding)` where `stealth_pk_hash = SHA3-256("fort:stealth:v2:" || spend_pk || shared_secret || blinding)` binds the recipient's spend public key `spend_pk = SHA3-256("fort:spend-pk:v1:" || spend_key)` to each note.
-  - Notes spend via unlinkable nullifiers `nf = SHA3-256("fort:note:nf:v1:" || spend_key || cm)`.
-  - Every output uses a fresh ML-KEM-768 encapsulation + fixed-size SHAKE256-CTR + SHA3-256 MAC ciphertext padded to a canonical minimum output arity (`>= 2`)—no static recipient address, static view tag, or persistent sender address ever appears on-chain.
-- **Anonymous Contract Invocations:** `solid:chain-ctx` exposes only an anonymous 32-byte `caller-tag` (one-time random or opt-in contract-scoped pseudonym), hiding `attached-value-commitment`, and host-sealed balance-checked `emit-shielded-output(recipient_ek, spend_pk, value_le, memo)`. Contracts never observe a user's persistent address and cannot forge unbacked shielded notes.
-- **Gas/Fuel Schedule:** Every `solid:crypto-pq` host call deducts a calibrated fixed fuel cost from the caller's `Store` so signature verification cannot DoS validators.
-
-### 3.2 Phase 3 Post-Quantum Shielded ZK Circuit Specification (`Plonky3` / FRI STARK)
-
-> **Devnet vs. Mainnet Gate (`[C-01]`):** `fort-crypto` ships `DevnetMockShieldedEngine` behind the pluggable `ShieldedProofVerifier` trait for Phase 1 devnet/testing. It verifies ephemeral ML-DSA-65 binding signatures and Fiat-Shamir structure, **NOT** zero-knowledge soundness of private witnesses. Mainnet activation **MUST** replace `DevnetMockShieldedEngine` with the transparent, post-quantum **Plonky3 / FRI** STARK backend specified below (zero trusted setup, zero elliptic-curve assumptions).
-
-#### Public Inputs (`ShieldedPublicInputs` — All Bound via Canonical Binary Digest)
-1. `chain_id: u64`, `genesis_hash: [u8; 32]` (cross-chain & cross-fork replay protection)
-2. `anchor_root: [u8; 32]` (must be present in the node's rolling 1,024-block `known_note_roots` window)
-3. `nullifiers: Vec<[u8; 32]>` (unique within tx and unspent in global `nullifier_root`)
-4. `output_commitments: Vec<[u8; 32]>` (padded to `>= 2`)
-5. `encrypted_notes_hash: [u8; 32]` (`SHA3-256` over all `EncryptedNote` envelopes — eliminates relayer ciphertext-corruption malleability)
-6. `attached_value_commitment: [u8; 32]`, `disclosed_value: Option<u128>`
-7. `fee: u128`, `gas_limit: u64`, `gas_price: u128`, `access_list_hash: [u8; 32]`
-8. `caller_tag: [u8; 32]`, `target_contract: Address`, `deploy_salt: Option<[u8; 32]>`, `payload_hash: [u8; 32]`
-
-#### Private Witnesses (Never Leave User Device)
-- `spend_key: [u8; 32]` (derives `spend_pk = H("fort:spend-pk:v1:" || spend_key)`)
-- For each spent input `i`: `(value_i: u128, shared_secret_i: [u8; 32], asset_id_i: [u8; 32], blinding_i: [u8; 32], merkle_path_i: [(bool, [u8; 32]); 32])`
-- For each created output `j`: `(out_value_j: u128, out_stealth_pk_j: [u8; 32], out_asset_id_j: [u8; 32], out_blinding_j: [u8; 32])`
-- Contract value witness: `(attached_value: u128, attached_blinding: [u8; 32])`
-- Optional pseudonym witness: `caller_nonce: Option<[u8; 32]>`
-
-#### Mandatory AIR / Arithmetic Constraints (All Integer-Only Over BabyBear / Goldilocks)
-1. **Spend Ownership:** For every input `i`, recompute `stealth_pk_i = H("fort:stealth:v2:" || spend_pk || shared_secret_i || blinding_i)` and `cm_i = H("fort:note:cm:v1:" || value_i || stealth_pk_i || asset_id_i || blinding_i)` (using Poseidon2/Keccak AIR gadget).
-2. **Merkle Inclusion:** Walking the 32-level `merkle_path_i` from `cm_i` produces `anchor_root`.
-3. **Nullifier Correctness:** `nullifiers[i] == H("fort:note:nf:v1:" || spend_key || cm_i)`.
-4. **Output Commitment Integrity:** For every output `j`, `output_commitments[j] == H("fort:note:cm:v1:" || out_value_j || out_stealth_pk_j || out_asset_id_j || out_blinding_j)`.
-5. **128-Bit Range Proofs (No Wrap-Around Inflation):** Every `value_i`, `out_value_j`, `attached_value`, and `fee` is decomposed into 16-bit limbs verified via lookup table (`[0, 2^16)`), enforcing strict non-negative `u128` arithmetic without field wrap-around.
-6. **Exact Value Conservation (Per `asset_id`):**
-   $$\sum_i \text{value}_i = \sum_j \text{out\_value}_j + \text{attached\_value} + \text{fee}$$
-   with zero overflow in 128-bit limb addition.
-7. **Attached Value & Disclosure Binding:** `attached_value_commitment == H("fort:val:cm:v1:" || attached_value || attached_blinding)`; if `disclosed_value == Some(v)` then `attached_value == v`.
-8. **Caller-Tag Derivation:** If scoped pseudonym mode is claimed, `caller_tag == H("fort:calltag:v1:" || spend_key || target_contract || nonce)`.
-9. **Ephemeral Signature Binding:** Fresh one-time ML-DSA-65 signature over the FRI transcript root + `ShieldedPublicInputs::digest()` prevents any third-party proof or transaction malleation.
-
-> **Wallet Privacy Note (`[L-04]`):** Production wallets should sync note commitments locally and compute `NoteMerklePath` **on-device** rather than querying `/note-path/<leaf_index>` on an untrusted RPC node (which would reveal which leaf index a client intends to spend).
-
----
-
-## 4. Performance & Low-Gas Architecture
-
-### 4.1 Sub-Second Execution & Parallelism
-- **Target Block Time:** **250ms–500ms** slots (Phase 1 PoA on `node-1`; single-slot finality in Phase 2 BFT).
-- **Parallel Transaction Scheduler:** Transactions declare `read_set` / `write_set` state keys. Non-overlapping transactions execute **concurrently across all CPU cores** in separate pooled `solid-core` Wasmtime slots.
-- **Zero-JIT Hot Path:** Contracts are validated (integer-only gate) and precompiled to **`.cwasm`** once at deploy time. Runtime invocations reuse Wasmtime's **pooling allocator** for sub-millisecond cold starts.
-
-### 4.2 Post-Quantum Efficiency
-- **Parallel Pre-Verification:** `ML-DSA-65` / `SLH-DSA` signatures and shielded proofs are batch-verified in parallel on host threads *prior* to Wasm VM execution.
-- **Witness Separation:** Signatures and proofs are stored in a separate block witness section so execution payloads and state lookups stay small and fast.
-- **Pipelined State Root:** State writes accumulate in an in-memory block overlay and commit to the Merkle trie once per block (pipelined across slots).
-
-### 4.3 Low-Gas Fee Model
-- **Flat Transfer Cost:** Native `FORT` transfers (shielded & public) skip Wasm execution entirely and pay a minimal fixed gas fee.
-- **Local Fee Markets:** EIP-1559-style dynamic congestion pricing tracks per-account/per-contract hot spots strictly in `u128` integer math so one busy dApp cannot spike gas costs for unrelated transactions.
-- **Revert-Safe Metering:** Integer-only fuel metering charges only exact Wasm instructions executed plus calibrated `solid:chain-state` byte writes and `solid:crypto-pq` calls.
-
----
-
-## 5. State Layer & Consensus
-
-### 5.1 Transactional Merkleized State (`solid:chain-state`)
-- **Data Model:** Key-value storage scoped per contract address (`(contract_addr, key) -> value`), plus depth-32 append-only shielded note commitment tree (`note_root`) and spent nullifier set (`nullifier_root`), with atomic snapshots and revert-on-trap semantics.
-- **State Commitment:** Unified SHA3-256 `state_root` committing to `(accounts_root, note_root, nullifier_root)`.
-- **Storage Backend:** Embedded SQLite (`SqliteStateProvider`) & in-memory (`MemoryStateProvider`) behind a swappable `StateProvider` trait.
-
-### 5.2 Consensus & Block Production
-- **Phase 1 (`node-1` bootstrap):** Single-node **Proof-of-Authority (PoA)** producing blocks on a fixed **250ms–500ms** slot interval.
-- **Phase 2 (Multi-node):** BFT consensus (**HotStuff** / **CometBFT**-style) with single-slot finality over P2P encrypted with **ML-KEM-768** and authenticated with **ML-DSA-65**.
-
----
-
-## 6. Workspace Integration & Hosting on `solid-hosted`
-
-```text
-crates/
-├── fort-crypto/        # ML-DSA, SLH-DSA, ML-KEM, SHA3/BLAKE3, shielded notes & proofs + fuel schedule
-├── fort-state/         # Transactional SMT, depth-32 note tree, nullifier set, Block/Tx overlays, SqliteProvider
-├── fort-vm/            # solid-core Chain Mode wrapper + integer-only wasmparser gate + .cwasm cache
-├── fort-node/          # Parallel scheduler, PoA block producer, mempool, PQ P2P, bounded-queue JSON-RPC
-└── fort-cli/           # Keygen, shielded wallet-init/scan/send, deploy (.solid), anonymous call, node
-```
-
-### Hosting on `solid-hosted` (`node-1`)
-- **RPC Endpoint:** `rpc.fort.solid.grexie.com` routed via `bastion` TCPPROXY → `node-1` → `solid-daemon` (TLS-ALPN-01 / wildcard `*.solid.grexie.com`).
-- **Backpressure:** Public RPC sits behind per-IP / per-key bounded concurrency & burst queues (`429` on burst).
-- **Contract / dApp Hosting:** Developers deploy frontend UIs and indexers as regular `.solid` apps on `solid-hosted` (`<app>.solid.grexie.com`).
-- **Backups:** Nightly snapshots of chain blocks, trie state DB, and validator config to R2/S3-compatible storage.
-
----
-
-## 7. Acceptance Criteria
-
-1. **Integer-Only Gate:** `fort-vm` rejects any `.wasm` / `.solid` contract containing `f32.*` or `f64.*` instructions during deployment validation.
-2. **Deterministic Execution:** Replaying the same block twice produces the exact same `state_root`, `fuel_consumed`, and tx receipts.
-3. **Post-Quantum Auth:** `fort-cli` generates ML-DSA-65 keypairs, signs transactions, and `fort-node` batch-verifies them via `solid:crypto-pq` while deducting calibrated fuel.
-4. **Parallelism & Speed:** Non-overlapping transactions execute concurrently across pooled `.cwasm` slots with 250ms–500ms block slots and witness-separated payloads.
-5. **Revert on Trap:** A contract call that runs out of fuel (`OutOfFuel`) or traps reverts all `solid:chain-state` writes made during that transaction while still deducting gas paid.
-6. **Hosted Live:** `rpc.fort.solid.grexie.com` serves signed tx submission and state queries from `node-1` behind `bastion` TCPPROXY with bounded queue protection.
-
----
-
-## 8. Security Hardening & Consensus Invariants
-
-Following the Phase 1 security audit, the following hard invariants are enforced across `solid-core`, `fort-crypto`, `fort-state`, `fort-vm`, `fort-node`, and `fort-cli`:
-
-- **Strict Integer-Only Wasm Allow-List (`[M-01]`):** `solid-core` validates every Wasm operator against an explicit integer-only allow-list (default-deny for all floats, SIMD, atomics/threads, exceptions, GC, tail-calls) and validates `ImportSection`, `DataSection`, and `ElementSection` init expressions.
-- **Host-Sealed Balance-Checked Contract Payouts (`[C-02]`):** `emit-shielded-output` runs host-side ML-KEM-768 sealing against a verified per-call `payout_budget` (`contract.balance + attached_value`, disabled on shared parallel waves) and deducts total emitted value from `Account.balance` on commit.
-- **Runtime `AccessScope` Enforcement (`[C-03]`):** Transactions declaring explicit `read_set` / `write_set` for parallel wave execution are restricted by `TxOverlay` to those exact keys; any undeclared read or write traps and reverts atomically.
-- **Upfront Shielded Base-Fee Coverage (`[C-04]`):** Shielded deploys and contract invocations must cover `base_fee * gas_limit` (or static deploy gas) upfront before bytecode compilation or Wasmtime instantiation.
-- **RPC & Mempool Hardening (`[H-01]`, `[H-02]`, `[H-05]`):** `fort_produceBlock` is disabled by default on public RPC; `X-Forwarded-For` is only trusted from configured proxy IPs; unregistered `X-API-Key` headers cannot bypass per-IP buckets; streaming `Limited` body reads cap allocations; mempool ingress enforces `MAX_TX_GAS`, size limits, deduplication, capacity caps, and stateless PQ signature/proof verification.
-- **Bounded Resources & Canonical Consensus Hashing (`[M-02]`, `[M-03]`, `[M-04]`, `[L-01]`–`[L-03]`):** `NoteCommitmentTree` maintains `O(depth)` cached levels; `known_note_roots` uses a 1,024-block rolling window; on-chain deploys reject raw `.wat` text; public self-calls preserve gas/nonce accounting; secret key material is zeroized on `Drop` and saved with `0600` permissions; P2P handshakes bind `(chain_id, genesis_hash, client_nonce, server_nonce)`; all block/tx/witness/receipt digests use canonical little-endian binary encoding (zero JSON hashing); any future on-disk `.cwasm` cache **MUST** be keyed-MAC authenticated (`SHA3-256(node_secret || engine_version || cwasm_bytes)`) before `deserialize_component`.
+- Exposes canonical little-endian `Uint128`, `Int128`, `Uint256`, and `Int256` (`solid:crypto/types@0.1.0`) with overflow-checked arithmetic.
+- Enforces strict Ed25519 verification (`verify_strict`), canonical low-S secp256k1 verification/recovery, explicit `sign-message` vs `sign-prehash`, zeroized managed keys on drop, per-worker signing ACLs (`WorkerCryptoPolicy`), 1 MiB input caps, and overflow-safe per-KiB fuel metering.

@@ -22,6 +22,8 @@ anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 wasmparser.workspace = true
+getrandom = "0.2"
+subtle = "2.6"
 
 [dev-dependencies]
 wat.workspace = true

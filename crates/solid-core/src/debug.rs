@@ -6,14 +6,15 @@
 
 use crate::metering::{ExecutionReport, WorkerOutcome};
 use crate::supervisor::{WorkerControl, WorkerStateKind};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use wasmtime_wasi_http::io::TokioIo;
@@ -21,6 +22,7 @@ use wasmtime_wasi_http::io::TokioIo;
 const MAX_RETAINED_WORKERS: usize = 256;
 const MAX_RETAINED_EVENTS: usize = 1024;
 const MAX_LOG_TAIL_BYTES: usize = 16 * 1024;
+const MAX_DEBUG_POST_BODY_BYTES: usize = 4 * 1024;
 
 /// Structured debug event emitted by the core runtime.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -473,13 +475,15 @@ async fn handle_debug_req(
     hub: DebugHub,
     expected_auth: &str,
 ) -> hyper::Response<Full<Bytes>> {
-    // Constant-time-style bearer token check on every remote debug endpoint.
+    // Constant-time bearer token verification on every remote debug endpoint.
     let provided = req
         .headers()
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if provided.as_bytes() != expected_auth.as_bytes() {
+    let auth_ok = !expected_auth.is_empty()
+        && bool::from(provided.as_bytes().ct_eq(expected_auth.as_bytes()));
+    if !auth_ok {
         return json_resp(401, &serde_json::json!({"error": "unauthorized"}).to_string());
     }
 
@@ -537,12 +541,29 @@ async fn handle_debug_req(
                 };
             }
             if parts.len() == 2 && parts[1] == "add-fuel" && method == hyper::Method::POST {
-                let body = req
-                    .into_body()
-                    .collect()
-                    .await
-                    .map(|b| b.to_bytes())
-                    .unwrap_or_default();
+                let mut incoming = req.into_body();
+                let mut body = BytesMut::new();
+                while let Some(frame_res) = incoming.frame().await {
+                    let frame = match frame_res {
+                        Ok(f) => f,
+                        Err(e) => {
+                            return json_resp(
+                                400,
+                                &serde_json::json!({"error": e.to_string()}).to_string(),
+                            );
+                        }
+                    };
+                    if let Ok(data) = frame.into_data() {
+                        if body.len().saturating_add(data.len()) > MAX_DEBUG_POST_BODY_BYTES {
+                            return json_resp(
+                                413,
+                                &serde_json::json!({"error": "request body exceeds 4 KiB limit"})
+                                    .to_string(),
+                            );
+                        }
+                        body.extend_from_slice(&data);
+                    }
+                }
                 #[derive(Deserialize)]
                 struct FuelReq {
                     delta: u64,
@@ -593,23 +614,32 @@ fn tail_utf8(bytes: &[u8], max_bytes: usize) -> String {
     }
 }
 
-/// Generates a random 32-char hex token for securing remote debug sessions.
+/// Generates a cryptographically secure random 32-char hex token for securing remote debug sessions.
+///
+/// Fails hard (panics) rather than silently falling back to zero bytes or wall-clock time if the
+/// OS CSPRNG is unavailable.
 pub fn generate_debug_token() -> String {
     let mut seed = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut seed);
-    } else {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO)
-            .as_nanos();
-        seed.copy_from_slice(&nanos.to_le_bytes());
-    }
+    getrandom::getrandom(&mut seed)
+        .expect("OS CSPRNG unavailable while generating debug auth token");
     let mut s = String::with_capacity(32);
     for b in seed {
         use std::fmt::Write;
         let _ = write!(&mut s, "{b:02x}");
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_token_is_32_hex_chars_and_unique() {
+        let t1 = generate_debug_token();
+        let t2 = generate_debug_token();
+        assert_eq!(t1.len(), 32);
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
+    }
 }

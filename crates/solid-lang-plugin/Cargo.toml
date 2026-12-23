@@ -1,0 +1,36 @@
+[package]
+name = "solid-lang-plugin"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[[bin]]
+name = "solid-lang-plugin"
+path = "src/main.rs"
+
+[features]
+default = []
+lang-typescript = ["solid-compiler/lang-typescript"]
+lang-rust = ["solid-compiler/lang-rust"]
+lang-go = ["solid-compiler/lang-go"]
+lang-c = ["solid-compiler/lang-c"]
+lang-cpp = ["solid-compiler/lang-cpp"]
+lang-swift = ["solid-compiler/lang-swift"]
+lang-java = ["solid-compiler/lang-java"]
+lang-python = ["solid-compiler/lang-python"]
+lang-cs = ["solid-compiler/lang-cs"]
+lang-vb = ["solid-compiler/lang-vb"]
+lang-ruby = ["solid-compiler/lang-ruby"]
+
+[dependencies]
+solid-compiler = { path = "../solid-compiler", default-features = false, features = ["plugin"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

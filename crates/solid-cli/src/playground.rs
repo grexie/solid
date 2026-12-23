@@ -31,12 +31,39 @@ use wasmtime_wasi_http::p2::bindings::http::types::Scheme;
 use wasmtime_wasi_http::p2::bindings::ProxyPre;
 use wasmtime_wasi_http::WasiHttpView;
 
-const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024;
+const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
+const MAX_SOURCE_BYTES: usize = 48 * 1024;
 const MAX_OUTPUT_BYTES: usize = 32 * 1024;
 const MAX_INPUT_LEN: usize = 256;
 const RATE_LIMIT_MAX_REQ: usize = 45;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_TRACKED_IPS: usize = 4096;
+
+#[derive(Debug, Deserialize)]
+pub struct PlaygroundCompileRequest {
+    pub language: String,
+    pub code: String,
+    #[serde(default)]
+    pub fuel: Option<u64>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlaygroundCompileResponse {
+    pub ok: bool,
+    pub language: String,
+    pub outcome: String,
+    pub fuel_budget: u64,
+    pub fuel_consumed: Option<u64>,
+    pub compile_ms: f64,
+    pub run_ms: f64,
+    pub wasm_bytes: usize,
+    pub stdout: String,
+    pub stderr: String,
+    pub error: Option<String>,
+    pub policy: PlaygroundPolicySummary,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct PlaygroundRunRequest {
@@ -146,6 +173,7 @@ pub struct PlaygroundHost {
     supervisor: Supervisor,
     epoch_only_supervisor: Supervisor,
     epoch_loop_component: Option<Component>,
+    plugin_host: Option<Arc<crate::plugins::PluginHost>>,
     config: PlaygroundSection,
     allowed: HashSet<String>,
     semaphore: Arc<Semaphore>,
@@ -258,11 +286,13 @@ impl PlaygroundHost {
             .map(|b| epoch_engine.compile_component(b))
             .transpose()?;
 
+        let plugin_host = crate::plugins::PluginHost::discover_at_startup().ok().map(Arc::new);
         let permits = config.max_concurrent.clamp(1, 16);
         Ok(Self {
             supervisor,
             epoch_only_supervisor,
             epoch_loop_component,
+            plugin_host,
             config,
             allowed,
             semaphore: Arc::new(Semaphore::new(permits)),
@@ -535,6 +565,135 @@ impl PlaygroundHost {
             policy: policy_summary,
         })
     }
+
+    /// Compiles an in-memory snippet in any of Solid's 11 supported languages using the embedded
+    /// pure-Rust `solid-compiler` and executes the resulting WASI Preview 2 component inside the
+    /// strictly metered zero-trust sandbox (`FsPolicy::Deny`, `NetPolicy::Deny`, fuel + epoch + memory caps).
+    pub async fn compile_and_execute(
+        &self,
+        req: PlaygroundCompileRequest,
+    ) -> Result<PlaygroundCompileResponse, (u16, String)> {
+        let lang = solid_compiler::Language::parse_name(&req.language).ok_or_else(|| {
+            (
+                400,
+                format!(
+                    "unsupported language '{}'; expected one of: typescript, rust, go, c, cpp, swift, java, python, cs, vb, ruby",
+                    req.language
+                ),
+            )
+        })?;
+        if req.code.len() > MAX_SOURCE_BYTES {
+            return Err((
+                413,
+                format!("source code exceeds {} bytes limit", MAX_SOURCE_BYTES),
+            ));
+        }
+
+        let _permit = self
+            .semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| (429, "sandbox concurrency limit reached; retry shortly".to_string()))?;
+
+        let fuel_budget = req
+            .fuel
+            .unwrap_or(self.config.max_fuel.min(1_000_000))
+            .clamp(1_000, self.config.max_fuel);
+        let timeout_ms = req
+            .timeout_ms
+            .unwrap_or(self.config.max_timeout_ms.min(200))
+            .clamp(10, self.config.max_timeout_ms);
+
+        let policy_summary = PlaygroundPolicySummary {
+            fs_policy: "FsPolicy::Deny (zero host FS)".to_string(),
+            net_policy: "NetPolicy::Deny (zero sockets)".to_string(),
+            max_memory_bytes: self.config.max_memory_bytes,
+            timeout_ms,
+            host_fs_blocked: true,
+            raw_sockets_blocked: true,
+        };
+
+        let compile_started = Instant::now();
+        let compiled_res = if let Some(ph) = self
+            .plugin_host
+            .as_ref()
+            .filter(|ph| ph.has_language_host(lang))
+        {
+            ph.compile_snippet_to_component(lang, &req.code, "snippet")
+                .await
+                .map_err(|e| e.to_string())
+        } else {
+            solid_compiler::compile_snippet_to_component(lang, &req.code, "snippet")
+                .map_err(|e| e.to_string())
+        };
+        let component_bytes = match compiled_res {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return Ok(PlaygroundCompileResponse {
+                    ok: false,
+                    language: lang.display_name().to_string(),
+                    outcome: "CompileError".to_string(),
+                    fuel_budget,
+                    fuel_consumed: None,
+                    compile_ms: compile_started.elapsed().as_secs_f64() * 1000.0,
+                    run_ms: 0.0,
+                    wasm_bytes: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    error: Some(err),
+                    policy: policy_summary,
+                });
+            }
+        };
+        let wasm_bytes = component_bytes.len();
+        let compile_ms = compile_started.elapsed().as_secs_f64() * 1000.0;
+
+        let component = self
+            .supervisor
+            .engine()
+            .compile_component(&component_bytes)
+            .map_err(|e| (500, format!("component compilation failed: {e}")))?;
+
+        let spec = WorkerSpec::from_component(component)
+            .with_args(vec![format!("snippet.{}", lang.display_name())])
+            .with_fs_policy(FsPolicy::Deny)
+            .with_net_policy(NetPolicy::Deny)
+            .with_fuel(fuel_budget)
+            .with_timeout(Duration::from_millis(timeout_ms))
+            .with_max_memory_bytes(self.config.max_memory_bytes)
+            .with_capture_stdio(true);
+
+        let report = self
+            .supervisor
+            .run_component(spec)
+            .await
+            .map_err(|e| (500, format!("sandbox execution failed: {e}")))?;
+
+        let stdout = truncate_utf8(&report.stdout, MAX_OUTPUT_BYTES);
+        let stderr = truncate_utf8(&report.stderr, MAX_OUTPUT_BYTES);
+        let (ok, outcome) = match report.outcome {
+            WorkerOutcome::Completed => (true, "Completed".to_string()),
+            WorkerOutcome::OutOfFuel => (false, "OutOfFuel".to_string()),
+            WorkerOutcome::TimedOut => (false, "TimedOut".to_string()),
+            WorkerOutcome::Cancelled => (false, "Cancelled".to_string()),
+            WorkerOutcome::Trapped(msg) => (false, format!("Trapped: {msg}")),
+        };
+
+        Ok(PlaygroundCompileResponse {
+            ok,
+            language: lang.display_name().to_string(),
+            outcome,
+            fuel_budget,
+            fuel_consumed: report.fuel_consumed,
+            compile_ms,
+            run_ms: report.elapsed.as_secs_f64() * 1000.0,
+            wasm_bytes,
+            stdout,
+            stderr,
+            error: None,
+            policy: policy_summary,
+        })
+    }
 }
 
 fn map_example_to_module(example: &str) -> Option<&'static str> {
@@ -729,6 +888,51 @@ async fn handle_gateway_request(
         };
     }
 
+    if path == "/api/playground/compile" && method == hyper::Method::POST {
+        let client_ip = req
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            .unwrap_or(peer_ip);
+
+        if !pg.rate_limiter.allow(client_ip) {
+            return Ok(json_response(
+                429,
+                &serde_json::json!({"error": "rate limit exceeded (45 runs/min); please wait"}).to_string(),
+            ));
+        }
+
+        let body_bytes = match collect_bounded_body(req.into_body(), MAX_REQUEST_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(msg) => {
+                return Ok(json_response(
+                    413,
+                    &serde_json::json!({"error": msg}).to_string(),
+                ));
+            }
+        };
+
+        let parsed: PlaygroundCompileRequest = match serde_json::from_slice(&body_bytes) {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok(json_response(
+                    400,
+                    &serde_json::json!({"error": format!("invalid request JSON: {e}")}).to_string(),
+                ));
+            }
+        };
+
+        return match pg.compile_and_execute(parsed).await {
+            Ok(res) => Ok(json_response(200, &serde_json::to_string(&res).unwrap())),
+            Err((code, msg)) => Ok(json_response(
+                code,
+                &serde_json::json!({"error": msg}).to_string(),
+            )),
+        };
+    }
+
     if path == "/api/playground/limits" && method == hyper::Method::GET {
         let info = serde_json::json!({
             "max_fuel": pg.config.max_fuel,
@@ -738,7 +942,7 @@ async fn handle_gateway_request(
             "rate_limit_per_minute": RATE_LIMIT_MAX_REQ,
             "host_fs": false,
             "raw_network": false,
-            "arbitrary_code": false
+            "languages": ["typescript", "rust", "go", "c", "cpp", "swift", "java", "python", "cs", "vb", "ruby"]
         });
         return Ok(json_response(200, &info.to_string()));
     }
@@ -861,7 +1065,7 @@ fn add_security_headers(builder: http::response::Builder) -> http::response::Bui
         .header("permissions-policy", "camera=(), microphone=(), geolocation=()")
         .header(
             "content-security-policy",
-            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' data:; img-src 'self' data:; object-src 'none'; base-uri 'none'",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; frame-src 'self' data:; img-src 'self' data:; object-src 'none'; base-uri 'none'",
         )
 }
 

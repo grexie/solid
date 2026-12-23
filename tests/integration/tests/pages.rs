@@ -1,0 +1,338 @@
+//! End-to-end integration tests for Grexie Pages (`solid build --pages` / `solid-pages-server`).
+//!
+//! Verifies every Grexie Pages capability against a real compiled `.solid` bundle served by
+//! `solid-core::Supervisor::serve_http`:
+//! - Core routing (`/index.md` -> `/`, `/folder.md` -> `/folder/`, `/folder2/index.md` -> `/folder2/`)
+//! - Cascading CSS (`/index.css`, `/folder2/index.css`) and scoped chrome CSS (`header.css`, `sidebar.css`, `footer.css`)
+//! - Layout fragments (`header.md`, `sidebar.md`, `footer.md`) with subdirectory replacement (`/mypage/footer.md`)
+//! - Special Markdown expansions: YouTube, TikTok, Instagram stories/reels, `[login]`, and `[import ../../file.md]`
+//! - Frontmatter `title:` (sets `<title>` + leading `<h1>`), `date:` (ISO date), `author:` + `/.authors.yml`
+//!   (avatar, display name, social profiles, `/authors/<slug>`)
+//! - Access control: `draft: true` (404 public, 200 logged-in with `DRAFT` bar) and `groups:` (403 unauthorized, 200 authorized)
+//! - Taxonomy: `/.categories.yml` tree (`/engineering/wasm/`), `/.tags.yml` (`/tags/solid`, hiding unlisted tags),
+//!   and custom category/tag page headers (`/engineering/wasm.md`, `/tags/solid.md`)
+//! - WordPress-style admin bar + live editor (`GET /_pages/api/page`, `POST /_pages/api/save`) persisting to writable `/content` VFS
+
+use solid_compiler::build_pages_bundle;
+use solid_core::{
+    FsPolicy, MemFs, MeteringConfig, MountEntry, NetPolicy, SolidEngine, Supervisor, WorkerSpec,
+};
+use solid_pkg::load_solid_bundle_bytes;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+async fn http_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect to pages server");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    if let Some(b) = body {
+        stream.write_all(b).await.unwrap();
+    }
+
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let raw = String::from_utf8_lossy(&buf).into_owned();
+    let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, head.to_string(), resp_body.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grexie_pages_end_to_end_bundle_and_runtime() {
+    let tmp = std::env::temp_dir().join(format!(
+        "solid-pages-e2e-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let site_dir = tmp.join("site");
+    std::fs::create_dir_all(site_dir.join("folder2")).unwrap();
+    std::fs::create_dir_all(site_dir.join("mypage")).unwrap();
+    std::fs::create_dir_all(site_dir.join("engineering")).unwrap();
+    std::fs::create_dir_all(site_dir.join("tags")).unwrap();
+    std::fs::create_dir_all(site_dir.join("a/b")).unwrap();
+    std::fs::create_dir_all(site_dir.join("partials")).unwrap();
+
+    // Taxonomy & Authors configuration
+    std::fs::write(
+        site_dir.join(".categories.yml"),
+        "engineering:\n  title: Engineering\n  wasm:\n    title: WebAssembly\n    solid: Solid Runtime\n",
+    )
+    .unwrap();
+    std::fs::write(
+        site_dir.join(".tags.yml"),
+        "solid: Solid\nrust: Rust\n",
+    )
+    .unwrap();
+    std::fs::write(
+        site_dir.join(".authors.yml"),
+        "tim-grexie:\n  name: Tim Grexie\n  avatar: /images/tim.png\n  bio: Creator of Solid.\n  url: https://grexie.com\n  social:\n    github: https://github.com/grexie\n    x: grexie\n",
+    )
+    .unwrap();
+
+    // Shared partial for `[import ../../partials/shared.md]`
+    std::fs::write(
+        site_dir.join("partials/shared.md"),
+        "---\ntitle: Ignored Frontmatter\n---\n\nImported **shared** snippet from partial!\n",
+    )
+    .unwrap();
+
+    // Root chrome + CSS
+    std::fs::write(site_dir.join("index.css"), "body { --root-css: 1; }\n").unwrap();
+    std::fs::write(site_dir.join("header.md"), "**Grexie Site** · [Home](/) · [login]\n").unwrap();
+    std::fs::write(site_dir.join("header.css"), "a { font-weight: 700; }\n").unwrap();
+    std::fs::write(site_dir.join("sidebar.md"), "- [Folder](/folder/)\n- [Folder2](/folder2/)\n").unwrap();
+    std::fs::write(site_dir.join("sidebar.css"), "ul { list-style: none; }\n").unwrap();
+    std::fs::write(site_dir.join("footer.md"), "Root Footer Marker\n").unwrap();
+    std::fs::write(site_dir.join("footer.css"), "span { opacity: 0.8; }\n").unwrap();
+
+    // Root index page
+    std::fs::write(
+        site_dir.join("index.md"),
+        "---\ntitle: Welcome Home\ndate: 2026-12-23\nauthor: tim-grexie\ncategories: [engineering/wasm/solid]\ntags: [solid, hidden-tag]\n---\n\nHome body paragraph.\n",
+    )
+    .unwrap();
+
+    // `/folder.md` -> `/folder/` with YouTube, TikTok, Instagram story & `[login]`
+    std::fs::write(
+        site_dir.join("folder.md"),
+        "---\ntitle: Media Showcase\ndate: 2026-12-20\nauthor: tim-grexie\ncategories: [engineering/wasm]\ntags: [solid, rust]\n---\n\n![](https://www.youtube.com/watch?v=dQw4w9WgXcQ)\n\n![](https://www.tiktok.com/@solid/video/7123456789012345678)\n\n![](https://www.instagram.com/stories/grexie/1234567890123456789/)\n\nClick [login] to sign in.\n",
+    )
+    .unwrap();
+
+    // `/folder2/index.md` + `/folder2/index.css`
+    std::fs::write(site_dir.join("folder2/index.md"), "# Folder Two\n\nNested index page.\n").unwrap();
+    std::fs::write(site_dir.join("folder2/index.css"), "body { --folder2-css: 2; }\n").unwrap();
+
+    // `/mypage/` with custom `footer.md` replacing root footer for `/mypage/` and below
+    std::fs::write(site_dir.join("mypage/index.md"), "# My Page\n").unwrap();
+    std::fs::write(site_dir.join("mypage/footer.md"), "Custom MyPage Footer\n").unwrap();
+    std::fs::write(site_dir.join("mypage/sub.md"), "# My Sub Page\n").unwrap();
+
+    // `/a/b/nested.md` testing `[import ../../partials/shared.md]`
+    std::fs::write(
+        site_dir.join("a/b/nested.md"),
+        "# Nested Import Test\n\nBefore import.\n\n[import ../../partials/shared.md]\n\nAfter import. Literal code: `[import ../../partials/shared.md]`.\n",
+    )
+    .unwrap();
+
+    // Custom category header `/engineering/wasm.md` and custom tag header `/tags/solid.md`
+    std::fs::write(
+        site_dir.join("engineering/wasm.md"),
+        "---\ntitle: WebAssembly Deep Dive\n---\n\nCustom category header intro for **WebAssembly**.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        site_dir.join("tags/solid.md"),
+        "# Everything Solid\n\nCustom tag header intro for `#solid`.\n",
+    )
+    .unwrap();
+
+    // Access-controlled & draft pages
+    std::fs::write(
+        site_dir.join("secret.md"),
+        "---\ntitle: Secret Specs\ngroups: [admin]\n---\n\nTop secret content.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        site_dir.join("wip.md"),
+        "---\ntitle: Work In Progress\ndraft: true\n---\n\nUnpublished draft body.\n",
+    )
+    .unwrap();
+
+    // Build `.solid` bundle
+    let bundle_path = tmp.join("site.solid");
+    let summary = build_pages_bundle(&site_dir, Some(bundle_path.clone()), Some("test-site"), false, None)
+        .expect("build_pages_bundle should succeed");
+    assert!(summary.is_bundle);
+    assert!(bundle_path.is_file());
+
+    // Load `.solid` bundle and serve via Supervisor with writable `/content` MemFs alongside `/public`
+    let raw_bundle = std::fs::read(&bundle_path).unwrap();
+    let bundle = load_solid_bundle_bytes(&raw_bundle)
+        .expect("load_solid_bundle_bytes")
+        .expect("valid solid bundle");
+    let entry_art = bundle.entry_artifact().expect("entry artifact");
+
+    let engine = SolidEngine::new(MeteringConfig::unmetered()).unwrap();
+    let supervisor = Supervisor::new_root(engine.clone());
+    let component = engine
+        .compile_component(&entry_art.component_bytes)
+        .expect("compile pages-server component");
+
+    let mut mounts = bundle.build_mount_entries();
+    let writable_content = Arc::new(MemFs::new());
+    mounts.push(MountEntry::new("/content", writable_content.clone(), false));
+
+    let spec = WorkerSpec::from_component(component)
+        .with_fs_policy(FsPolicy::MountTable(mounts))
+        .with_net_policy(NetPolicy::Deny);
+
+    let srv = supervisor
+        .serve_http(spec, "127.0.0.1:0".parse().unwrap())
+        .await
+        .expect("start pages HTTP server");
+    let addr = srv.local_addr();
+
+    // 1. Root page: frontmatter title -> <title> & leading <h1>, ISO date, author avatar + name + socials,
+    //    `header.md` with `[login]`, `sidebar.md`, `footer.md`, taxonomy pills hiding `hidden-tag`!
+    let (st, _hdrs, body) = http_request(addr, "GET", "/", &[], None).await;
+    assert_eq!(st, 200);
+    assert!(body.contains("<title>Welcome Home</title>"), "body: {body}");
+    assert!(body.contains("<h1 class=\"pages-title\">Welcome Home</h1>"), "body: {body}");
+    assert!(body.contains("datetime=\"2026-12-23\""), "body: {body}");
+    assert!(body.contains("article:published_time\" content=\"2026-12-23\""), "body: {body}");
+    assert!(body.contains("/images/tim.png"), "author avatar missing");
+    assert!(body.contains("Tim Grexie"), "author display name missing");
+    assert!(body.contains("https://github.com/grexie"), "author github social missing");
+    assert!(body.contains("https://x.com/grexie"), "author x social missing");
+    assert!(body.contains("pages-login-btn"), "[login] button missing");
+    assert!(body.contains("Root Footer Marker"), "root footer missing");
+    assert!(body.contains("href=\"/tags/solid\""), "displayed tag missing");
+    assert!(!body.contains("hidden-tag"), "hidden tag must not be displayed when /.tags.yml exists");
+
+    // 2. `/folder.md` -> `/folder/` with YouTube, TikTok, Instagram story embeds & redirect `/folder` -> `/folder/`
+    let (st, hdrs, _) = http_request(addr, "GET", "/folder", &[], None).await;
+    assert_eq!(st, 308);
+    assert!(hdrs.to_ascii_lowercase().contains("location: /folder/"));
+
+    let (st, _, body) = http_request(addr, "GET", "/folder/", &[], None).await;
+    assert_eq!(st, 200);
+    assert!(body.contains("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"), "YouTube embed missing");
+    assert!(body.contains("https://www.tiktok.com/embed/v2/7123456789012345678"), "TikTok embed missing");
+    assert!(body.contains("data-embed-provider=\"instagram-story\""), "Instagram story embed missing");
+    assert!(body.contains("pages-login-btn"), "[login] missing on /folder/");
+
+    // 3. Cascading CSS: `/folder2/index.css` appends after `/index.css`, and `header.css` is scoped
+    let (st, _, css) = http_request(addr, "GET", "/folder2/index.css", &[], None).await;
+    assert_eq!(st, 200);
+    let root_pos = css.find("--root-css: 1").expect("root index.css missing");
+    let sub_pos = css.find("--folder2-css: 2").expect("folder2 index.css missing");
+    assert!(root_pos < sub_pos, "folder2/index.css must append after /index.css");
+
+    let (st, _, hcss) = http_request(addr, "GET", "/header.css", &[], None).await;
+    assert_eq!(st, 200);
+    assert!(hcss.contains("@scope (.pages-header)"), "header.css must be scoped: {hcss}");
+
+    // 4. Subdirectory footer replacement: `/mypage/` and `/mypage/sub/` use `/mypage/footer.md`
+    let (st, _, mp_body) = http_request(addr, "GET", "/mypage/sub/", &[], None).await;
+    assert_eq!(st, 200);
+    assert!(mp_body.contains("Custom MyPage Footer"), "custom mypage footer missing");
+    assert!(!mp_body.contains("Root Footer Marker"), "root footer should be replaced under /mypage/");
+
+    // 5. `[import ../../partials/shared.md]` expands at current position, strips frontmatter, skips inline code
+    let (st, _, imp_body) = http_request(addr, "GET", "/a/b/nested/", &[], None).await;
+    assert_eq!(st, 200);
+    assert!(imp_body.contains("Imported <strong>shared</strong> snippet from partial!"), "import failed: {imp_body}");
+    assert!(!imp_body.contains("Ignored Frontmatter"), "imported frontmatter should be stripped");
+    assert!(imp_body.contains("<code>[import ../../partials/shared.md]</code>"), "inline code import must not expand");
+
+    // 6. Categories tree (`/engineering/wasm`) with custom header `/engineering/wasm.md`
+    let (st, _, cat_body) = http_request(addr, "GET", "/engineering/wasm", &[], None).await;
+    assert_eq!(st, 200);
+    assert!(cat_body.contains("data-taxonomy-header=\"engineering/wasm.md\""), "custom category header missing: {cat_body}");
+    assert!(cat_body.contains("WebAssembly Deep Dive"), "category header title missing");
+    assert!(cat_body.contains("Custom category header intro"), "category header body missing");
+    assert!(cat_body.contains("href=\"/engineering/wasm/solid/\""), "subcategory link missing");
+    assert!(cat_body.contains("Welcome Home"), "descendant page missing in category listing");
+
+    // 7. Tags (`/tags/solid`) with custom header `/tags/solid.md`
+    let (st, _, tag_body) = http_request(addr, "GET", "/tags/solid", &[], None).await;
+    assert_eq!(st, 200);
+    assert!(tag_body.contains("data-taxonomy-header=\"tags/solid.md\""), "custom tag header missing: {tag_body}");
+    assert!(tag_body.contains("Everything Solid"), "tag header heading missing");
+    assert!(tag_body.contains("Welcome Home"), "tagged page missing");
+    assert!(tag_body.contains("Media Showcase"), "second tagged page missing");
+
+    // 8. Author page (`/authors/tim-grexie`) with avatar, display name, bio, social profiles & authored pages
+    let (st, _, auth_body) = http_request(addr, "GET", "/authors/tim-grexie", &[], None).await;
+    assert_eq!(st, 200);
+    assert!(auth_body.contains("Tim Grexie"), "author name missing");
+    assert!(auth_body.contains("/images/tim.png"), "author avatar missing");
+    assert!(auth_body.contains("Creator of Solid."), "author bio missing");
+    assert!(auth_body.contains("https://github.com/grexie"), "author github missing");
+    assert!(auth_body.contains("https://x.com/grexie"), "author x missing");
+    assert!(auth_body.contains("Welcome Home"), "authored page missing");
+
+    // 9. Access control: `draft: true` (404 public, 200 logged-in) and `groups: [admin]` (403 unauthorized, 200 admin)
+    let (st, _, _) = http_request(addr, "GET", "/wip/", &[], None).await;
+    assert_eq!(st, 404, "draft must return 404 to public");
+    let (st, _, draft_logged_in) = http_request(
+        addr,
+        "GET",
+        "/wip/",
+        &[("x-pages-user", "alice"), ("x-pages-groups", "editors")],
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "draft must be visible to logged-in users");
+    assert!(draft_logged_in.contains("pab-draft"), "admin bar DRAFT pill missing");
+
+    let (st, _, _) = http_request(addr, "GET", "/secret/", &[], None).await;
+    assert_eq!(st, 403, "groups-restricted page must return 403 to public");
+    let (st, _, _) = http_request(
+        addr,
+        "GET",
+        "/secret/",
+        &[("x-pages-user", "bob"), ("x-pages-groups", "viewers")],
+        None,
+    )
+    .await;
+    assert_eq!(st, 403, "groups-restricted page must return 403 to non-member");
+    let (st, _, secret_ok) = http_request(
+        addr,
+        "GET",
+        "/secret/",
+        &[("x-pages-user", "tim"), ("x-pages-groups", "admin")],
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(secret_ok.contains("Top secret content."));
+
+    // 10. WordPress-style admin bar + live save to writable `/content` VFS
+    let save_payload = r#"{"path":"/folder2/","markdown":"---\ntitle: Live Edited Folder Two\ndate: 2026-12-24\nauthor: tim-grexie\n---\n\nEdited via **WordPress-style** admin bar!"}"#;
+    let (st, _, save_resp) = http_request(
+        addr,
+        "POST",
+        "/_pages/api/save",
+        &[
+            ("x-pages-user", "tim"),
+            ("x-pages-groups", "admin"),
+            ("content-type", "application/json"),
+        ],
+        Some(save_payload.as_bytes()),
+    )
+    .await;
+    assert_eq!(st, 200, "admin save failed: {save_resp}");
+    assert!(save_resp.contains("\"ok\":true"), "save resp: {save_resp}");
+
+    let (st, _, updated_body) = http_request(addr, "GET", "/folder2/", &[], None).await;
+    assert_eq!(st, 200);
+    assert!(updated_body.contains("Live Edited Folder Two"), "live edit not reflected: {updated_body}");
+    assert!(updated_body.contains("Edited via <strong>WordPress-style</strong> admin bar!"));
+
+    srv.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}

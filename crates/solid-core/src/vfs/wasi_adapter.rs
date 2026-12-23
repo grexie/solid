@@ -1,3 +1,4 @@
+use crate::supervisor::WorkerControl;
 use crate::vfs::{
     join_virtual_path, normalize_virtual_path, DirEntry, FileType, FsError as VfsError, MountTable,
     OpenFlags as VfsOpenFlags, VfsHandle, VirtualFs,
@@ -76,6 +77,8 @@ pub struct VirtualDirStream {
 pub struct MountTableView<'a> {
     pub mount_table: &'a Arc<MountTable>,
     pub table: &'a mut ResourceTable,
+    pub(crate) control: Arc<WorkerControl>,
+    pub(crate) out_of_fuel: &'a mut bool,
 }
 
 pub struct MountTableHasData;
@@ -138,6 +141,7 @@ struct VirtualFileOutputStream {
     handle: VfsHandle,
     offset: u64,
     append: bool,
+    control: Arc<WorkerControl>,
 }
 
 #[async_trait::async_trait]
@@ -147,11 +151,21 @@ impl Pollable for VirtualFileOutputStream {
 
 impl OutputStream for VirtualFileOutputStream {
     fn write(&mut self, bytes: Bytes) -> StreamResult<()> {
+        if let Err(trap) = self.control.charge_vfs_write_fuel(bytes.len()) {
+            return Err(StreamError::Trap(wasmtime::Error::from(trap)));
+        }
         let fs = self.fs.clone();
         let handle = self.handle;
         let offset = self.offset;
+        let is_append = self.append;
         let n = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(fs.write(handle, offset, &bytes))
+            tokio::runtime::Handle::current().block_on(async {
+                if is_append {
+                    fs.append(handle, &bytes).await
+                } else {
+                    fs.write(handle, offset, &bytes).await
+                }
+            })
         })
         .map_err(|e| StreamError::LastOperationFailed(wasmtime::Error::msg(e.to_string())))?;
         if !self.append {
@@ -270,6 +284,7 @@ impl types::HostDescriptor for MountTableView<'_> {
             handle: *handle,
             offset,
             append: false,
+            control: self.control.clone(),
         });
         let res = self.table.push(stream).map_err(WasiFsError::trap)?;
         Ok(res)
@@ -295,6 +310,7 @@ impl types::HostDescriptor for MountTableView<'_> {
             handle: *handle,
             offset: 0,
             append: true,
+            control: self.control.clone(),
         });
         let res = self.table.push(stream).map_err(WasiFsError::trap)?;
         Ok(res)
@@ -341,21 +357,43 @@ impl types::HostDescriptor for MountTableView<'_> {
     async fn set_size(
         &mut self,
         fd: Resource<VirtualDescriptor>,
-        _size: types::Filesize,
+        size: types::Filesize,
     ) -> WasiFsResult<()> {
-        let desc = self.table.get(&fd).map_err(WasiFsError::trap)?;
-        if desc.readonly {
-            return Err(types::ErrorCode::ReadOnly.into());
+        let (fs, handle) = {
+            let desc = self.table.get(&fd).map_err(WasiFsError::trap)?;
+            if desc.readonly {
+                return Err(types::ErrorCode::ReadOnly.into());
+            }
+            if desc.is_dir {
+                return Err(types::ErrorCode::IsDirectory.into());
+            }
+            let (fs, h) = desc
+                .backend
+                .as_ref()
+                .ok_or_else(|| WasiFsError::from(types::ErrorCode::BadDescriptor))?;
+            (fs.clone(), *h)
+        };
+        if let Err(trap) = self
+            .control
+            .charge_vfs_write_fuel((size as usize).min(16 * 1024 * 1024))
+        {
+            *self.out_of_fuel = true;
+            return Err(WasiFsError::trap(wasmtime::Error::from(trap)));
         }
+        fs.set_size(handle, size).await.map_err(map_err)?;
         Ok(())
     }
 
     async fn set_times(
         &mut self,
-        _fd: Resource<VirtualDescriptor>,
+        fd: Resource<VirtualDescriptor>,
         _atim: types::NewTimestamp,
         _mtim: types::NewTimestamp,
     ) -> WasiFsResult<()> {
+        let desc = self.table.get(&fd).map_err(WasiFsError::trap)?;
+        if desc.readonly {
+            return Err(types::ErrorCode::ReadOnly.into());
+        }
         Ok(())
     }
 
@@ -404,6 +442,10 @@ impl types::HostDescriptor for MountTableView<'_> {
                 .ok_or_else(|| WasiFsError::from(types::ErrorCode::BadDescriptor))?;
             (fs.clone(), *h)
         };
+        if let Err(trap) = self.control.charge_vfs_write_fuel(buf.len()) {
+            *self.out_of_fuel = true;
+            return Err(WasiFsError::trap(wasmtime::Error::from(trap)));
+        }
         let n = fs.write(handle, offset, &buf).await.map_err(map_err)?;
         Ok(n as u64)
     }
@@ -442,6 +484,9 @@ impl types::HostDescriptor for MountTableView<'_> {
             let desc = self.table.get(&fd).map_err(WasiFsError::trap)?;
             if !desc.is_dir {
                 return Err(types::ErrorCode::NotDirectory.into());
+            }
+            if desc.readonly {
+                return Err(types::ErrorCode::ReadOnly.into());
             }
             desc.abs_path.clone()
         };
@@ -502,12 +547,23 @@ impl types::HostDescriptor for MountTableView<'_> {
 
     async fn set_times_at(
         &mut self,
-        _fd: Resource<VirtualDescriptor>,
+        fd: Resource<VirtualDescriptor>,
         _path_flags: types::PathFlags,
-        _path: String,
+        path: String,
         _atim: types::NewTimestamp,
         _mtim: types::NewTimestamp,
     ) -> WasiFsResult<()> {
+        let base = {
+            let desc = self.table.get(&fd).map_err(WasiFsError::trap)?;
+            if !desc.is_dir {
+                return Err(types::ErrorCode::NotDirectory.into());
+            }
+            if desc.readonly {
+                return Err(types::ErrorCode::ReadOnly.into());
+            }
+            desc.abs_path.clone()
+        };
+        let _full = join_virtual_path(&base, &path).map_err(map_err)?;
         Ok(())
     }
 
@@ -530,20 +586,25 @@ impl types::HostDescriptor for MountTableView<'_> {
         oflags: types::OpenFlags,
         dflags: types::DescriptorFlags,
     ) -> WasiFsResult<Resource<VirtualDescriptor>> {
-        let base = {
+        let (base, parent_readonly) = {
             let desc = self.table.get(&fd).map_err(WasiFsError::trap)?;
             if !desc.is_dir {
                 return Err(types::ErrorCode::NotDirectory.into());
             }
-            desc.abs_path.clone()
+            (desc.abs_path.clone(), desc.readonly)
         };
         let full = join_virtual_path(&base, &path).map_err(map_err)?;
         let norm = normalize_virtual_path(&full).map_err(map_err)?;
 
         let want_write = dflags.contains(types::DescriptorFlags::WRITE)
+            || dflags.contains(types::DescriptorFlags::MUTATE_DIRECTORY)
             || oflags.contains(types::OpenFlags::CREATE)
             || oflags.contains(types::OpenFlags::TRUNCATE);
         let want_dir = oflags.contains(types::OpenFlags::DIRECTORY);
+
+        if parent_readonly && want_write {
+            return Err(types::ErrorCode::ReadOnly.into());
+        }
 
         // Synthetic ancestor directories (e.g. `/` when only `/public` is mounted).
         if self.mount_table.resolve(&norm).is_err() {
@@ -584,10 +645,14 @@ impl types::HostDescriptor for MountTableView<'_> {
         let handle = entry.fs.open(&rel, vflags).await.map_err(map_err)?;
         let st = entry.fs.stat(&rel).await.map_err(map_err)?;
         let is_dir = st.file_type == FileType::Directory;
+        if want_dir && !is_dir {
+            let _ = entry.fs.close(handle).await;
+            return Err(types::ErrorCode::NotDirectory.into());
+        }
         let desc = VirtualDescriptor {
             abs_path: norm,
             is_dir,
-            readonly: entry.readonly || !want_write,
+            readonly: parent_readonly || entry.readonly || !want_write,
             backend: Some((entry.fs.clone(), handle)),
         };
         let res = self.table.push(desc).map_err(WasiFsError::trap)?;
@@ -609,9 +674,19 @@ impl types::HostDescriptor for MountTableView<'_> {
     ) -> WasiFsResult<()> {
         let base = {
             let desc = self.table.get(&fd).map_err(WasiFsError::trap)?;
+            if !desc.is_dir {
+                return Err(types::ErrorCode::NotDirectory.into());
+            }
+            if desc.readonly {
+                return Err(types::ErrorCode::ReadOnly.into());
+            }
             desc.abs_path.clone()
         };
         let full = join_virtual_path(&base, &path).map_err(map_err)?;
+        let st = self.mount_table.stat(&full).await.map_err(map_err)?;
+        if st.file_type != FileType::Directory {
+            return Err(types::ErrorCode::NotDirectory.into());
+        }
         self.mount_table.remove(&full).await.map_err(map_err)?;
         Ok(())
     }
@@ -642,9 +717,19 @@ impl types::HostDescriptor for MountTableView<'_> {
     ) -> WasiFsResult<()> {
         let base = {
             let desc = self.table.get(&fd).map_err(WasiFsError::trap)?;
+            if !desc.is_dir {
+                return Err(types::ErrorCode::NotDirectory.into());
+            }
+            if desc.readonly {
+                return Err(types::ErrorCode::ReadOnly.into());
+            }
             desc.abs_path.clone()
         };
         let full = join_virtual_path(&base, &path).map_err(map_err)?;
+        let st = self.mount_table.stat(&full).await.map_err(map_err)?;
+        if st.file_type == FileType::Directory {
+            return Err(types::ErrorCode::IsDirectory.into());
+        }
         self.mount_table.remove(&full).await.map_err(map_err)?;
         Ok(())
     }
@@ -675,6 +760,9 @@ impl types::HostDescriptor for MountTableView<'_> {
     ) -> WasiFsResult<types::MetadataHashValue> {
         let base = {
             let desc = self.table.get(&fd).map_err(WasiFsError::trap)?;
+            if !desc.is_dir {
+                return Err(types::ErrorCode::NotDirectory.into());
+            }
             desc.abs_path.clone()
         };
         let full = join_virtual_path(&base, &path).map_err(map_err)?;

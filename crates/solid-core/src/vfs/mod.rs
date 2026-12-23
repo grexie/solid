@@ -1,10 +1,12 @@
 pub mod deny;
 pub mod embedded;
+pub mod host;
 pub mod mem;
 pub mod wasi_adapter;
 
 pub use deny::DenyFs;
 pub use embedded::EmbeddedFs;
+pub use host::HostDirFs;
 pub use mem::MemFs;
 
 use async_trait::async_trait;
@@ -111,6 +113,16 @@ pub trait VirtualFs: Send + Sync + 'static {
     async fn create_dir(&self, path: &str) -> FsResult<()>;
     async fn remove(&self, path: &str) -> FsResult<()>;
     async fn close(&self, handle: VfsHandle) -> FsResult<()>;
+
+    /// Truncates or extends an open writable file handle to `size` bytes.
+    async fn set_size(&self, _handle: VfsHandle, _size: u64) -> FsResult<()> {
+        Err(FsError::ReadOnly)
+    }
+
+    /// Appends `data` to the current EOF of an open writable file handle.
+    async fn append(&self, handle: VfsHandle, data: &[u8]) -> FsResult<usize> {
+        self.write(handle, u64::MAX, data).await
+    }
 }
 
 /// Single mount mapping a virtual path prefix to a `VirtualFs` backend.
@@ -200,14 +212,36 @@ pub fn normalize_mount_path(path: &str) -> String {
     normalize_virtual_path(path).unwrap_or_else(|_| "/".to_string())
 }
 
-/// Joins a base directory path and a relative child path cleanly.
+/// Joins a base directory path and a strictly relative child path cleanly.
+///
+/// Rejects leading `/` and any `..` segment that would escape above `base`.
 pub fn join_virtual_path(base: &str, child: &str) -> FsResult<String> {
     if child.starts_with('/') {
-        normalize_virtual_path(child)
-    } else if base == "/" {
-        normalize_virtual_path(&format!("/{child}"))
+        return Err(FsError::PermissionDenied(format!(
+            "absolute path not allowed in relative *_at operation: {child}"
+        )));
+    }
+    let norm_base = normalize_virtual_path(base)?;
+    let mut rel_parts: Vec<&str> = Vec::new();
+    for segment in child.split('/') {
+        match segment {
+            "" | "." => continue,
+            ".." => {
+                if rel_parts.pop().is_none() {
+                    return Err(FsError::PermissionDenied(format!(
+                        "relative path escapes base directory '{norm_base}': {child}"
+                    )));
+                }
+            }
+            s => rel_parts.push(s),
+        }
+    }
+    if rel_parts.is_empty() {
+        Ok(norm_base)
+    } else if norm_base == "/" {
+        Ok(format!("/{}", rel_parts.join("/")))
     } else {
-        normalize_virtual_path(&format!("{base}/{child}"))
+        Ok(format!("{norm_base}/{}", rel_parts.join("/")))
     }
 }
 

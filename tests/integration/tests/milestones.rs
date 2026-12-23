@@ -1154,9 +1154,13 @@ public_key = "{pk_str}"
     let footer = package_executable(&manifest_path, cli, &exe_path, Some(&sk)).unwrap();
     assert_eq!(footer.sig_flags, 1);
 
-    // Verify load_embedded_bundle + signature verification.
+    // Verify load_embedded_bundle + signature verification (fail-closed without pinned key!).
     let bundle = load_embedded_bundle(&exe_path).unwrap().expect("expected embedded bundle");
-    bundle.verify(None).unwrap();
+    assert!(
+        bundle.verify(None).is_err(),
+        "signed bundle must fail closed when no trusted verifying key is pinned"
+    );
+    bundle.verify(Some(&sk.verifying_key())).unwrap();
     assert_eq!(bundle.modules.len(), 2);
 
     // Execute the packaged binary directly! It must auto-boot from its tail archive and
@@ -1259,7 +1263,11 @@ public_key = "{pk_str}"
     let decoded = solid_pkg::load_solid_bundle_bytes(&bundle_bytes)
         .unwrap()
         .expect("expected decoded bundle");
-    decoded.verify(None).unwrap();
+    assert!(
+        decoded.verify(None).is_err(),
+        "signed bundle must fail closed when no trusted verifying key is pinned"
+    );
+    decoded.verify(Some(&sk.verifying_key())).unwrap();
     assert_eq!(decoded.mounts.len(), 2);
     assert_eq!(decoded.modules.len(), 2);
 

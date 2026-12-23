@@ -7,6 +7,7 @@ publish = false
 [dev-dependencies]
 solid-core.workspace = true
 solid-pkg.workspace = true
+solid-compiler.workspace = true
 solid-crypto.workspace = true
 solid-db.workspace = true
 solid-onnx.workspace = true

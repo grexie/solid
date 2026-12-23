@@ -7,10 +7,20 @@
 use crate::error::{SolidError, SolidResult};
 use serde::{Deserialize, Serialize};
 use wasmparser::{
-    BlockType, ComponentType, ComponentValType, CompositeInnerType, ConstExpr, DataKind,
-    ElementItems, ElementKind, MemoryType, Operator, Parser, Payload, PrimitiveValType, TableType,
-    TypeRef, ValType,
+    BlockType, ComponentDefinedType, ComponentFuncResult, ComponentType, ComponentTypeDeclaration,
+    ComponentTypeRef, ComponentValType, CompositeInnerType, ConstExpr, CoreType, DataKind,
+    ElementItems, ElementKind, InstanceTypeDeclaration, MemoryType, ModuleTypeDeclaration,
+    Operator, Parser, Payload, PrimitiveValType, RecGroup, TableInit, TableType, TypeRef, ValType,
 };
+
+/// Maximum total functions permitted across a chain-mode module/component (anti-compile-bomb).
+pub const MAX_CHAIN_FUNCTIONS: usize = 4096;
+/// Maximum total locals permitted per function in chain mode (anti-compile-bomb).
+pub const MAX_CHAIN_LOCALS_PER_FUNC: u32 = 4096;
+/// Maximum nested core modules permitted in a chain-mode component (anti-compile-bomb).
+pub const MAX_CHAIN_CORE_MODULES: usize = 64;
+/// Maximum nesting depth when recursively validating component types.
+const MAX_COMPONENT_TYPE_DEPTH: usize = 64;
 
 /// Wasmtime pooling allocator settings for sub-millisecond cold starts and
 /// parallel execution across pooled slots.
@@ -324,7 +334,11 @@ fn validate_const_expr(expr: &ConstExpr<'_>, context: &str) -> SolidResult<()> {
     Ok(())
 }
 
-fn validate_memory_type(mem: &MemoryType, config: &ChainConfig, context: &str) -> SolidResult<()> {
+fn validate_memory_type(
+    mem: &MemoryType,
+    config: &ChainConfig,
+    context: &str,
+) -> SolidResult<(u64, u64)> {
     const WASM_PAGE_SIZE: u64 = 65_536;
     if mem.shared {
         return Err(SolidError::ChainValidation(format!(
@@ -336,6 +350,11 @@ fn validate_memory_type(mem: &MemoryType, config: &ChainConfig, context: &str) -
             "memory64 is forbidden in chain mode ({context})"
         )));
     }
+    if mem.page_size_log2.is_some() {
+        return Err(SolidError::ChainValidation(format!(
+            "custom memory page sizes are forbidden in chain mode ({context})"
+        )));
+    }
     let initial_bytes = mem.initial.saturating_mul(WASM_PAGE_SIZE);
     if initial_bytes > config.max_memory_bytes as u64 {
         return Err(SolidError::ChainValidation(format!(
@@ -343,41 +362,256 @@ fn validate_memory_type(mem: &MemoryType, config: &ChainConfig, context: &str) -
             initial_bytes, config.max_memory_bytes
         )));
     }
-    if config.require_bounded_memory {
+    let max_bytes = if config.require_bounded_memory {
         let max_pages = mem.maximum.ok_or_else(|| {
             SolidError::ChainValidation(format!(
                 "unbounded linear memory (missing maximum) is forbidden in chain mode ({context})"
             ))
         })?;
-        let max_bytes = max_pages.saturating_mul(WASM_PAGE_SIZE);
-        if max_bytes > config.max_memory_bytes as u64 {
+        let mb = max_pages.saturating_mul(WASM_PAGE_SIZE);
+        if mb > config.max_memory_bytes as u64 {
             return Err(SolidError::ChainValidation(format!(
                 "maximum memory {} bytes exceeds max_memory_bytes {} ({context})",
-                max_bytes, config.max_memory_bytes
+                mb, config.max_memory_bytes
             )));
         }
-    }
-    Ok(())
+        mb
+    } else {
+        mem.maximum
+            .map(|p| p.saturating_mul(WASM_PAGE_SIZE))
+            .unwrap_or(initial_bytes)
+    };
+    Ok((initial_bytes, max_bytes))
 }
 
-fn validate_table_type(table: &TableType, config: &ChainConfig, context: &str) -> SolidResult<()> {
+fn validate_table_type(
+    table: &TableType,
+    config: &ChainConfig,
+    context: &str,
+) -> SolidResult<(u64, u64)> {
+    if table.table64 {
+        return Err(SolidError::ChainValidation(format!(
+            "table64 is forbidden in chain mode ({context})"
+        )));
+    }
+    if table.shared {
+        return Err(SolidError::ChainValidation(format!(
+            "shared table is forbidden in chain mode ({context})"
+        )));
+    }
     if table.initial > config.max_table_elements as u64 {
         return Err(SolidError::ChainValidation(format!(
             "initial table size {} exceeds max_table_elements {} ({context})",
             table.initial, config.max_table_elements
         )));
     }
-    if config.require_bounded_memory {
-        let max_elems = table.maximum.ok_or_else(|| {
+    let max_elems = if config.require_bounded_memory {
+        let m = table.maximum.ok_or_else(|| {
             SolidError::ChainValidation(format!(
                 "unbounded table (missing maximum) is forbidden in chain mode ({context})"
             ))
         })?;
-        if max_elems > config.max_table_elements as u64 {
+        if m > config.max_table_elements as u64 {
             return Err(SolidError::ChainValidation(format!(
                 "maximum table size {} exceeds max_table_elements {} ({context})",
-                max_elems, config.max_table_elements
+                m, config.max_table_elements
             )));
+        }
+        m
+    } else {
+        table.maximum.unwrap_or(table.initial)
+    };
+    Ok((table.initial, max_elems))
+}
+
+fn validate_rec_group(rec_group: &RecGroup, integer_only: bool) -> SolidResult<()> {
+    for sub_ty in rec_group.types() {
+        match &sub_ty.composite_type.inner {
+            CompositeInnerType::Func(func_ty) => {
+                for p in func_ty.params() {
+                    check_val_type(*p, "function param", integer_only)?;
+                }
+                for r in func_ty.results() {
+                    check_val_type(*r, "function result", integer_only)?;
+                }
+            }
+            CompositeInnerType::Array(_) => {
+                return Err(SolidError::ChainValidation(
+                    "GC array composite type is forbidden in chain mode".to_string(),
+                ));
+            }
+            CompositeInnerType::Struct(_) => {
+                return Err(SolidError::ChainValidation(
+                    "GC struct composite type is forbidden in chain mode".to_string(),
+                ));
+            }
+            CompositeInnerType::Cont(_) => {
+                return Err(SolidError::ChainValidation(
+                    "stack-switching continuation type is forbidden in chain mode".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_core_type(core_ty: &CoreType<'_>, config: &ChainConfig) -> SolidResult<()> {
+    match core_ty {
+        CoreType::Rec(rec) => validate_rec_group(rec, config.integer_only),
+        CoreType::Module(decls) => {
+            for decl in decls.iter() {
+                match decl {
+                    ModuleTypeDeclaration::Type(rec) => {
+                        validate_rec_group(rec, config.integer_only)?;
+                    }
+                    ModuleTypeDeclaration::Export { ty, .. } => {
+                        validate_type_ref(ty, config, "core module type export")?;
+                    }
+                    ModuleTypeDeclaration::Import(imp) => {
+                        validate_type_ref(&imp.ty, config, "core module type import")?;
+                    }
+                    ModuleTypeDeclaration::OuterAlias { .. } => {}
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_type_ref(ty: &TypeRef, config: &ChainConfig, context: &str) -> SolidResult<()> {
+    match ty {
+        TypeRef::Memory(mem) => {
+            validate_memory_type(mem, config, context)?;
+        }
+        TypeRef::Table(table) => {
+            validate_table_type(table, config, context)?;
+        }
+        TypeRef::Global(g) => {
+            check_val_type(g.content_type, context, config.integer_only)?;
+        }
+        TypeRef::Tag(_) => {
+            return Err(SolidError::ChainValidation(format!(
+                "exception tag is forbidden in chain mode ({context})"
+            )));
+        }
+        TypeRef::Func(_) => {}
+    }
+    Ok(())
+}
+
+fn validate_component_type_ref(ty: &ComponentTypeRef, integer_only: bool) -> SolidResult<()> {
+    if let ComponentTypeRef::Value(vt) = ty {
+        check_component_val_type(vt, integer_only)?;
+    }
+    Ok(())
+}
+
+fn validate_component_type(
+    cty: &ComponentType<'_>,
+    config: &ChainConfig,
+    depth: usize,
+) -> SolidResult<()> {
+    if depth > MAX_COMPONENT_TYPE_DEPTH {
+        return Err(SolidError::ChainValidation(format!(
+            "component type nesting depth exceeds maximum {MAX_COMPONENT_TYPE_DEPTH}"
+        )));
+    }
+    match cty {
+        ComponentType::Defined(def) => match def {
+            ComponentDefinedType::Primitive(p) => {
+                check_component_val_type(&ComponentValType::Primitive(*p), config.integer_only)?;
+            }
+            ComponentDefinedType::Record(fields) => {
+                for (_, vt) in fields.iter() {
+                    check_component_val_type(vt, config.integer_only)?;
+                }
+            }
+            ComponentDefinedType::Variant(cases) => {
+                for c in cases.iter() {
+                    if let Some(vt) = &c.ty {
+                        check_component_val_type(vt, config.integer_only)?;
+                    }
+                }
+            }
+            ComponentDefinedType::List(vt) | ComponentDefinedType::Option(vt) => {
+                check_component_val_type(vt, config.integer_only)?;
+            }
+            ComponentDefinedType::Tuple(types) => {
+                for vt in types.iter() {
+                    check_component_val_type(vt, config.integer_only)?;
+                }
+            }
+            ComponentDefinedType::Result { ok, err } => {
+                if let Some(vt) = ok {
+                    check_component_val_type(vt, config.integer_only)?;
+                }
+                if let Some(vt) = err {
+                    check_component_val_type(vt, config.integer_only)?;
+                }
+            }
+            ComponentDefinedType::Future(opt) | ComponentDefinedType::Stream(opt) => {
+                if let Some(vt) = opt {
+                    check_component_val_type(vt, config.integer_only)?;
+                }
+            }
+            ComponentDefinedType::Flags(_)
+            | ComponentDefinedType::Enum(_)
+            | ComponentDefinedType::Own(_)
+            | ComponentDefinedType::Borrow(_)
+            | ComponentDefinedType::ErrorContext => {}
+        },
+        ComponentType::Func(func_ty) => {
+            for (_, vt) in func_ty.params.iter() {
+                check_component_val_type(vt, config.integer_only)?;
+            }
+            match &func_ty.results {
+                ComponentFuncResult::Unnamed(vt) => {
+                    check_component_val_type(vt, config.integer_only)?;
+                }
+                ComponentFuncResult::Named(fields) => {
+                    for (_, vt) in fields.iter() {
+                        check_component_val_type(vt, config.integer_only)?;
+                    }
+                }
+            }
+        }
+        ComponentType::Component(decls) => {
+            for decl in decls.iter() {
+                match decl {
+                    ComponentTypeDeclaration::CoreType(core_ty) => {
+                        validate_core_type(core_ty, config)?;
+                    }
+                    ComponentTypeDeclaration::Type(nested) => {
+                        validate_component_type(nested, config, depth + 1)?;
+                    }
+                    ComponentTypeDeclaration::Import(imp) => {
+                        validate_component_type_ref(&imp.ty, config.integer_only)?;
+                    }
+                    ComponentTypeDeclaration::Export { ty, .. } => {
+                        validate_component_type_ref(ty, config.integer_only)?;
+                    }
+                    ComponentTypeDeclaration::Alias(_) => {}
+                }
+            }
+        }
+        ComponentType::Instance(decls) => {
+            for decl in decls.iter() {
+                match decl {
+                    InstanceTypeDeclaration::CoreType(core_ty) => {
+                        validate_core_type(core_ty, config)?;
+                    }
+                    InstanceTypeDeclaration::Type(nested) => {
+                        validate_component_type(nested, config, depth + 1)?;
+                    }
+                    InstanceTypeDeclaration::Export { ty, .. } => {
+                        validate_component_type_ref(ty, config.integer_only)?;
+                    }
+                    InstanceTypeDeclaration::Alias(_) => {}
+                }
+            }
+        }
+        ComponentType::Resource { rep, .. } => {
+            check_val_type(*rep, "component resource representation", config.integer_only)?;
         }
     }
     Ok(())
@@ -387,9 +621,11 @@ fn validate_table_type(table: &TableType, config: &ChainConfig, context: &str) -
 ///
 /// Enforces:
 /// - Maximum bytecode size (`max_bytecode_bytes`)
-/// - Integer-only gate (`f32.*`, `f64.*`, float conversions, float locals/globals/params/component types,
-///   SIMD/relaxed-SIMD, and threads/atomics rejected when `integer_only == true`)
-/// - Bounded memory & table declarations (when `require_bounded_memory == true`)
+/// - Compile-bomb caps (max functions, locals per function, nested core modules)
+/// - Integer-only gate (`f32.*`, `f64.*`, float conversions, float locals/globals/params/component types
+///   including recursively nested `Component`/`Instance` interface types, SIMD/relaxed-SIMD,
+///   threads/atomics, exceptions, GC, tail-calls, memory64, table64, custom page sizes)
+/// - Cumulative bounded memory & table declarations across all core modules in a component
 pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()> {
     if bytes.len() > config.max_bytecode_bytes {
         return Err(SolidError::ChainValidation(format!(
@@ -400,39 +636,90 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
     }
 
     let parser = Parser::new(0);
+    let mut total_initial_mem_bytes: u64 = 0;
+    let mut total_max_mem_bytes: u64 = 0;
+    let mut total_initial_table_elems: u64 = 0;
+    let mut total_max_table_elems: u64 = 0;
+    let mut total_functions: usize = 0;
+    let mut nested_core_modules: usize = 0;
+
+    let mut account_memory = |init: u64, max: u64, context: &str| -> SolidResult<()> {
+        total_initial_mem_bytes = total_initial_mem_bytes.saturating_add(init);
+        total_max_mem_bytes = total_max_mem_bytes.saturating_add(max);
+        if total_initial_mem_bytes > config.max_memory_bytes as u64 {
+            return Err(SolidError::ChainValidation(format!(
+                "cumulative initial memory {} bytes exceeds max_memory_bytes {} ({context})",
+                total_initial_mem_bytes, config.max_memory_bytes
+            )));
+        }
+        if config.require_bounded_memory && total_max_mem_bytes > config.max_memory_bytes as u64 {
+            return Err(SolidError::ChainValidation(format!(
+                "cumulative maximum memory {} bytes exceeds max_memory_bytes {} ({context})",
+                total_max_mem_bytes, config.max_memory_bytes
+            )));
+        }
+        Ok(())
+    };
+
+    let mut account_table = |init: u64, max: u64, context: &str| -> SolidResult<()> {
+        total_initial_table_elems = total_initial_table_elems.saturating_add(init);
+        total_max_table_elems = total_max_table_elems.saturating_add(max);
+        if total_initial_table_elems > config.max_table_elements as u64 {
+            return Err(SolidError::ChainValidation(format!(
+                "cumulative initial table elements {} exceeds max_table_elements {} ({context})",
+                total_initial_table_elems, config.max_table_elements
+            )));
+        }
+        if config.require_bounded_memory
+            && total_max_table_elems > config.max_table_elements as u64
+        {
+            return Err(SolidError::ChainValidation(format!(
+                "cumulative maximum table elements {} exceeds max_table_elements {} ({context})",
+                total_max_table_elems, config.max_table_elements
+            )));
+        }
+        Ok(())
+    };
 
     for payload in parser.parse_all(bytes) {
         let payload = payload.map_err(|e| SolidError::ChainValidation(format!("parse error: {e}")))?;
         match payload {
+            Payload::ModuleSection { .. } => {
+                nested_core_modules += 1;
+                if nested_core_modules > MAX_CHAIN_CORE_MODULES {
+                    return Err(SolidError::ChainValidation(format!(
+                        "nested core module count {nested_core_modules} exceeds maximum {MAX_CHAIN_CORE_MODULES}"
+                    )));
+                }
+            }
+            Payload::TagSection(_) => {
+                return Err(SolidError::ChainValidation(
+                    "exception handling TagSection is forbidden in chain mode".to_string(),
+                ));
+            }
             Payload::TypeSection(reader) => {
                 for rec_group in reader {
-                    let rec_group = rec_group
-                        .map_err(|e| SolidError::ChainValidation(format!("type section error: {e}")))?;
-                    for sub_ty in rec_group.into_types() {
-                        match sub_ty.composite_type.inner {
-                            CompositeInnerType::Func(func_ty) => {
-                                for p in func_ty.params() {
-                                    check_val_type(*p, "function param", config.integer_only)?;
-                                }
-                                for r in func_ty.results() {
-                                    check_val_type(*r, "function result", config.integer_only)?;
-                                }
-                            }
-                            CompositeInnerType::Array(arr_ty) => {
-                                if let wasmparser::StorageType::Val(vt) = arr_ty.0.element_type {
-                                    check_val_type(vt, "array element", config.integer_only)?;
-                                }
-                            }
-                            CompositeInnerType::Struct(struct_ty) => {
-                                for field in struct_ty.fields.iter() {
-                                    if let wasmparser::StorageType::Val(vt) = field.element_type {
-                                        check_val_type(vt, "struct field", config.integer_only)?;
-                                    }
-                                }
-                            }
-                            CompositeInnerType::Cont(_) => {}
-                        }
-                    }
+                    let rec_group = rec_group.map_err(|e| {
+                        SolidError::ChainValidation(format!("type section error: {e}"))
+                    })?;
+                    validate_rec_group(&rec_group, config.integer_only)?;
+                }
+            }
+            Payload::CoreTypeSection(reader) => {
+                for core_ty in reader {
+                    let core_ty = core_ty.map_err(|e| {
+                        SolidError::ChainValidation(format!("core type section error: {e}"))
+                    })?;
+                    validate_core_type(&core_ty, config)?;
+                }
+            }
+            Payload::FunctionSection(reader) => {
+                let count = reader.count() as usize;
+                total_functions = total_functions.saturating_add(count);
+                if total_functions > MAX_CHAIN_FUNCTIONS {
+                    return Err(SolidError::ChainValidation(format!(
+                        "total function count {total_functions} exceeds maximum {MAX_CHAIN_FUNCTIONS}"
+                    )));
                 }
             }
             Payload::ImportSection(reader) => {
@@ -441,20 +728,20 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                         .map_err(|e| SolidError::ChainValidation(format!("import section error: {e}")))?;
                     match import.ty {
                         TypeRef::Memory(mem) => {
-                            validate_memory_type(&mem, config, "imported memory")?;
+                            let (init, max) = validate_memory_type(&mem, config, "imported memory")?;
+                            account_memory(init, max, "imported memory")?;
                         }
                         TypeRef::Table(table) => {
-                            validate_table_type(&table, config, "imported table")?;
+                            let (init, max) = validate_table_type(&table, config, "imported table")?;
+                            account_table(init, max, "imported table")?;
                         }
                         TypeRef::Global(g) => {
                             check_val_type(g.content_type, "imported global", config.integer_only)?;
                         }
                         TypeRef::Tag(_) => {
-                            if config.integer_only {
-                                return Err(SolidError::ChainValidation(
-                                    "imported exception tag is forbidden in chain mode".to_string(),
-                                ));
-                            }
+                            return Err(SolidError::ChainValidation(
+                                "imported exception tag is forbidden in chain mode".to_string(),
+                            ));
                         }
                         TypeRef::Func(_) => {}
                     }
@@ -475,7 +762,8 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                     let mem = mem.map_err(|e| {
                         SolidError::ChainValidation(format!("memory section error: {e}"))
                     })?;
-                    validate_memory_type(&mem, config, "memory section")?;
+                    let (init, max) = validate_memory_type(&mem, config, "memory section")?;
+                    account_memory(init, max, "memory section")?;
                 }
             }
             Payload::TableSection(reader) => {
@@ -483,7 +771,13 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                     let table = table.map_err(|e| {
                         SolidError::ChainValidation(format!("table section error: {e}"))
                     })?;
-                    validate_table_type(&table.ty, config, "table section")?;
+                    let (init, max) = validate_table_type(&table.ty, config, "table section")?;
+                    account_table(init, max, "table section")?;
+                    if config.integer_only {
+                        if let TableInit::Expr(ref expr) = table.init {
+                            validate_const_expr(expr, "table init")?;
+                        }
+                    }
                 }
             }
             Payload::DataSection(reader) => {
@@ -519,17 +813,28 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                 }
             }
             Payload::CodeSectionEntry(body) => {
-                if config.integer_only {
-                    let locals = body.get_locals_reader().map_err(|e| {
-                        SolidError::ChainValidation(format!("locals parse error: {e}"))
+                let locals = body.get_locals_reader().map_err(|e| {
+                    SolidError::ChainValidation(format!("locals parse error: {e}"))
+                })?;
+                let mut total_locals: u32 = 0;
+                for local in locals {
+                    let (count, vt) = local.map_err(|e| {
+                        SolidError::ChainValidation(format!("local type error: {e}"))
                     })?;
-                    for local in locals {
-                        let (_count, vt) = local.map_err(|e| {
-                            SolidError::ChainValidation(format!("local type error: {e}"))
-                        })?;
+                    total_locals = total_locals.checked_add(count).ok_or_else(|| {
+                        SolidError::ChainValidation("function locals count overflow".to_string())
+                    })?;
+                    if total_locals > MAX_CHAIN_LOCALS_PER_FUNC {
+                        return Err(SolidError::ChainValidation(format!(
+                            "function locals count {total_locals} exceeds maximum {MAX_CHAIN_LOCALS_PER_FUNC}"
+                        )));
+                    }
+                    if config.integer_only {
                         check_val_type(vt, "function local", true)?;
                     }
+                }
 
+                if config.integer_only {
                     let mut ops = body.get_operators_reader().map_err(|e| {
                         SolidError::ChainValidation(format!("operators parse error: {e}"))
                     })?;
@@ -542,65 +847,19 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                 }
             }
             Payload::ComponentTypeSection(reader) => {
-                if config.integer_only {
-                    for cty in reader {
-                        let cty = cty.map_err(|e| {
-                            SolidError::ChainValidation(format!("component type error: {e}"))
-                        })?;
-                        match cty {
-                            ComponentType::Defined(def) => match def {
-                                wasmparser::ComponentDefinedType::Primitive(p) => {
-                                    check_component_val_type(&ComponentValType::Primitive(p), true)?;
-                                }
-                                wasmparser::ComponentDefinedType::Record(fields) => {
-                                    for (_, vt) in fields.iter() {
-                                        check_component_val_type(vt, true)?;
-                                    }
-                                }
-                                wasmparser::ComponentDefinedType::Variant(cases) => {
-                                    for c in cases.iter() {
-                                        if let Some(vt) = &c.ty {
-                                            check_component_val_type(vt, true)?;
-                                        }
-                                    }
-                                }
-                                wasmparser::ComponentDefinedType::List(vt)
-                                | wasmparser::ComponentDefinedType::Option(vt) => {
-                                    check_component_val_type(&vt, true)?;
-                                }
-                                wasmparser::ComponentDefinedType::Tuple(types) => {
-                                    for vt in types.iter() {
-                                        check_component_val_type(vt, true)?;
-                                    }
-                                }
-                                wasmparser::ComponentDefinedType::Result { ok, err } => {
-                                    if let Some(vt) = &ok {
-                                        check_component_val_type(vt, true)?;
-                                    }
-                                    if let Some(vt) = &err {
-                                        check_component_val_type(vt, true)?;
-                                    }
-                                }
-                                _ => {}
-                            },
-                            ComponentType::Func(func_ty) => {
-                                for (_, vt) in func_ty.params.iter() {
-                                    check_component_val_type(vt, true)?;
-                                }
-                                match &func_ty.results {
-                                    wasmparser::ComponentFuncResult::Unnamed(vt) => {
-                                        check_component_val_type(vt, true)?;
-                                    }
-                                    wasmparser::ComponentFuncResult::Named(fields) => {
-                                        for (_, vt) in fields.iter() {
-                                            check_component_val_type(vt, true)?;
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                for cty in reader {
+                    let cty = cty.map_err(|e| {
+                        SolidError::ChainValidation(format!("component type error: {e}"))
+                    })?;
+                    validate_component_type(&cty, config, 0)?;
+                }
+            }
+            Payload::ComponentImportSection(reader) => {
+                for imp in reader {
+                    let imp = imp.map_err(|e| {
+                        SolidError::ChainValidation(format!("component import error: {e}"))
+                    })?;
+                    validate_component_type_ref(&imp.ty, config.integer_only)?;
                 }
             }
             _ => {}
@@ -741,5 +1000,69 @@ mod tests {
         let _linker = sup.build_chain_linker().unwrap();
         let store = sup.build_chain_store(100_000, |_| {}).unwrap();
         assert_eq!(store.get_fuel().unwrap(), 100_000);
+    }
+
+    #[test]
+    fn rejects_float_inside_component_instance_interface() {
+        let comp = wat::parse_str(
+            r#"
+            (component
+              (import "evil:iface" (instance
+                (export "leak" (func (param "x" f64)))
+              ))
+            )
+            "#,
+        )
+        .unwrap();
+        let err = validate_chain_wasm(&comp, &ChainConfig::default()).unwrap_err();
+        assert!(matches!(err, SolidError::ChainValidation(_)));
+    }
+
+    #[test]
+    fn rejects_tag_section_and_cumulative_memory_overflow() {
+        // Exception TagSection rejected
+        let with_tag = wat::parse_str(
+            r#"
+            (module
+              (tag $e (param i32))
+              (memory 1 2)
+              (func (export "noop")))
+            "#,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&with_tag, &ChainConfig::default()),
+            Err(SolidError::ChainValidation(_))
+        ));
+
+        // Cumulative memory across two core modules in a component exceeding max_memory_bytes
+        let multi_mod_comp = wat::parse_str(
+            r#"
+            (component
+              (core module $m1 (memory 2 2))
+              (core module $m2 (memory 2 2))
+            )
+            "#,
+        )
+        .unwrap();
+        let tight_cfg = ChainConfig::default().with_max_memory_bytes(3 * 65_536);
+        assert!(matches!(
+            validate_chain_wasm(&multi_mod_comp, &tight_cfg),
+            Err(SolidError::ChainValidation(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_locals_bomb() {
+        let mut wat_src = String::from("(module (memory 1 2) (func (export \"bomb\")");
+        for _ in 0..4097 {
+            wat_src.push_str(" (local i32)");
+        }
+        wat_src.push_str("))");
+        let wasm = wat::parse_str(&wat_src).unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&wasm, &ChainConfig::default()),
+            Err(SolidError::ChainValidation(_))
+        ));
     }
 }

@@ -1,0 +1,85 @@
+[package]
+name = "solid-compiler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["native", "all-languages"]
+plugin = [
+    "dep:serde",
+    "dep:serde_json",
+    "dep:toml",
+]
+native = [
+    "plugin",
+    "dep:solid-core",
+    "dep:solid-pkg",
+    "dep:ed25519-dalek",
+    "dep:wit-component",
+    "dep:wit-parser",
+    "dep:sha2",
+    "dep:hex",
+    "dep:bytes",
+    "dep:tracing",
+]
+all-languages = [
+    "lang-typescript",
+    "lang-rust",
+    "lang-go",
+    "lang-c",
+    "lang-cpp",
+    "lang-swift",
+    "lang-java",
+    "lang-python",
+    "lang-cs",
+    "lang-vb",
+    "lang-ruby",
+    "lang-pages",
+]
+lang-pages = ["dep:pulldown-cmark"]
+lang-typescript = [
+    "dep:oxc_allocator",
+    "dep:oxc_ast",
+    "dep:oxc_parser",
+    "dep:oxc_span",
+    "dep:serde",
+    "dep:serde_json",
+]
+lang-rust = ["dep:toml"]
+lang-go = []
+lang-c = []
+lang-cpp = []
+lang-swift = []
+lang-java = []
+lang-python = ["dep:toml"]
+lang-cs = []
+lang-vb = []
+lang-ruby = []
+
+[dependencies]
+solid-core = { workspace = true, optional = true }
+solid-pkg = { workspace = true, optional = true }
+oxc_allocator = { workspace = true, optional = true }
+oxc_ast = { workspace = true, optional = true }
+oxc_parser = { workspace = true, optional = true }
+oxc_span = { workspace = true, optional = true }
+pulldown-cmark = { workspace = true, optional = true }
+wasm-encoder.workspace = true
+wasmparser.workspace = true
+wit-component = { workspace = true, optional = true }
+wit-parser = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
+anyhow.workspace = true
+thiserror.workspace = true
+sha2 = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+wasmtime.workspace = true

@@ -82,6 +82,32 @@ pub struct QueryResult {
     pub scanned_bytes: u64,
 }
 
+/// Paginated query request matching `solid:db/store.query-page-request`.
+#[derive(Debug, Clone, Serialize, Deserialize, ComponentType, Lift, Lower)]
+#[component(record)]
+pub struct QueryPageRequest {
+    pub table: String,
+    pub pk: String,
+    #[component(name = "sk-prefix")]
+    pub sk_prefix: Option<String>,
+    #[component(name = "after-sk")]
+    pub after_sk: Option<String>,
+    pub limit: Option<u32>,
+    #[component(name = "consistent-read")]
+    pub consistent_read: bool,
+}
+
+/// Paginated query result matching `solid:db/store.query-page-result`.
+#[derive(Debug, Clone, Serialize, Deserialize, ComponentType, Lift, Lower)]
+#[component(record)]
+pub struct QueryPageResult {
+    pub items: Vec<Item>,
+    #[component(name = "scanned-bytes")]
+    pub scanned_bytes: u64,
+    #[component(name = "next-sk")]
+    pub next_sk: Option<String>,
+}
+
 /// Atomic write op matching `solid:db/store.write-op`.
 #[derive(Debug, Clone, Serialize, Deserialize, ComponentType, Lift, Lower)]
 #[component(variant)]
@@ -112,6 +138,22 @@ pub struct DbUsage {
     pub storage_bytes: u64,
 }
 
+impl DbUsage {
+    /// Returns stored data volume in mebibytes (MiB / MB = 1,048,576 bytes).
+    pub fn storage_mb(&self) -> f64 {
+        self.storage_bytes as f64 / (1024.0 * 1024.0)
+    }
+}
+
+/// Per-interval / per-request metered database usage delta for host billing ledgers.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct DbUsageDelta {
+    pub rcu_consumed: f64,
+    pub wcu_consumed: f64,
+    pub storage_bytes: u64,
+    pub storage_mb: f64,
+}
+
 /// Pluggable DynamoDB-style database backend trait.
 ///
 /// Implemented by `SqliteDbProvider` (local CLI, tests, `solid pkg`, single-node) and by
@@ -138,6 +180,12 @@ pub trait DbProvider: Send + Sync + 'static {
     ) -> DbResult<Item>;
 
     async fn query(&self, scoped_table: &str, req: &QueryRequest) -> DbResult<QueryResult>;
+
+    async fn query_page(
+        &self,
+        scoped_table: &str,
+        req: &QueryPageRequest,
+    ) -> DbResult<QueryPageResult>;
 
     async fn scan(&self, scoped_table: &str, limit: Option<u32>) -> DbResult<QueryResult>;
 
@@ -196,7 +244,24 @@ impl DbPolicy {
         }
     }
 
+    pub fn validate_tenant_prefix(&self) -> DbResult<()> {
+        if self.tenant_prefix.is_empty()
+            || self.tenant_prefix.len() > 128
+            || !self
+                .tenant_prefix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        {
+            return Err(DbError::TableDenied(format!(
+                "invalid tenant_prefix '{}'",
+                self.tenant_prefix
+            )));
+        }
+        Ok(())
+    }
+
     pub fn scope_table(&self, table: &str) -> DbResult<String> {
+        self.validate_tenant_prefix()?;
         if table.is_empty()
             || table.len() > 128
             || !table
@@ -255,6 +320,8 @@ impl TokenBucket {
 struct MeteringState {
     rcu_consumed: f64,
     wcu_consumed: f64,
+    pending_rcu: f64,
+    pending_wcu: f64,
     rcu_bucket: Option<TokenBucket>,
     wcu_bucket: Option<TokenBucket>,
 }
@@ -280,6 +347,8 @@ impl GuardedDb {
             metering: Arc::new(Mutex::new(MeteringState {
                 rcu_consumed: 0.0,
                 wcu_consumed: 0.0,
+                pending_rcu: 0.0,
+                pending_wcu: 0.0,
                 rcu_bucket,
                 wcu_bucket,
             })),
@@ -290,8 +359,37 @@ impl GuardedDb {
         &self.policy
     }
 
+    pub fn estimate_rcu_fuel(&self, bytes: u64, consistent: bool) -> u64 {
+        let units_4k = bytes.max(1).div_ceil(4096) as f64;
+        let rcu = if consistent { units_4k } else { units_4k * 0.5 };
+        (rcu * self.policy.fuel_per_rcu as f64).ceil() as u64
+    }
+
+    pub fn estimate_wcu_fuel(&self, bytes: u64) -> u64 {
+        let wcu = bytes.max(1).div_ceil(1024) as f64;
+        (wcu * self.policy.fuel_per_wcu as f64).ceil() as u64
+    }
+
+    pub fn estimate_transact_wcu_fuel(&self, ops: &[TransactItem]) -> u64 {
+        let mut total_tx_wcu_bytes = 0u64;
+        for ti in ops {
+            match &ti.op {
+                WriteOp::Put(item) => {
+                    let sz = item.byte_size() as u64;
+                    let item_wcu = sz.max(1).div_ceil(1024);
+                    total_tx_wcu_bytes = total_tx_wcu_bytes
+                        .saturating_add(item_wcu.saturating_mul(2).saturating_mul(1024));
+                }
+                WriteOp::Delete(_) => {
+                    total_tx_wcu_bytes = total_tx_wcu_bytes.saturating_add(2048);
+                }
+            }
+        }
+        self.estimate_wcu_fuel(total_tx_wcu_bytes.max(1))
+    }
+
     fn charge_rcu(&self, bytes: u64, consistent: bool) -> DbResult<(f64, u64)> {
-        let units_4k = ((bytes.max(1) + 4095) / 4096) as f64;
+        let units_4k = bytes.max(1).div_ceil(4096) as f64;
         let rcu = if consistent { units_4k } else { units_4k * 0.5 };
         let mut st = self.metering.lock().unwrap();
         if let Some(bucket) = &mut st.rcu_bucket {
@@ -300,12 +398,13 @@ impl GuardedDb {
             }
         }
         st.rcu_consumed += rcu;
+        st.pending_rcu += rcu;
         let fuel = (rcu * self.policy.fuel_per_rcu as f64).ceil() as u64;
         Ok((rcu, fuel))
     }
 
     fn charge_wcu(&self, bytes: u64) -> DbResult<(f64, u64)> {
-        let wcu = ((bytes.max(1) + 1023) / 1024) as f64;
+        let wcu = bytes.max(1).div_ceil(1024) as f64;
         let mut st = self.metering.lock().unwrap();
         if let Some(bucket) = &mut st.wcu_bucket {
             if !bucket.try_consume(wcu) {
@@ -313,6 +412,7 @@ impl GuardedDb {
             }
         }
         st.wcu_consumed += wcu;
+        st.pending_wcu += wcu;
         let fuel = (wcu * self.policy.fuel_per_wcu as f64).ceil() as u64;
         Ok((wcu, fuel))
     }
@@ -369,9 +469,30 @@ impl GuardedDb {
     pub async fn put_item(&self, table: &str, item: &Item) -> DbResult<u64> {
         let scoped = self.policy.scope_table(table)?;
         self.validate_item(item)?;
-        let delta = item.byte_size() as u64;
-        self.check_storage_quota(delta).await?;
-        let (_wcu, fuel) = self.charge_wcu(delta)?;
+        let new_size = item.byte_size() as u64;
+        if let Err(err) = self.check_storage_quota(new_size).await {
+            // Only pay for an existence lookup if we're near/at the quota ceiling so
+            // in-place overwrites that don't exceed the quota still succeed.
+            let existing = self
+                .provider
+                .get_item(
+                    &scoped,
+                    &KeyValue {
+                        pk: item.pk.clone(),
+                        sk: item.sk.clone(),
+                    },
+                    true,
+                )
+                .await?;
+            let old_size = existing.as_ref().map(|it| it.byte_size() as u64).unwrap_or(0);
+            let net_delta = new_size.saturating_sub(old_size);
+            if net_delta > 0 {
+                self.check_storage_quota(net_delta).await?;
+            } else if old_size == 0 {
+                return Err(err);
+            }
+        }
+        let (_wcu, fuel) = self.charge_wcu(new_size)?;
         self.provider.put_item(&scoped, item).await?;
         Ok(fuel)
     }
@@ -390,34 +511,68 @@ impl GuardedDb {
         patch_json: &str,
     ) -> DbResult<(Item, u64)> {
         let scoped = self.policy.scope_table(table)?;
-        let parsed: serde_json::Value =
+        let patch_val: serde_json::Value =
             serde_json::from_str(patch_json).map_err(|e| DbError::InvalidJson(e.to_string()))?;
-        if !parsed.is_object() {
-            return Err(DbError::InvalidJson(
-                "patch-json must be a JSON object".to_string(),
-            ));
-        }
+        let patch_map = match patch_val {
+            serde_json::Value::Object(m) => m,
+            _ => {
+                return Err(DbError::InvalidJson(
+                    "patch-json must be a JSON object".to_string(),
+                ));
+            }
+        };
         if patch_json.len() > self.policy.max_item_bytes {
             return Err(DbError::ItemTooLarge {
                 size: patch_json.len(),
                 limit: self.policy.max_item_bytes,
             });
         }
-        self.check_storage_quota(patch_json.len() as u64).await?;
-        let updated = self.provider.update_item(&scoped, key, patch_json).await?;
-        if updated.byte_size() > self.policy.max_item_bytes {
-            return Err(DbError::ItemTooLarge {
-                size: updated.byte_size(),
-                limit: self.policy.max_item_bytes,
-            });
+
+        // Pre-merge and validate max_item_bytes, storage quota, and WCU rate limit BEFORE committing!
+        let existing = self.provider.get_item(&scoped, key, true).await?;
+        let old_size = existing.as_ref().map(|it| it.byte_size() as u64).unwrap_or(0);
+        let mut base_map = match existing {
+            Some(it) => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                &it.attributes_json,
+            )
+            .unwrap_or_default(),
+            None => serde_json::Map::new(),
+        };
+        for (k, v) in patch_map {
+            if v.is_null() {
+                base_map.remove(&k);
+            } else {
+                base_map.insert(k, v);
+            }
         }
-        let (_wcu, fuel) = self.charge_wcu(updated.byte_size() as u64)?;
-        Ok((updated, fuel))
+        let merged_json = serde_json::to_string(&serde_json::Value::Object(base_map))
+            .map_err(|e| DbError::Backend(e.to_string()))?;
+        let merged_item = Item {
+            pk: key.pk.clone(),
+            sk: key.sk.clone(),
+            attributes_json: merged_json,
+        };
+        self.validate_item(&merged_item)?;
+        let new_size = merged_item.byte_size() as u64;
+        let storage_delta = new_size.saturating_sub(old_size);
+        if storage_delta > 0 {
+            self.check_storage_quota(storage_delta).await?;
+        }
+        let (_wcu, fuel) = self.charge_wcu(new_size)?;
+        self.provider.put_item(&scoped, &merged_item).await?;
+        Ok((merged_item, fuel))
     }
 
     pub async fn query(&self, req: &QueryRequest) -> DbResult<(QueryResult, u64)> {
         let scoped = self.policy.scope_table(&req.table)?;
         let result = self.provider.query(&scoped, req).await?;
+        let (_rcu, fuel) = self.charge_rcu(result.scanned_bytes.max(1), req.consistent_read)?;
+        Ok((result, fuel))
+    }
+
+    pub async fn query_page(&self, req: &QueryPageRequest) -> DbResult<(QueryPageResult, u64)> {
+        let scoped = self.policy.scope_table(&req.table)?;
+        let result = self.provider.query_page(&scoped, req).await?;
         let (_rcu, fuel) = self.charge_rcu(result.scanned_bytes.max(1), req.consistent_read)?;
         Ok((result, fuel))
     }
@@ -448,19 +603,22 @@ impl GuardedDb {
                 WriteOp::Put(item) => {
                     self.validate_item(item)?;
                     let sz = item.byte_size() as u64;
-                    total_write_bytes += sz;
+                    total_write_bytes = total_write_bytes.saturating_add(sz);
                     // DynamoDB TransactWriteItems charges 2x WCU per 1 KiB per item.
-                    let item_wcu = (sz.max(1) + 1023) / 1024;
-                    total_tx_wcu_bytes += item_wcu.saturating_mul(2).saturating_mul(1024);
+                    let item_wcu = sz.max(1).div_ceil(1024);
+                    total_tx_wcu_bytes = total_tx_wcu_bytes
+                        .saturating_add(item_wcu.saturating_mul(2).saturating_mul(1024));
                 }
                 WriteOp::Delete(_) => {
-                    total_write_bytes += 1024;
-                    total_tx_wcu_bytes += 2048;
+                    // Deletes do NOT increase storage usage; only charge 2x WCU.
+                    total_tx_wcu_bytes = total_tx_wcu_bytes.saturating_add(2048);
                 }
             }
             scoped_ops.push((scoped, ti.op.clone()));
         }
-        self.check_storage_quota(total_write_bytes).await?;
+        if total_write_bytes > 0 {
+            self.check_storage_quota(total_write_bytes).await?;
+        }
         let (_wcu, fuel) = self.charge_wcu(total_tx_wcu_bytes)?;
         self.provider.transact_write(&scoped_ops).await?;
         Ok(fuel)
@@ -479,6 +637,29 @@ impl GuardedDb {
             storage_bytes,
         }
     }
+
+    /// Drains pending RCU/WCU deltas since the previous call and reports current stored bytes/MB.
+    pub async fn take_usage_delta(&self) -> DbUsageDelta {
+        let (rcu, wcu) = {
+            let mut st = self.metering.lock().unwrap();
+            let rcu = st.pending_rcu;
+            let wcu = st.pending_wcu;
+            st.pending_rcu = 0.0;
+            st.pending_wcu = 0.0;
+            (rcu, wcu)
+        };
+        let storage_bytes = self
+            .provider
+            .storage_bytes(&self.policy.prefix_filter())
+            .await
+            .unwrap_or(0);
+        DbUsageDelta {
+            rcu_consumed: rcu,
+            wcu_consumed: wcu,
+            storage_bytes,
+            storage_mb: storage_bytes as f64 / (1024.0 * 1024.0),
+        }
+    }
 }
 
 /// Optional per-worker `GuardedDb` override stored in `WorkerState::insert_extension`.
@@ -493,21 +674,37 @@ impl WorkerDbState {
 }
 
 /// `HostExtension` wiring `solid:db/store@0.1.0` into a Solid `Linker<WorkerState>`.
+///
+/// For multi-tenant hosts, construct via [`DbExtension::multi_tenant`] so workers without an
+/// explicit per-worker [`WorkerDbState`] fail closed instead of silently sharing a default DB.
 #[derive(Clone)]
 pub struct DbExtension {
-    pub default_db: GuardedDb,
+    pub default_db: Option<GuardedDb>,
 }
 
 impl DbExtension {
+    /// Creates a `DbExtension` with an explicit opt-in default database (for single-tenant/CLI use).
     pub fn new(default_db: GuardedDb) -> Self {
-        Self { default_db }
+        Self {
+            default_db: Some(default_db),
+        }
     }
 
-    fn resolve_db(&self, state: &WorkerState) -> GuardedDb {
-        state
-            .get_extension::<WorkerDbState>()
-            .map(|s| s.db.clone())
-            .unwrap_or_else(|| self.default_db.clone())
+    /// Creates a strictly isolated multi-tenant `DbExtension` with NO fallback default database.
+    /// Every worker MUST have its own [`WorkerDbState`] attached via `WorkerSpec::with_state_init`.
+    pub fn multi_tenant() -> Self {
+        Self { default_db: None }
+    }
+
+    fn resolve_db(&self, state: &WorkerState) -> DbResult<GuardedDb> {
+        if let Some(ws) = state.get_extension::<WorkerDbState>() {
+            return Ok(ws.db.clone());
+        }
+        self.default_db.clone().ok_or_else(|| {
+            DbError::TableDenied(
+                "no tenant database attached to worker (multi-tenant isolation enabled)".to_string(),
+            )
+        })
     }
 }
 
@@ -520,11 +717,20 @@ impl HostExtension for DbExtension {
         inst.func_wrap_async(
             "get-item",
             move |mut store, (table, key, consistent): (String, KeyValue, bool)| {
-                let db = ext.resolve_db(store.data());
+                let db_res = ext.resolve_db(store.data());
                 Box::new(async move {
+                    let db = match db_res {
+                        Ok(d) => d,
+                        Err(e) => return Ok((Err(e.to_string()),)),
+                    };
+                    let min_fuel = db.estimate_rcu_fuel(1, consistent);
+                    consume_host_fuel(&mut store, min_fuel)?;
                     match db.get_item(&table, &key, consistent).await {
                         Ok((item, fuel)) => {
-                            consume_host_fuel(&mut store, fuel)?;
+                            let extra = fuel.saturating_sub(min_fuel);
+                            if extra > 0 {
+                                consume_host_fuel(&mut store, extra)?;
+                            }
                             Ok((Ok(item),))
                         }
                         Err(e) => Ok((Err(e.to_string()),)),
@@ -533,14 +739,23 @@ impl HostExtension for DbExtension {
             },
         )?;
 
-        // put-item
+        // put-item (charges exact WCU fuel UPFRONT before committing!)
         let ext = self.clone();
         inst.func_wrap_async("put-item", move |mut store, (table, item): (String, Item)| {
-            let db = ext.resolve_db(store.data());
+            let db_res = ext.resolve_db(store.data());
             Box::new(async move {
+                let db = match db_res {
+                    Ok(d) => d,
+                    Err(e) => return Ok((Err(e.to_string()),)),
+                };
+                let upfront = db.estimate_wcu_fuel(item.byte_size() as u64);
+                consume_host_fuel(&mut store, upfront)?;
                 match db.put_item(&table, &item).await {
                     Ok(fuel) => {
-                        consume_host_fuel(&mut store, fuel)?;
+                        let extra = fuel.saturating_sub(upfront);
+                        if extra > 0 {
+                            consume_host_fuel(&mut store, extra)?;
+                        }
                         Ok((Ok(()),))
                     }
                     Err(e) => Ok((Err(e.to_string()),)),
@@ -548,16 +763,25 @@ impl HostExtension for DbExtension {
             })
         })?;
 
-        // delete-item
+        // delete-item (charges exact WCU fuel UPFRONT before committing!)
         let ext = self.clone();
         inst.func_wrap_async(
             "delete-item",
             move |mut store, (table, key): (String, KeyValue)| {
-                let db = ext.resolve_db(store.data());
+                let db_res = ext.resolve_db(store.data());
                 Box::new(async move {
+                    let db = match db_res {
+                        Ok(d) => d,
+                        Err(e) => return Ok((Err(e.to_string()),)),
+                    };
+                    let upfront = db.estimate_wcu_fuel(1024);
+                    consume_host_fuel(&mut store, upfront)?;
                     match db.delete_item(&table, &key).await {
                         Ok(fuel) => {
-                            consume_host_fuel(&mut store, fuel)?;
+                            let extra = fuel.saturating_sub(upfront);
+                            if extra > 0 {
+                                consume_host_fuel(&mut store, extra)?;
+                            }
                             Ok((Ok(()),))
                         }
                         Err(e) => Ok((Err(e.to_string()),)),
@@ -566,16 +790,25 @@ impl HostExtension for DbExtension {
             },
         )?;
 
-        // update-item
+        // update-item (charges upfront WCU fuel before committing!)
         let ext = self.clone();
         inst.func_wrap_async(
             "update-item",
             move |mut store, (table, key, patch_json): (String, KeyValue, String)| {
-                let db = ext.resolve_db(store.data());
+                let db_res = ext.resolve_db(store.data());
                 Box::new(async move {
+                    let db = match db_res {
+                        Ok(d) => d,
+                        Err(e) => return Ok((Err(e.to_string()),)),
+                    };
+                    let upfront = db.estimate_wcu_fuel(patch_json.len().max(1024) as u64);
+                    consume_host_fuel(&mut store, upfront)?;
                     match db.update_item(&table, &key, &patch_json).await {
                         Ok((updated, fuel)) => {
-                            consume_host_fuel(&mut store, fuel)?;
+                            let extra = fuel.saturating_sub(upfront);
+                            if extra > 0 {
+                                consume_host_fuel(&mut store, extra)?;
+                            }
                             Ok((Ok(updated),))
                         }
                         Err(e) => Ok((Err(e.to_string()),)),
@@ -587,11 +820,44 @@ impl HostExtension for DbExtension {
         // query
         let ext = self.clone();
         inst.func_wrap_async("query", move |mut store, (req,): (QueryRequest,)| {
-            let db = ext.resolve_db(store.data());
+            let db_res = ext.resolve_db(store.data());
             Box::new(async move {
+                let db = match db_res {
+                    Ok(d) => d,
+                    Err(e) => return Ok((Err(e.to_string()),)),
+                };
+                let min_fuel = db.estimate_rcu_fuel(1, req.consistent_read);
+                consume_host_fuel(&mut store, min_fuel)?;
                 match db.query(&req).await {
                     Ok((res, fuel)) => {
-                        consume_host_fuel(&mut store, fuel)?;
+                        let extra = fuel.saturating_sub(min_fuel);
+                        if extra > 0 {
+                            consume_host_fuel(&mut store, extra)?;
+                        }
+                        Ok((Ok(res),))
+                    }
+                    Err(e) => Ok((Err(e.to_string()),)),
+                }
+            })
+        })?;
+
+        // query-page
+        let ext = self.clone();
+        inst.func_wrap_async("query-page", move |mut store, (req,): (QueryPageRequest,)| {
+            let db_res = ext.resolve_db(store.data());
+            Box::new(async move {
+                let db = match db_res {
+                    Ok(d) => d,
+                    Err(e) => return Ok((Err(e.to_string()),)),
+                };
+                let min_fuel = db.estimate_rcu_fuel(1, req.consistent_read);
+                consume_host_fuel(&mut store, min_fuel)?;
+                match db.query_page(&req).await {
+                    Ok((res, fuel)) => {
+                        let extra = fuel.saturating_sub(min_fuel);
+                        if extra > 0 {
+                            consume_host_fuel(&mut store, extra)?;
+                        }
                         Ok((Ok(res),))
                     }
                     Err(e) => Ok((Err(e.to_string()),)),
@@ -604,11 +870,20 @@ impl HostExtension for DbExtension {
         inst.func_wrap_async(
             "scan",
             move |mut store, (table, limit): (String, Option<u32>)| {
-                let db = ext.resolve_db(store.data());
+                let db_res = ext.resolve_db(store.data());
                 Box::new(async move {
+                    let db = match db_res {
+                        Ok(d) => d,
+                        Err(e) => return Ok((Err(e.to_string()),)),
+                    };
+                    let min_fuel = db.estimate_rcu_fuel(1, false);
+                    consume_host_fuel(&mut store, min_fuel)?;
                     match db.scan(&table, limit).await {
                         Ok((res, fuel)) => {
-                            consume_host_fuel(&mut store, fuel)?;
+                            let extra = fuel.saturating_sub(min_fuel);
+                            if extra > 0 {
+                                consume_host_fuel(&mut store, extra)?;
+                            }
                             Ok((Ok(res),))
                         }
                         Err(e) => Ok((Err(e.to_string()),)),
@@ -617,16 +892,25 @@ impl HostExtension for DbExtension {
             },
         )?;
 
-        // transact-write
+        // transact-write (charges exact WCU fuel UPFRONT before committing!)
         let ext = self.clone();
         inst.func_wrap_async(
             "transact-write",
             move |mut store, (ops,): (Vec<TransactItem>,)| {
-                let db = ext.resolve_db(store.data());
+                let db_res = ext.resolve_db(store.data());
                 Box::new(async move {
+                    let db = match db_res {
+                        Ok(d) => d,
+                        Err(e) => return Ok((Err(e.to_string()),)),
+                    };
+                    let upfront = db.estimate_transact_wcu_fuel(&ops);
+                    consume_host_fuel(&mut store, upfront)?;
                     match db.transact_write(&ops).await {
                         Ok(fuel) => {
-                            consume_host_fuel(&mut store, fuel)?;
+                            let extra = fuel.saturating_sub(upfront);
+                            if extra > 0 {
+                                consume_host_fuel(&mut store, extra)?;
+                            }
                             Ok((Ok(()),))
                         }
                         Err(e) => Ok((Err(e.to_string()),)),
@@ -638,10 +922,132 @@ impl HostExtension for DbExtension {
         // usage
         let ext = self.clone();
         inst.func_wrap_async("usage", move |store, ()| {
-            let db = ext.resolve_db(store.data());
-            Box::new(async move { Ok((db.usage().await,)) })
+            let db_res = ext.resolve_db(store.data());
+            Box::new(async move {
+                match db_res {
+                    Ok(db) => Ok((db.usage().await,)),
+                    Err(_) => Ok((DbUsage::default(),)),
+                }
+            })
         })?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sqlite::SqliteDbProvider;
+
+    #[tokio::test]
+    async fn update_item_validates_size_before_commit_and_delete_does_not_add_storage() {
+        let provider = Arc::new(SqliteDbProvider::in_memory().unwrap());
+        let mut policy = DbPolicy::for_tenant("t1");
+        policy.max_item_bytes = 64;
+        policy.max_storage_bytes = 64;
+        let db = GuardedDb::new(provider, policy);
+
+        db.put_item(
+            "items",
+            &Item {
+                pk: "k".into(),
+                sk: None,
+                attributes_json: r#"{"a":"12345678901234567890"}"#.into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Update that would exceed max_item_bytes MUST fail AND NOT mutate the stored item!
+        let err = db
+            .update_item(
+                "items",
+                &KeyValue {
+                    pk: "k".into(),
+                    sk: None,
+                },
+                r#"{"b":"1234567890123456789012345678901234567890"}"#,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DbError::ItemTooLarge { .. }));
+
+        let (still_old, _) = db
+            .get_item(
+                "items",
+                &KeyValue {
+                    pk: "k".into(),
+                    sk: None,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(!still_old.unwrap().attributes_json.contains("\"b\""));
+
+        // TransactWrite Delete MUST succeed even when storage is near/at quota (no +1024 delta)!
+        db.transact_write(&[TransactItem {
+            table: "items".into(),
+            op: WriteOp::Delete(KeyValue {
+                pk: "k".into(),
+                sk: None,
+            }),
+        }])
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn tenant_prefix_validation_rejects_wildcards_and_separators() {
+        let bad = DbPolicy::for_tenant("tenant%evil");
+        assert!(bad.scope_table("users").is_err());
+        let bad2 = DbPolicy::for_tenant("a::b");
+        assert!(bad2.scope_table("users").is_err());
+        let good = DbPolicy::for_tenant("org_123-prod.v1");
+        assert!(good.scope_table("users").is_ok());
+    }
+
+    #[tokio::test]
+    async fn guarded_db_drains_rcu_wcu_and_reports_storage_mb() {
+        let provider = Arc::new(SqliteDbProvider::in_memory().unwrap());
+        let db = GuardedDb::new(provider, DbPolicy::for_tenant("meter-t1"));
+
+        let payload = "x".repeat(2048);
+        db.put_item(
+            "docs",
+            &Item {
+                pk: "d1".into(),
+                sk: None,
+                attributes_json: format!(r#"{{"body":"{payload}"}}"#),
+            },
+        )
+        .await
+        .unwrap();
+
+        let _ = db
+            .get_item(
+                "docs",
+                &KeyValue {
+                    pk: "d1".into(),
+                    sk: None,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+
+        let d1 = db.take_usage_delta().await;
+        assert!(d1.wcu_consumed >= 2.0);
+        assert!(d1.rcu_consumed >= 1.0);
+        assert!(d1.storage_bytes > 2048);
+        assert!(d1.storage_mb > 0.0);
+
+        // Draining again resets RCU/WCU deltas to 0 while keeping current storage_bytes/storage_mb!
+        let d2 = db.take_usage_delta().await;
+        assert_eq!(d2.rcu_consumed, 0.0);
+        assert_eq!(d2.wcu_consumed, 0.0);
+        assert_eq!(d2.storage_bytes, d1.storage_bytes);
+        assert!((d2.storage_mb - d1.storage_mb).abs() < 1e-9);
     }
 }
