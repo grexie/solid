@@ -24,14 +24,17 @@ use sha2::{Digest, Sha256};
 use solid_compiler::ir::{IrExport, WasiUsage};
 use solid_compiler::types::{FnParam, FnSig, IrType};
 use solid_compiler::{
-    encode_wasip2_component, language_runtime_stub_bytes, manifest, BuildSummary,
-    CompiledMemoryArtifact, Language, RUNTIME_STUB_VERSION,
+    encode_wasip2_component, language_runtime_stub_bytes, manifest, pages_runtime_stub_bytes,
+    BuildSummary, CompiledMemoryArtifact, CompiledPagesSite, Language, RUNTIME_STUB_VERSION,
 };
 use solid_core::{
-    FsPolicy, MemFs, MeteringConfig, MountEntry, NetPolicy, SolidEngine, Supervisor,
+    FsPolicy, HostDirFs, MemFs, MeteringConfig, MountEntry, NetPolicy, SolidEngine, Supervisor,
     WorkerOutcome, WorkerSpec,
 };
-use solid_pkg::{package_bundle_in_memory, PluginManifestMeta, SolidArtifact, SolidManifest};
+use solid_pkg::{
+    package_bundle_in_memory, package_bundle_with_mounts, AppMode, AppSection, EmbedSection,
+    MeteringSection, PackedMount, PluginManifestMeta, SolidArtifact, SolidManifest,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -42,10 +45,11 @@ pub const CSOLID_MAGIC: &[u8; 8] = b"CSOLID01";
 const CSOLID_HEADER_LEN: usize = 8 + 32 + 32; // magic + src_sha256 + payload_sha256
 const WASMTIME_CACHE_ABI: &str = "wt50";
 
-/// Extensible plugin classification — starts with Language Hosts, open to any future plugin kind.
+/// Extensible plugin classification — Language Hosts, Grexie Pages Host, or any future plugin kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginKind {
     LanguageHost(Language),
+    PagesHost,
     Custom(String),
 }
 
@@ -53,6 +57,7 @@ impl PluginKind {
     pub fn label(&self) -> String {
         match self {
             PluginKind::LanguageHost(lang) => format!("language-host({})", lang.display_name()),
+            PluginKind::PagesHost => "pages-host".to_string(),
             PluginKind::Custom(k) => k.clone(),
         }
     }
@@ -119,6 +124,7 @@ pub struct PluginHost {
     cache_dir: PathBuf,
     descriptors: BTreeMap<String, PluginDescriptor>,
     lang_hosts: HashMap<Language, String>,
+    pages_host: Option<String>,
     loaded: RwLock<HashMap<String, LoadedPlugin>>,
 }
 
@@ -186,12 +192,21 @@ impl PluginHost {
 
         let mut descriptors = BTreeMap::new();
         let mut lang_hosts = HashMap::new();
+        let mut pages_host = None;
 
         for path in discovered {
             match read_plugin_descriptor(&path, &cache_dir) {
                 Ok(desc) => {
-                    if let PluginKind::LanguageHost(lang) = desc.kind {
-                        lang_hosts.entry(lang).or_insert_with(|| desc.name.clone());
+                    match desc.kind {
+                        PluginKind::LanguageHost(lang) => {
+                            lang_hosts.entry(lang).or_insert_with(|| desc.name.clone());
+                        }
+                        PluginKind::PagesHost => {
+                            if pages_host.is_none() {
+                                pages_host = Some(desc.name.clone());
+                            }
+                        }
+                        PluginKind::Custom(_) => {}
                     }
                     descriptors.entry(desc.name.clone()).or_insert(desc);
                 }
@@ -207,6 +222,7 @@ impl PluginHost {
             cache_dir,
             descriptors,
             lang_hosts,
+            pages_host,
             loaded: RwLock::new(HashMap::new()),
         })
     }
@@ -238,9 +254,20 @@ impl PluginHost {
         self.lang_hosts.contains_key(&lang)
     }
 
+    pub fn has_pages_host(&self) -> bool {
+        self.pages_host.is_some()
+    }
+
     pub fn find_descriptor(&self, name_or_lang: &str) -> Option<&PluginDescriptor> {
         if let Some(d) = self.descriptors.get(name_or_lang) {
             return Some(d);
+        }
+        if name_or_lang.eq_ignore_ascii_case("pages")
+            || name_or_lang.eq_ignore_ascii_case("grexie-pages")
+        {
+            if let Some(pname) = &self.pages_host {
+                return self.descriptors.get(pname);
+            }
         }
         if let Some(lang) = Language::parse_name(name_or_lang) {
             if let Some(pname) = self.lang_hosts.get(&lang) {
@@ -334,6 +361,15 @@ impl PluginHost {
                     lang.display_name()
                 )
             })?;
+        self.ensure_loaded(&name)
+    }
+
+    pub fn ensure_pages_host(&self) -> Result<LoadedPlugin> {
+        let name = self.pages_host.clone().ok_or_else(|| {
+            anyhow!(
+                "no Grexie Pages plugin discovered (expected pages.solid-plugin next to solid)"
+            )
+        })?;
         self.ensure_loaded(&name)
     }
 
@@ -611,6 +647,212 @@ impl PluginHost {
         let ir_exports = dto_to_ir_exports(&resp.wit_exports);
         Ok(encode_wasip2_component(core_wasm, &wasi_usage, &ir_exports)?)
     }
+
+    /// Compiles a Grexie Pages site directory (or single `.md` file) through `pages.solid-plugin`
+    /// running on Wasmtime (cached as `.csolid` in `tmp`), returning the compiled site, the
+    /// plugin-supplied `pages-server.wasm` runtime component bytes, and the loaded plugin handle.
+    pub async fn compile_pages_tree_via_plugin(
+        &self,
+        input: &Path,
+        name_override: Option<&str>,
+    ) -> Result<(CompiledPagesSite, Vec<u8>, LoadedPlugin)> {
+        if !input.exists() {
+            bail!("Grexie Pages input path '{}' does not exist", input.display());
+        }
+        let plugin = self.ensure_pages_host()?;
+        let abs = std::fs::canonicalize(input).unwrap_or_else(|_| input.to_path_buf());
+        let (mount_host_dir, guest_input) = if abs.is_dir() {
+            (abs.clone(), "/workspace".to_string())
+        } else {
+            let parent = abs
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .to_path_buf();
+            let fname = abs
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("index.md");
+            (parent, format!("/workspace/{fname}"))
+        };
+
+        let host_fs = Arc::new(HostDirFs::new(&mount_host_dir, true)?);
+        let out_mem = Arc::new(MemFs::with_limits(256 * 1024 * 1024, 64 * 1024 * 1024));
+        let fs_policy = FsPolicy::MountTable(vec![
+            MountEntry::new("/workspace", host_fs, true),
+            MountEntry::new("/out", out_mem.clone(), false),
+        ]);
+
+        let mut args = vec![
+            plugin.descriptor.name.clone(),
+            "compile-pages".to_string(),
+            "--input".to_string(),
+            guest_input,
+            "--out".to_string(),
+            "/out".to_string(),
+        ];
+        if let Some(n) = name_override {
+            args.push("--name".to_string());
+            args.push(n.to_string());
+        } else if let Some(dir_name) = mount_host_dir.file_name().and_then(|s| s.to_str()) {
+            // Preserve the real host folder name (since guest sees `/workspace`).
+            args.push("--name".to_string());
+            args.push(dir_name.to_string());
+        }
+
+        let (outcome, stdout, stderr) = self.run_plugin_raw(&plugin, args, fs_policy).await?;
+        if !matches!(outcome, WorkerOutcome::Completed) {
+            bail!(
+                "Grexie Pages plugin '{}' failed ({outcome:?}): {}",
+                plugin.descriptor.name,
+                String::from_utf8_lossy(&stderr)
+            );
+        }
+
+        let resp: PagesPluginCompileResponse = serde_json::from_slice(&stdout).with_context(|| {
+            format!(
+                "invalid JSON from pages plugin '{}': stdout='{}' stderr='{}'",
+                plugin.descriptor.name,
+                String::from_utf8_lossy(&stdout),
+                String::from_utf8_lossy(&stderr)
+            )
+        })?;
+        if !resp.ok {
+            bail!(
+                "{}",
+                resp.error
+                    .unwrap_or_else(|| "Grexie Pages plugin compilation failed".to_string())
+            );
+        }
+
+        let artifact_name = resp
+            .artifact_name
+            .unwrap_or_else(|| "pages-site".to_string());
+        let manifest =
+            reconstruct_manifest(None, resp.manifest_toml.as_deref(), &artifact_name)?;
+        let pages_server_wasm = out_mem
+            .get_file("pages-server.wasm")
+            .ok_or_else(|| anyhow!("pages.solid-plugin did not emit /out/pages-server.wasm"))?;
+
+        let mut vfs_files = BTreeMap::new();
+        for rel in resp.vfs_paths {
+            if let Some(bytes) = out_mem.get_file(&format!("public/{rel}")) {
+                vfs_files.insert(rel, bytes);
+            }
+        }
+        let watched_files: Vec<PathBuf> = resp
+            .watched_files
+            .iter()
+            .map(|p| map_guest_path_to_host(p, &mount_host_dir))
+            .collect();
+
+        Ok((
+            CompiledPagesSite {
+                artifact_name,
+                project_root: mount_host_dir,
+                manifest,
+                vfs_files,
+                watched_files,
+                page_count: resp.page_count,
+            },
+            pages_server_wasm,
+            plugin,
+        ))
+    }
+
+    /// Packages a Grexie Pages directory into a portable `.solid` HTTP server bundle via `pages.solid-plugin`.
+    pub async fn build_pages_bundle_via_plugin(
+        &self,
+        input: &Path,
+        output: Option<PathBuf>,
+        name_override: Option<&str>,
+        precompile: bool,
+        signing_key: Option<&ed25519_dalek::SigningKey>,
+    ) -> Result<(BuildSummary, LoadedPlugin)> {
+        let (site, pages_server_wasm, plugin) =
+            self.compile_pages_tree_via_plugin(input, name_override).await?;
+
+        let engine = if precompile {
+            Some(SolidEngine::new(MeteringConfig::unmetered())?)
+        } else {
+            None
+        };
+
+        let stub_bytes = pages_runtime_stub_bytes();
+        let entry_art = SolidArtifact::build_from_bytes(
+            &pages_server_wasm,
+            &site.artifact_name,
+            engine.as_ref(),
+            signing_key,
+        )?
+        .with_runtime_stub("pages", RUNTIME_STUB_VERSION, stub_bytes, signing_key)?;
+
+        let entry_name = format!("{}.solid", manifest::sanitize_artifact_name(&site.artifact_name));
+        let mut solid_manifest = site.manifest.unwrap_or_else(|| SolidManifest {
+            app: AppSection {
+                name: site.artifact_name.clone(),
+                entry: entry_name.clone(),
+                mode: AppMode::Auto,
+                http_bind: Some("0.0.0.0:8080".to_string()),
+            },
+            metering: MeteringSection::default(),
+            embed: EmbedSection::default(),
+            signing: None,
+            playground: None,
+        });
+        if solid_manifest.app.entry.is_empty() {
+            solid_manifest.app.entry = entry_name.clone();
+        }
+        if solid_manifest.app.http_bind.is_none() {
+            solid_manifest.app.http_bind = Some("0.0.0.0:8080".to_string());
+        }
+
+        let mut modules = BTreeMap::new();
+        modules.insert(solid_manifest.app.entry.clone(), entry_art.to_bytes()?);
+
+        let mut public_files = BTreeMap::new();
+        for (k, v) in site.vfs_files {
+            public_files.insert(k, Bytes::from(v));
+        }
+        let mounts = vec![PackedMount {
+            target: "/public".to_string(),
+            readonly: true,
+            files: public_files,
+        }];
+
+        let output_path = output.unwrap_or_else(|| {
+            PathBuf::from(format!(
+                "{}.solid",
+                manifest::sanitize_artifact_name(&site.artifact_name)
+            ))
+        });
+
+        let footer = package_bundle_with_mounts(
+            &solid_manifest,
+            modules,
+            mounts,
+            &output_path,
+            signing_key,
+        )?;
+        let bytes_written = std::fs::metadata(&output_path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(footer.archive_len as usize);
+
+        Ok((
+            BuildSummary {
+                language: Language::TypeScript,
+                output_path,
+                artifact_name: solid_manifest.app.name,
+                bytes_written,
+                is_bundle: true,
+                sha256_prefix: hex::encode(footer.archive_sha256)[..12].to_string(),
+                entry: "wasi:http/incoming-handler".to_string(),
+                signed: footer.sig_flags == 1,
+                watched_files: site.watched_files,
+            },
+            plugin,
+        ))
+    }
 }
 
 /// Fast header-only read of a `.solid-plugin` file (~300 bytes JSON, never reads Wasm payload!).
@@ -646,6 +888,15 @@ fn detect_plugin_kind(
     path: &Path,
 ) -> PluginKind {
     if let Some(pm) = plugin_meta {
+        if pm.kind == "pages-host"
+            || pm
+                .language
+                .as_deref()
+                .map(|l| l.eq_ignore_ascii_case("pages"))
+                .unwrap_or(false)
+        {
+            return PluginKind::PagesHost;
+        }
         if pm.kind == "language-host" {
             if let Some(lang) = pm.language.as_deref().and_then(Language::parse_name) {
                 return PluginKind::LanguageHost(lang);
@@ -655,6 +906,9 @@ fn detect_plugin_kind(
             return PluginKind::Custom(pm.kind.clone());
         }
     }
+    if name.eq_ignore_ascii_case("solid-pages") || name.eq_ignore_ascii_case("pages") {
+        return PluginKind::PagesHost;
+    }
     let stripped = name
         .strip_prefix("solid-lang-")
         .or_else(|| name.strip_prefix("lang-"))
@@ -663,6 +917,9 @@ fn detect_plugin_kind(
         return PluginKind::LanguageHost(lang);
     }
     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        if stem.eq_ignore_ascii_case("pages") || stem.eq_ignore_ascii_case("solid-pages") {
+            return PluginKind::PagesHost;
+        }
         let s2 = stem
             .strip_prefix("solid-lang-")
             .or_else(|| stem.strip_prefix("lang-"))
@@ -751,6 +1008,23 @@ struct WitExportDto {
     params: Vec<(String, String)>,
     #[serde(default)]
     ret: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PagesPluginCompileResponse {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    artifact_name: Option<String>,
+    #[serde(default)]
+    page_count: usize,
+    #[serde(default)]
+    vfs_paths: Vec<String>,
+    #[serde(default)]
+    watched_files: Vec<String>,
+    #[serde(default)]
+    manifest_toml: Option<String>,
 }
 
 #[derive(Deserialize)]

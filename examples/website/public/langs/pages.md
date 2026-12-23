@@ -2,8 +2,9 @@
 
 - **Official Site:** [https://pages.grexie.com](https://pages.grexie.com)
 - **CLI Flag:** `--pages`
+- **Plugin Host:** `pages.solid-plugin` (portable WASI Preview 2 plugin discovered via header-only enumeration at startup, cached on demand as `.csolid` in `tmp`, executed via Wasmtime)
 - **Source Format:** GitHub Flavored Markdown (`*.md`), cascading stylesheets (`index.css`, `header.css`, `sidebar.css`, `footer.css`), layout fragments (`header.md`, `sidebar.md`, `footer.md`), taxonomy/author YAML (`/.categories.yml`, `/.tags.yml`, `/.authors.yml`), and supporting static files
-- **Runtime Output:** Portable `.solid` HTTP server bundle (`wasi:http/incoming-handler` + embedded read-only `/public` VFS + optional writable `/content` overlay)
+- **Runtime Output:** Portable `.solid` HTTP server bundle (`wasi:http/incoming-handler` + embedded read-only `/public` VFS + optional writable/S3 `/content` & `/s3` overlay streaming arbitrary assets while blocking dotfiles)
 - **Live Reload & Editing:** `solid run --pages .` watches all files, hot-reloads incrementally, and mounts your local directory read-write at `/content` for live WordPress-style admin bar edits
 
 ## Overview

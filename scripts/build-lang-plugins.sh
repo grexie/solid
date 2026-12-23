@@ -43,4 +43,17 @@ for lang in "${LANGS[@]}"; do
     -o "$OUT_DIR/${lang}.solid-plugin"
 done
 
+PAGES_PLUGIN_CRATE="$ROOT_DIR/crates/solid-pages-plugin"
+echo "==> Building Grexie Pages plugin: pages.solid-plugin"
+cargo build \
+  --manifest-path "$PAGES_PLUGIN_CRATE/Cargo.toml" \
+  --target wasm32-wasip2 \
+  --release
+"$SOLID_BIN" build \
+  "$PAGES_PLUGIN_CRATE/target/wasm32-wasip2/release/solid-pages-plugin.wasm" \
+  --name "solid-pages" \
+  --plugin-kind "pages-host" \
+  --plugin-lang "pages" \
+  -o "$OUT_DIR/pages.solid-plugin"
+
 ls -lh "$OUT_DIR"/*.solid-plugin

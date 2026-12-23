@@ -379,6 +379,7 @@ async fn main() -> Result<()> {
         } => {
             if lang.pages {
                 cmd_run_pages_watched(
+                    plugin_host,
                     input,
                     once,
                     fuel,
@@ -806,6 +807,7 @@ async fn cmd_run(
 
 #[allow(clippy::too_many_arguments)]
 async fn cmd_run_pages_watched(
+    plugin_host: Arc<plugins::PluginHost>,
     input: PathBuf,
     once: bool,
     fuel: Option<u64>,
@@ -816,7 +818,20 @@ async fn cmd_run_pages_watched(
     debug_addr: Option<String>,
     debug_token: Option<String>,
 ) -> Result<()> {
-    let mut last_good = solid_compiler::compile_pages_tree(&input, None)
+    let compile_pages = |ph: Arc<plugins::PluginHost>, inp: PathBuf| async move {
+        if ph.has_pages_host() {
+            ph.compile_pages_tree_via_plugin(&inp, None)
+                .await
+                .map(|(site, wasm, _)| (site, wasm))
+        } else {
+            solid_compiler::compile_pages_tree(&inp, None)
+                .map(|site| (site, solid_compiler::PAGES_SERVER_WASM.to_vec()))
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        }
+    };
+
+    let (mut last_good, pages_server_wasm) = compile_pages(plugin_host.clone(), input.clone())
+        .await
         .with_context(|| format!("failed to compile Grexie Pages site '{}'", input.display()))?;
     let mut snapshot = snapshot_pages_dir(&last_good.project_root, &last_good.watched_files);
 
@@ -833,7 +848,7 @@ async fn cmd_run_pages_watched(
     let _debug_srv = maybe_start_debug_server(&supervisor, debug_addr, debug_token).await?;
     attach_optional_extensions(&supervisor, UiModeArg::Cli);
 
-    let component = engine.compile_component(solid_compiler::PAGES_SERVER_WASM)?;
+    let component = engine.compile_component(&pages_server_wasm)?;
     let addr: SocketAddr = bind
         .parse()
         .with_context(|| format!("invalid bind address '{bind}'"))?;
@@ -929,8 +944,8 @@ async fn cmd_run_pages_watched(
                     changed.first().map(|p| p.display().to_string()).unwrap_or_else(|| "site".into()),
                     changed.len()
                 );
-                match solid_compiler::compile_pages_tree(&input, None) {
-                    Ok(replacement) => {
+                match compile_pages(plugin_host.clone(), input.clone()).await {
+                    Ok((replacement, _)) => {
                         match build_pages_spec(&replacement) {
                             Ok(new_spec) => {
                                 last_good = replacement;
@@ -1467,21 +1482,37 @@ async fn cmd_build(
     plugin_lang: Option<String>,
     plugin_desc: Option<String>,
 ) -> Result<()> {
-    // Grexie Pages (`solid build --pages <dir>`): GitHub Markdown + cascading CSS + embedded VFS
+    // Grexie Pages (`solid build --pages <dir>`): compiled via `pages.solid-plugin` when installed
+    // (loaded on demand, cached as `.csolid` in tmp, executed via Wasmtime), with embedded fallback.
     if is_pages {
         let sk = sign_key
             .as_deref()
             .map(parse_ed25519_signing_key)
             .transpose()?;
-        let summary = solid_compiler::build_pages_bundle(
-            &input,
-            output,
-            name.as_deref(),
-            precompile,
-            sk.as_ref(),
-        )?;
+        let (summary, via_plugin) = if plugin_host.has_pages_host() {
+            let (s, plug) = plugin_host
+                .build_pages_bundle_via_plugin(&input, output, name.as_deref(), precompile, sk.as_ref())
+                .await?;
+            (s, Some(plug))
+        } else {
+            let s = solid_compiler::build_pages_bundle(
+                &input,
+                output,
+                name.as_deref(),
+                precompile,
+                sk.as_ref(),
+            )?;
+            (s, None)
+        };
+        let host_note = match via_plugin {
+            Some(p) => format!(
+                ", host=pages.solid-plugin ({})",
+                if p.cache_hit { "csolid-hit" } else { "csolid-compiled" }
+            ),
+            None => String::new(),
+        };
         println!(
-            "Built Grexie Pages .solid bundle {} ({} bytes, app={}, signed={}, sha256={}...)",
+            "Built Grexie Pages .solid bundle {} ({} bytes, app={}, signed={}, sha256={}...{host_note})",
             summary.output_path.display(),
             summary.bytes_written,
             summary.artifact_name,
@@ -1597,6 +1628,25 @@ async fn cmd_build(
         let lang_parsed = plugin_lang.as_deref().and_then(Language::parse_name);
         let (cli_flags, extensions, manifests, default_desc) = match lang_parsed {
             Some(l) => language_plugin_manifest_fields(l),
+            None if kind == "pages-host"
+                || plugin_lang
+                    .as_deref()
+                    .map(|l| l.eq_ignore_ascii_case("pages"))
+                    .unwrap_or(false) =>
+            {
+                (
+                    vec!["--pages".to_string()],
+                    vec!["md".to_string(), "css".to_string()],
+                    vec![
+                        "solid.toml".to_string(),
+                        ".categories.yml".to_string(),
+                        ".tags.yml".to_string(),
+                        ".authors.yml".to_string(),
+                    ],
+                    "Grexie Pages Markdown site compiler & runtime (https://pages.grexie.com)"
+                        .to_string(),
+                )
+            }
             None => (vec![], vec![], vec![], format!("Solid {kind} plugin")),
         };
         artifact = artifact.with_plugin_metadata(

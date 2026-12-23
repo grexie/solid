@@ -358,3 +358,87 @@ async fn grexie_pages_end_to_end_bundle_and_runtime() {
     srv.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn grexie_pages_solid_plugin_discovery_csolid_cache_and_execution() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let solid_bin = workspace_root.join("target/debug/solid");
+    let pages_plugin = workspace_root.join("target/debug/pages.solid-plugin");
+    if !solid_bin.is_file() || !pages_plugin.is_file() {
+        panic!(
+            "expected '{}' and '{}' to exist; run ./scripts/build-lang-plugins.sh",
+            solid_bin.display(),
+            pages_plugin.display()
+        );
+    }
+
+    let tmp = std::env::temp_dir().join(format!(
+        "solid-pages-plugin-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cache_dir = tmp.join("csolid-cache");
+    let site_dir = tmp.join("site");
+    std::fs::create_dir_all(&site_dir).unwrap();
+    std::fs::write(
+        site_dir.join("index.md"),
+        "---\ntitle: Plugin Built Site\n---\n\nBuilt by `pages.solid-plugin`!\n",
+    )
+    .unwrap();
+    let out1 = tmp.join("site1.solid");
+    let out2 = tmp.join("site2.solid");
+
+    // 1. Fast startup discovery (`solid plugins` lists `solid-pages` as `csolid=lazy`)
+    let list_out = std::process::Command::new(&solid_bin)
+        .args(["plugins"])
+        .env("SOLID_PLUGIN_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("run solid plugins");
+    assert!(list_out.status.success());
+    let list_str = String::from_utf8_lossy(&list_out.stdout);
+    assert!(
+        list_str.contains("solid-pages [pages-host]") && list_str.contains("csolid=lazy"),
+        "expected solid-pages lazy discovery, got:\n{list_str}"
+    );
+    assert!(
+        !cache_dir.exists() || std::fs::read_dir(&cache_dir).unwrap().count() == 0,
+        "discovery must NOT compile .csolid cache"
+    );
+
+    // 2. First `solid build --pages` compiles `pages.solid-plugin` on demand & caches `.csolid` in tmp
+    let b1 = std::process::Command::new(&solid_bin)
+        .args(["build", "--pages", site_dir.to_str().unwrap(), "-o", out1.to_str().unwrap()])
+        .env("SOLID_PLUGIN_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("run first solid build --pages");
+    assert!(
+        b1.status.success(),
+        "first build failed: {}",
+        String::from_utf8_lossy(&b1.stderr)
+    );
+    let b1_str = String::from_utf8_lossy(&b1.stdout);
+    assert!(
+        b1_str.contains("host=pages.solid-plugin (csolid-compiled)"),
+        "expected csolid-compiled on first run, got:\n{b1_str}"
+    );
+    assert!(out1.is_file());
+
+    // 3. Second `solid build --pages` hits the `.csolid` cache in tmp!
+    let b2 = std::process::Command::new(&solid_bin)
+        .args(["build", "--pages", site_dir.to_str().unwrap(), "-o", out2.to_str().unwrap()])
+        .env("SOLID_PLUGIN_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("run second solid build --pages");
+    assert!(b2.status.success());
+    let b2_str = String::from_utf8_lossy(&b2.stdout);
+    assert!(
+        b2_str.contains("host=pages.solid-plugin (csolid-hit)"),
+        "expected csolid-hit on second run, got:\n{b2_str}"
+    );
+    assert!(out2.is_file());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
