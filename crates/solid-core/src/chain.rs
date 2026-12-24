@@ -71,6 +71,11 @@ pub struct ChainConfig {
     pub integer_only: bool,
     /// Reject unbounded memory/table declarations (`maximum` must be specified and within limits).
     pub require_bounded_memory: bool,
+    /// Allow standard WebAssembly bulk-memory instructions (`memory.copy`, `memory.fill`, `memory.init`).
+    /// Defaults to `false` for strict single-instruction fuel proportionality; chains supporting
+    /// Rust `wasm32-wasip2` contracts (which emit `memory.copy`/`memory.fill` for `memcpy`/`memset`)
+    /// may opt in while relying on `max_memory_bytes` and outer block/tx execution bounds.
+    pub allow_bulk_memory: bool,
     /// Optional Wasmtime pooling allocator for parallel zero-JIT `.cwasm` execution.
     pub pooling: Option<PoolingConfig>,
 }
@@ -85,6 +90,7 @@ impl Default for ChainConfig {
             max_bytecode_bytes: 512 * 1024,
             integer_only: true,
             require_bounded_memory: true,
+            allow_bulk_memory: false,
             pooling: Some(PoolingConfig::default()),
         }
     }
@@ -129,6 +135,11 @@ impl ChainConfig {
 
     pub fn with_require_bounded_memory(mut self, require: bool) -> Self {
         self.require_bounded_memory = require;
+        self
+    }
+
+    pub fn with_allow_bulk_memory(mut self, allow: bool) -> Self {
+        self.allow_bulk_memory = allow;
         self
     }
 
@@ -182,7 +193,7 @@ fn check_component_val_type(ty: &ComponentValType, integer_only: bool) -> SolidR
 ///
 /// Any floating-point, SIMD, relaxed-SIMD, threads/atomic, exception-handling, GC, tail-call,
 /// or unknown future operator is rejected by default.
-fn validate_integer_operator(op: &Operator<'_>) -> SolidResult<()> {
+fn validate_integer_operator(op: &Operator<'_>, allow_bulk_memory: bool) -> SolidResult<()> {
     match op {
         // Control flow (must have integer or empty block type)
         Operator::Unreachable
@@ -245,6 +256,14 @@ fn validate_integer_operator(op: &Operator<'_>) -> SolidResult<()> {
         | Operator::MemorySize { .. }
         | Operator::MemoryGrow { .. }
         | Operator::DataDrop { .. } => Ok(()),
+
+        Operator::MemoryFill { .. }
+        | Operator::MemoryCopy { .. }
+        | Operator::MemoryInit { .. }
+            if allow_bulk_memory =>
+        {
+            Ok(())
+        }
 
         // Integer constants, comparisons, arithmetic, bitwise, shifts, conversions & sign extensions
         Operator::I32Const { .. }
@@ -328,7 +347,7 @@ fn validate_const_expr(expr: &ConstExpr<'_>, context: &str) -> SolidResult<()> {
         let op = ops.read().map_err(|e| {
             SolidError::ChainValidation(format!("{context} init expr error: {e}"))
         })?;
-        validate_integer_operator(&op)?;
+        validate_integer_operator(&op, false)?;
     }
     Ok(())
 }
@@ -1060,7 +1079,7 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                         let op = ops.read().map_err(|e| {
                             SolidError::ChainValidation(format!("operator decode error: {e}"))
                         })?;
-                        validate_integer_operator(&op)?;
+                        validate_integer_operator(&op, config.allow_bulk_memory)?;
                     }
                 }
             }
