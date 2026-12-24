@@ -7,7 +7,8 @@
 use crate::error::{SolidError, SolidResult};
 use serde::{Deserialize, Serialize};
 use wasmparser::{
-    BlockType, ComponentDefinedType, ComponentFuncResult, ComponentType, ComponentTypeDeclaration,
+    BlockType, ComponentAlias, ComponentDefinedType, ComponentExternalKind, ComponentFuncResult,
+    ComponentInstance, ComponentOuterAliasKind, ComponentType, ComponentTypeDeclaration,
     ComponentTypeRef, ComponentValType, CompositeInnerType, ConstExpr, CoreType, DataKind,
     ElementItems, ElementKind, InstanceTypeDeclaration, MemoryType, ModuleTypeDeclaration,
     Operator, Parser, Payload, PrimitiveValType, RecGroup, TableInit, TableType, TypeRef, ValType,
@@ -19,6 +20,10 @@ pub const MAX_CHAIN_FUNCTIONS: usize = 4096;
 pub const MAX_CHAIN_LOCALS_PER_FUNC: u32 = 4096;
 /// Maximum nested core modules permitted in a chain-mode component (anti-compile-bomb).
 pub const MAX_CHAIN_CORE_MODULES: usize = 64;
+/// Maximum nested components permitted in a chain-mode component (anti-compile-bomb).
+pub const MAX_CHAIN_NESTED_COMPONENTS: usize = 16;
+/// Maximum core/component instances permitted in a chain-mode component (anti-instantiation-bomb).
+pub const MAX_CHAIN_INSTANCES: usize = 64;
 /// Maximum nesting depth when recursively validating component types.
 const MAX_COMPONENT_TYPE_DEPTH: usize = 64;
 
@@ -202,7 +207,7 @@ fn validate_integer_operator(op: &Operator<'_>) -> SolidResult<()> {
 
         Operator::TypedSelect { ty } => check_val_type(*ty, "typed select", true),
 
-        // Locals, globals, tables
+        // Locals, globals, tables (bulk table ops TableFill/TableCopy/TableInit rejected to prevent O(N) single-fuel DoS)
         Operator::LocalGet { .. }
         | Operator::LocalSet { .. }
         | Operator::LocalTee { .. }
@@ -212,15 +217,12 @@ fn validate_integer_operator(op: &Operator<'_>) -> SolidResult<()> {
         | Operator::TableSet { .. }
         | Operator::TableSize { .. }
         | Operator::TableGrow { .. }
-        | Operator::TableFill { .. }
-        | Operator::TableCopy { .. }
-        | Operator::TableInit { .. }
         | Operator::ElemDrop { .. }
         | Operator::RefNull { .. }
         | Operator::RefIsNull
         | Operator::RefFunc { .. } => Ok(()),
 
-        // Integer memory load/store & bulk memory
+        // Integer memory load/store (bulk memory ops MemoryFill/MemoryCopy/MemoryInit rejected to prevent O(N) single-fuel DoS)
         Operator::I32Load { .. }
         | Operator::I64Load { .. }
         | Operator::I32Load8S { .. }
@@ -242,10 +244,7 @@ fn validate_integer_operator(op: &Operator<'_>) -> SolidResult<()> {
         | Operator::I64Store32 { .. }
         | Operator::MemorySize { .. }
         | Operator::MemoryGrow { .. }
-        | Operator::MemoryInit { .. }
-        | Operator::DataDrop { .. }
-        | Operator::MemoryCopy { .. }
-        | Operator::MemoryFill { .. } => Ok(()),
+        | Operator::DataDrop { .. } => Ok(()),
 
         // Integer constants, comparisons, arithmetic, bitwise, shifts, conversions & sign extensions
         Operator::I32Const { .. }
@@ -642,6 +641,44 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
     let mut total_max_table_elems: u64 = 0;
     let mut total_functions: usize = 0;
     let mut nested_core_modules: usize = 0;
+    let mut nested_components: usize = 0;
+    let mut total_instances: usize = 0;
+
+    #[derive(Default, Clone, Copy)]
+    struct ResourceSummary {
+        init_mem: u64,
+        max_mem: u64,
+        init_table: u64,
+        max_table: u64,
+        instantiations: usize,
+    }
+    impl ResourceSummary {
+        fn add_from(&mut self, other: &ResourceSummary) {
+            self.init_mem = self.init_mem.saturating_add(other.init_mem);
+            self.max_mem = self.max_mem.saturating_add(other.max_mem);
+            self.init_table = self.init_table.saturating_add(other.init_table);
+            self.max_table = self.max_table.saturating_add(other.max_table);
+        }
+        fn without_instantiations(mut self) -> Self {
+            self.instantiations = 0;
+            self
+        }
+    }
+    #[derive(Default)]
+    struct ComponentScope {
+        /// Core module index space within this component (defined, imported, and aliased).
+        modules: Vec<ResourceSummary>,
+        /// Nested component index space within this component (defined, imported, and aliased).
+        components: Vec<ResourceSummary>,
+        /// Cumulative memory & table usage for a single instantiation of this component.
+        summary: ResourceSummary,
+    }
+    // Track per-core-module AND per-component memory/table budgets across nested component
+    // scopes so both `InstanceSection` and `ComponentInstanceSection` multipliers are
+    // accounted accurately and imports/aliases never drift indices.
+    let mut scope_stack: Vec<ComponentScope> = vec![ComponentScope::default()];
+    let mut in_core_module_depth: usize = 0;
+    let mut current_module_res: Option<ResourceSummary> = None;
 
     let mut account_memory = |init: u64, max: u64, context: &str| -> SolidResult<()> {
         total_initial_mem_bytes = total_initial_mem_bytes.saturating_add(init);
@@ -691,6 +728,171 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                         "nested core module count {nested_core_modules} exceeds maximum {MAX_CHAIN_CORE_MODULES}"
                     )));
                 }
+                in_core_module_depth += 1;
+                current_module_res = Some(ResourceSummary::default());
+            }
+            Payload::ComponentSection { .. } => {
+                nested_components += 1;
+                if nested_components > MAX_CHAIN_NESTED_COMPONENTS {
+                    return Err(SolidError::ChainValidation(format!(
+                        "nested component count {nested_components} exceeds maximum {MAX_CHAIN_NESTED_COMPONENTS}"
+                    )));
+                }
+                scope_stack.push(ComponentScope::default());
+            }
+            Payload::End(_) => {
+                if in_core_module_depth > 0 {
+                    in_core_module_depth -= 1;
+                    if let Some(res) = current_module_res.take() {
+                        if let Some(scope) = scope_stack.last_mut() {
+                            scope.summary.add_from(&res);
+                            scope.modules.push(res);
+                        }
+                    }
+                } else if scope_stack.len() > 1 {
+                    if let Some(finished) = scope_stack.pop() {
+                        let child_summary = finished.summary.without_instantiations();
+                        if let Some(parent) = scope_stack.last_mut() {
+                            parent.summary.add_from(&child_summary);
+                            parent.components.push(child_summary);
+                        }
+                    }
+                }
+            }
+            Payload::InstanceSection(reader) => {
+                for inst in reader {
+                    let inst = inst.map_err(|e| {
+                        SolidError::ChainValidation(format!("core instance section error: {e}"))
+                    })?;
+                    total_instances += 1;
+                    if total_instances > MAX_CHAIN_INSTANCES {
+                        return Err(SolidError::ChainValidation(format!(
+                            "total instance count {total_instances} exceeds maximum {MAX_CHAIN_INSTANCES}"
+                        )));
+                    }
+                    if let wasmparser::Instance::Instantiate { module_index, .. } = inst {
+                        if let Some(scope) = scope_stack.last_mut() {
+                            if let Some(mres) = scope.modules.get_mut(module_index as usize) {
+                                mres.instantiations += 1;
+                                // First instantiation is already accounted on module definition;
+                                // every additional instantiation multiplies memory and table usage!
+                                if mres.instantiations > 1 {
+                                    let dup = *mres;
+                                    account_memory(
+                                        dup.init_mem,
+                                        dup.max_mem,
+                                        "core instance multiplier",
+                                    )?;
+                                    account_table(
+                                        dup.init_table,
+                                        dup.max_table,
+                                        "core instance multiplier",
+                                    )?;
+                                    scope.summary.add_from(&dup);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Payload::ComponentInstanceSection(reader) => {
+                for inst in reader {
+                    let inst = inst.map_err(|e| {
+                        SolidError::ChainValidation(format!("component instance section error: {e}"))
+                    })?;
+                    total_instances += 1;
+                    if total_instances > MAX_CHAIN_INSTANCES {
+                        return Err(SolidError::ChainValidation(format!(
+                            "total instance count {total_instances} exceeds maximum {MAX_CHAIN_INSTANCES}"
+                        )));
+                    }
+                    if let ComponentInstance::Instantiate { component_index, .. } = inst {
+                        if let Some(scope) = scope_stack.last_mut() {
+                            if let Some(cres) = scope.components.get_mut(component_index as usize) {
+                                cres.instantiations += 1;
+                                // First instantiation is already accounted when parsing the nested
+                                // component; each additional instantiation multiplies its full
+                                // cumulative memory & table footprint!
+                                if cres.instantiations > 1 {
+                                    let dup = *cres;
+                                    account_memory(
+                                        dup.init_mem,
+                                        dup.max_mem,
+                                        "component instance multiplier",
+                                    )?;
+                                    account_table(
+                                        dup.init_table,
+                                        dup.max_table,
+                                        "component instance multiplier",
+                                    )?;
+                                    scope.summary.add_from(&dup);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Payload::ComponentAliasSection(reader) => {
+                for alias in reader {
+                    let alias = alias.map_err(|e| {
+                        SolidError::ChainValidation(format!("component alias section error: {e}"))
+                    })?;
+                    match alias {
+                        ComponentAlias::Outer {
+                            kind: ComponentOuterAliasKind::CoreModule,
+                            count,
+                            index,
+                        } => {
+                            let target_depth = scope_stack
+                                .len()
+                                .checked_sub(1 + count as usize)
+                                .unwrap_or(0);
+                            let res = scope_stack
+                                .get(target_depth)
+                                .and_then(|s| s.modules.get(index as usize).copied())
+                                .map(ResourceSummary::without_instantiations)
+                                .unwrap_or_default();
+                            if let Some(scope) = scope_stack.last_mut() {
+                                scope.modules.push(res);
+                            }
+                        }
+                        ComponentAlias::Outer {
+                            kind: ComponentOuterAliasKind::Component,
+                            count,
+                            index,
+                        } => {
+                            let target_depth = scope_stack
+                                .len()
+                                .checked_sub(1 + count as usize)
+                                .unwrap_or(0);
+                            let res = scope_stack
+                                .get(target_depth)
+                                .and_then(|s| s.components.get(index as usize).copied())
+                                .map(ResourceSummary::without_instantiations)
+                                .unwrap_or_default();
+                            if let Some(scope) = scope_stack.last_mut() {
+                                scope.components.push(res);
+                            }
+                        }
+                        ComponentAlias::InstanceExport {
+                            kind: ComponentExternalKind::Module,
+                            ..
+                        } => {
+                            if let Some(scope) = scope_stack.last_mut() {
+                                scope.modules.push(ResourceSummary::default());
+                            }
+                        }
+                        ComponentAlias::InstanceExport {
+                            kind: ComponentExternalKind::Component,
+                            ..
+                        } => {
+                            if let Some(scope) = scope_stack.last_mut() {
+                                scope.components.push(ResourceSummary::default());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             Payload::TagSection(_) => {
                 return Err(SolidError::ChainValidation(
@@ -729,10 +931,18 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                     match import.ty {
                         TypeRef::Memory(mem) => {
                             let (init, max) = validate_memory_type(&mem, config, "imported memory")?;
+                            if let Some(ref mut mres) = current_module_res {
+                                mres.init_mem = mres.init_mem.saturating_add(init);
+                                mres.max_mem = mres.max_mem.saturating_add(max);
+                            }
                             account_memory(init, max, "imported memory")?;
                         }
                         TypeRef::Table(table) => {
                             let (init, max) = validate_table_type(&table, config, "imported table")?;
+                            if let Some(ref mut mres) = current_module_res {
+                                mres.init_table = mres.init_table.saturating_add(init);
+                                mres.max_table = mres.max_table.saturating_add(max);
+                            }
                             account_table(init, max, "imported table")?;
                         }
                         TypeRef::Global(g) => {
@@ -763,6 +973,10 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                         SolidError::ChainValidation(format!("memory section error: {e}"))
                     })?;
                     let (init, max) = validate_memory_type(&mem, config, "memory section")?;
+                    if let Some(ref mut mres) = current_module_res {
+                        mres.init_mem = mres.init_mem.saturating_add(init);
+                        mres.max_mem = mres.max_mem.saturating_add(max);
+                    }
                     account_memory(init, max, "memory section")?;
                 }
             }
@@ -772,6 +986,10 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                         SolidError::ChainValidation(format!("table section error: {e}"))
                     })?;
                     let (init, max) = validate_table_type(&table.ty, config, "table section")?;
+                    if let Some(ref mut mres) = current_module_res {
+                        mres.init_table = mres.init_table.saturating_add(init);
+                        mres.max_table = mres.max_table.saturating_add(max);
+                    }
                     account_table(init, max, "table section")?;
                     if config.integer_only {
                         if let TableInit::Expr(ref expr) = table.init {
@@ -860,6 +1078,28 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                         SolidError::ChainValidation(format!("component import error: {e}"))
                     })?;
                     validate_component_type_ref(&imp.ty, config.integer_only)?;
+                    // Keep core module and component index spaces aligned with imported items.
+                    if let Some(scope) = scope_stack.last_mut() {
+                        match imp.ty {
+                            ComponentTypeRef::Module(_) => {
+                                scope.modules.push(ResourceSummary::default());
+                            }
+                            ComponentTypeRef::Component(_) => {
+                                scope.components.push(ResourceSummary::default());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Payload::ComponentExportSection(reader) => {
+                for exp in reader {
+                    let exp = exp.map_err(|e| {
+                        SolidError::ChainValidation(format!("component export error: {e}"))
+                    })?;
+                    if let Some(ty) = &exp.ty {
+                        validate_component_type_ref(ty, config.integer_only)?;
+                    }
                 }
             }
             _ => {}
@@ -1062,6 +1302,83 @@ mod tests {
         let wasm = wat::parse_str(&wat_src).unwrap();
         assert!(matches!(
             validate_chain_wasm(&wasm, &ChainConfig::default()),
+            Err(SolidError::ChainValidation(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_bulk_memory_and_instance_multiplier_and_float_export() {
+        // Bulk memory op `memory.fill` rejected
+        let bulk_mem = wat::parse_str(
+            r#"
+            (module
+              (memory 1 2)
+              (func (export "fill")
+                i32.const 0
+                i32.const 1
+                i32.const 64
+                memory.fill))
+            "#,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&bulk_mem, &ChainConfig::default()),
+            Err(SolidError::ChainValidation(_))
+        ));
+
+        // Core instance multiplier exceeding max_memory_bytes rejected
+        let mult_comp = wat::parse_str(
+            r#"
+            (component
+              (core module $m (memory 2 2))
+              (core instance $i1 (instantiate $m))
+              (core instance $i2 (instantiate $m))
+              (core instance $i3 (instantiate $m))
+            )
+            "#,
+        )
+        .unwrap();
+        let tight = ChainConfig::default().with_max_memory_bytes(4 * 65_536);
+        assert!(matches!(
+            validate_chain_wasm(&mult_comp, &tight),
+            Err(SolidError::ChainValidation(_))
+        ));
+
+        // Component instance multiplier exceeding max_memory_bytes rejected
+        let nested_comp_mult = wat::parse_str(
+            r#"
+            (component
+              (component $inner
+                (core module $m (memory 2 2))
+                (core instance $i (instantiate $m))
+              )
+              (instance $c1 (instantiate $inner))
+              (instance $c2 (instantiate $inner))
+              (instance $c3 (instantiate $inner))
+            )
+            "#,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&nested_comp_mult, &tight),
+            Err(SolidError::ChainValidation(_))
+        ));
+
+        // Core module index alignment when a core module is imported before a defined module
+        let imported_core_mod = wat::parse_str(
+            r#"
+            (component
+              (import "ext" (core module $ext))
+              (core module $local (memory 2 2))
+              (core instance $i1 (instantiate $local))
+              (core instance $i2 (instantiate $local))
+              (core instance $i3 (instantiate $local))
+            )
+            "#,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&imported_core_mod, &tight),
             Err(SolidError::ChainValidation(_))
         ));
     }

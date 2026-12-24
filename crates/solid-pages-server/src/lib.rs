@@ -80,14 +80,28 @@ impl wasi::exports::http::incoming_handler::Guest for PagesServer {
             return;
         }
 
-        // Never serve dotfiles (e.g. `/.categories.yml`, `/.tags.yml`, `/.authors.yml`, `/.env`, `/.git/...`).
-        if path.split('/').any(|seg| seg.starts_with('.')) {
+        // Never serve dotfiles (e.g. `/.categories.yml`, `/.tags.yml`, `/.authors.yml`, `/.env`, `/.git/...`),
+        // except the RFC 8615 top-level `/.well-known/` directory (whose inner segments still cannot be dotfiles).
+        if path.split('/').enumerate().any(|(idx, seg)| {
+            seg.starts_with('.') && !(idx == 1 && seg == ".well-known")
+        }) {
             send_not_found(response_out);
             return;
         }
 
-        // Built-in `/login` and `/logout` endpoints (powers `[login]` button & admin bar).
+        // Built-in `/login` and `/logout` endpoints.
+        // Passwordless `/login` is strictly gated behind `PAGES_DEV_LOGIN=1` + `PAGES_AUTH_SECRET`.
         if path == "/login" {
+            if !is_dev_login_enabled() {
+                send_response(
+                    response_out,
+                    403,
+                    "text/plain; charset=utf-8",
+                    b"403 Forbidden: passwordless /login requires PAGES_DEV_LOGIN=1 and PAGES_AUTH_SECRET",
+                    &[],
+                );
+                return;
+            }
             match method {
                 Method::Post => {
                     let body = read_request_body(request);
@@ -149,8 +163,17 @@ impl wasi::exports::http::incoming_handler::Guest for PagesServer {
                 return;
             };
             let target_route = query_param(query, "path").unwrap_or_else(|| "/".to_string());
-            let clean_dir = target_route.trim_matches('/');
-            let (source_rel, md_text) = match load_page_markdown(clean_dir) {
+            let Some(clean_dir) = validate_api_route_path(&target_route) else {
+                send_response(
+                    response_out,
+                    400,
+                    "application/json; charset=utf-8",
+                    br#"{"error":"invalid page path"}"#,
+                    &[],
+                );
+                return;
+            };
+            let (source_rel, md_text) = match load_page_markdown(&clean_dir) {
                 Some(pair) => pair,
                 None => {
                     // Allow authoring a new custom header `.md` on category, tag, or author routes!
@@ -353,15 +376,69 @@ impl wasi::exports::http::incoming_handler::Guest for PagesServer {
             }
         }
 
+        // 2d. Canonical clean URLs: strip `.html` extension via 308 Permanent Redirect
+        //     (`/index.html` -> `/`, `/dir/index.html` -> `/dir/`, `/page.html` -> `/page/`).
+        if trimmed == "index.html" {
+            let loc = if query.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/?{query}")
+            };
+            send_redirect_with_headers(response_out, 308, &loc, &[]);
+            return;
+        }
+        if let Some(dir) = trimmed.strip_suffix("/index.html") {
+            let md = load_page_markdown(dir);
+            if let Some((_, ref md_text)) = md {
+                let (fm, _) = parse_frontmatter(md_text);
+                if fm.draft && auth_user.is_none() {
+                    send_not_found(response_out);
+                    return;
+                }
+            }
+            let has_page = md.is_some()
+                || fs::metadata(format!("/public/{dir}/index.html"))
+                    .map(|m| m.is_file())
+                    .unwrap_or(false)
+                || open_vfs_file(trimmed).is_some();
+            if has_page {
+                let loc = if query.is_empty() {
+                    format!("/{dir}/")
+                } else {
+                    format!("/{dir}/?{query}")
+                };
+                send_redirect_with_headers(response_out, 308, &loc, &[]);
+                return;
+            }
+        }
+        if let Some(stem) = trimmed.strip_suffix(".html") {
+            if !stem.is_empty() && trimmed != "404.html" {
+                if let Some((_, md_text)) = load_page_markdown(stem) {
+                    let (fm, _) = parse_frontmatter(&md_text);
+                    if fm.draft && auth_user.is_none() {
+                        send_not_found(response_out);
+                        return;
+                    }
+                }
+                if open_vfs_file(trimmed).is_some() {
+                    let loc = if query.is_empty() {
+                        format!("/{stem}/")
+                    } else {
+                        format!("/{stem}/?{query}")
+                    };
+                    send_redirect_with_headers(response_out, 308, &loc, &[]);
+                    return;
+                }
+            }
+        }
+
         // 3. Markdown page routes (`/` or `/folder/` or `/folder2/`):
         //    Check frontmatter (`draft:`, `groups:`), prefer writable `/content` override if edited,
         //    and inject the WordPress-style admin bar when a user is logged in!
-        let maybe_page_dir: Option<&str> = if trimmed.is_empty() || trimmed == "index.html" {
+        let maybe_page_dir: Option<&str> = if trimmed.is_empty() {
             Some("")
         } else if trimmed.ends_with('/') {
             Some(trimmed.trim_end_matches('/'))
-        } else if trimmed.ends_with("/index.html") {
-            Some(trimmed.trim_end_matches("/index.html"))
         } else {
             None
         };
@@ -417,11 +494,15 @@ impl wasi::exports::http::incoming_handler::Guest for PagesServer {
             }
         }
 
-        // 5. Clean folder redirect `/folder` -> `/folder/` when page exists
+        // 5. Clean folder redirect `/folder` -> `/folder/` when page or `<folder>.html` exists
         if !trimmed.is_empty() && !trimmed.ends_with('/') {
             let as_dir_html = format!("/public/{trimmed}/index.html");
+            let as_flat_html = format!("{trimmed}.html");
             let has_override = load_page_markdown(trimmed).is_some();
-            if has_override || fs::metadata(&as_dir_html).is_ok() {
+            if has_override
+                || fs::metadata(&as_dir_html).map(|m| m.is_file()).unwrap_or(false)
+                || open_vfs_file(&as_flat_html).is_some()
+            {
                 // Don't leak draft existence via redirect for unauthenticated users!
                 if let Some((_, md_text)) = load_page_markdown(trimmed) {
                     let (fm, _) = parse_frontmatter(&md_text);
@@ -430,7 +511,11 @@ impl wasi::exports::http::incoming_handler::Guest for PagesServer {
                         return;
                     }
                 }
-                let loc = format!("/{trimmed}/");
+                let loc = if query.is_empty() {
+                    format!("/{trimmed}/")
+                } else {
+                    format!("/{trimmed}/?{query}")
+                };
                 send_redirect_with_headers(response_out, 308, &loc, &[]);
                 return;
             }
@@ -495,13 +580,15 @@ fn resolve_markdown_page(page_dir: &str, auth_user: Option<&AuthUser>) -> PageRe
         return PageResult::Ok(html_str.into_bytes());
     }
 
-    // Fallback: static pre-rendered HTML without source `.md`
-    let html_path = if page_dir.is_empty() {
-        "/public/index.html".to_string()
+    // Fallback: static pre-rendered HTML without source `.md` (either `<dir>/index.html` or `<dir>.html`)
+    let static_html = if page_dir.is_empty() {
+        fs::read_to_string("/public/index.html").ok()
     } else {
-        format!("/public/{page_dir}/index.html")
+        fs::read_to_string(format!("/public/{page_dir}/index.html"))
+            .ok()
+            .or_else(|| read_vfs_text(&format!("{page_dir}.html")))
     };
-    if let Ok(mut html_str) = fs::read_to_string(&html_path) {
+    if let Some(mut html_str) = static_html {
         if let Some(user) = auth_user {
             html_str = inject_admin_bar(
                 &html_str,
@@ -676,8 +763,37 @@ fn is_storage_writable() -> bool {
     false
 }
 
+/// Strict relative-path validator rejecting `..`, `.`, leading `/`, `\`, `\0`, empty segments,
+/// and any dot-prefixed segment.
+fn validate_strict_rel_path(rel: &str) -> Result<(), &'static str> {
+    if rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
+        return Err("invalid relative path");
+    }
+    if rel.is_empty() {
+        return Ok(());
+    }
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.') {
+            return Err("invalid path segment");
+        }
+    }
+    Ok(())
+}
+
+/// Normalizes an API route path (e.g. `"/"` or `"/folder2/"` or `"folder2"`) by stripping at most
+/// one leading `/` and one trailing `/`, then validates the resulting relative path strictly.
+fn validate_api_route_path(raw: &str) -> Option<String> {
+    if raw.contains('\\') || raw.contains('\0') || raw.contains("..") {
+        return None;
+    }
+    let trimmed = raw.strip_prefix('/').unwrap_or(raw);
+    let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    validate_strict_rel_path(trimmed).ok()?;
+    Some(trimmed.to_string())
+}
+
 fn write_markdown_to_writable_vfs(rel_path: &str, content: &str) -> Result<String, String> {
-    if rel_path.contains("..") || rel_path.contains('\0') || rel_path.contains('\\') || rel_path.starts_with('/') {
+    if rel_path.is_empty() || validate_strict_rel_path(rel_path).is_err() {
         return Err("invalid relative markdown path".to_string());
     }
     let mut last_err = String::new();
@@ -699,6 +815,16 @@ fn write_markdown_to_writable_vfs(rel_path: &str, content: &str) -> Result<Strin
 fn handle_save_page(body: &[u8], user: &AuthUser, response_out: ResponseOutparam) {
     let body_str = String::from_utf8_lossy(body);
     let path_val = extract_json_string(&body_str, "path").unwrap_or_else(|| "/".to_string());
+    let Some(clean_dir) = validate_api_route_path(&path_val) else {
+        send_response(
+            response_out,
+            400,
+            "application/json; charset=utf-8",
+            br#"{"error":"invalid page path"}"#,
+            &[],
+        );
+        return;
+    };
     let Some(markdown) = extract_json_string(&body_str, "markdown") else {
         send_response(
             response_out,
@@ -710,8 +836,7 @@ fn handle_save_page(body: &[u8], user: &AuthUser, response_out: ResponseOutparam
         return;
     };
 
-    let clean_dir = path_val.trim_matches('/');
-    let source_rel = load_page_markdown(clean_dir)
+    let source_rel = load_page_markdown(&clean_dir)
         .map(|(rel, _)| rel)
         .unwrap_or_else(|| {
             if clean_dir.is_empty() {
@@ -732,7 +857,7 @@ fn handle_save_page(body: &[u8], user: &AuthUser, response_out: ResponseOutparam
         });
 
     // Verify existing page permissions before allowing overwrite
-    if let Some((_, existing)) = load_page_markdown(clean_dir) {
+    if let Some((_, existing)) = load_page_markdown(&clean_dir) {
         let (fm, _) = parse_frontmatter(&existing);
         if !can_view_page(&fm, Some(user)) {
             send_response(
@@ -2142,11 +2267,19 @@ fn resolve_import_rel_path(base_dir: &str, raw_target: &str) -> Option<String> {
     Some(stack.join("/"))
 }
 
+/// Maximum total expanded bytes produced across `[import ...]` directives for a single page (2 MiB).
+const MAX_IMPORT_EXPANDED_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum total `[import ...]` directive expansions performed for a single page.
+const MAX_IMPORT_EXPAND_COUNT: usize = 256;
+
 /// Expands `[import <path>]` directives in Markdown at the current position, skipping
-/// fenced code blocks and inline code spans, with recursion depth limit and cycle detection.
+/// fenced code blocks and inline code spans, with recursion depth limit, cycle detection,
+/// and cumulative output byte / expansion count caps (anti-DAG-bomb).
 fn expand_vfs_imports(md: &str, base_dir: &str) -> String {
     let mut visited = HashSet::new();
-    expand_vfs_imports_inner(md, base_dir, &mut visited, 0)
+    let mut expansions = 0usize;
+    let mut total_bytes = md.len();
+    expand_vfs_imports_inner(md, base_dir, &mut visited, 0, &mut expansions, &mut total_bytes)
 }
 
 fn expand_vfs_imports_inner(
@@ -2154,11 +2287,17 @@ fn expand_vfs_imports_inner(
     base_dir: &str,
     visited: &mut HashSet<String>,
     depth: usize,
+    expansions: &mut usize,
+    total_bytes: &mut usize,
 ) -> String {
-    if depth >= 16 || !md.contains("[import ") {
+    if depth >= 16
+        || *expansions >= MAX_IMPORT_EXPAND_COUNT
+        || *total_bytes >= MAX_IMPORT_EXPANDED_BYTES
+        || !md.contains("[import ")
+    {
         return md.to_string();
     }
-    let mut out = String::with_capacity(md.len());
+    let mut out = String::with_capacity(md.len().min(MAX_IMPORT_EXPANDED_BYTES));
     let mut in_fence: Option<char> = None;
 
     for line in md.split_inclusive('\n') {
@@ -2199,30 +2338,47 @@ fn expand_vfs_imports_inner(
                 i += 1;
                 continue;
             }
-            if !in_inline_code && line[i..].starts_with("[import ") {
+            if !in_inline_code
+                && *expansions < MAX_IMPORT_EXPAND_COUNT
+                && *total_bytes < MAX_IMPORT_EXPANDED_BYTES
+                && line[i..].starts_with("[import ")
+            {
                 if let Some(close_rel) = line[i + 8..].find(']') {
                     let target_raw = &line[i + 8..i + 8 + close_rel];
                     if !target_raw.contains('\n') && !target_raw.contains('[') {
                         if let Some(resolved) = resolve_import_rel_path(base_dir, target_raw) {
                             if !visited.contains(&resolved) {
                                 if let Some(imported_raw) = read_vfs_text(&resolved) {
-                                    visited.insert(resolved.clone());
                                     let imported_body = if resolved.ends_with(".md") {
                                         parse_frontmatter(&imported_raw).1
                                     } else {
                                         imported_raw.as_str()
                                     };
-                                    let child_dir = parent_dir_of(&resolved);
-                                    let expanded = expand_vfs_imports_inner(
-                                        imported_body,
-                                        child_dir,
-                                        visited,
-                                        depth + 1,
-                                    );
-                                    visited.remove(&resolved);
-                                    out.push_str(expanded.trim_end_matches('\n'));
-                                    i += 8 + close_rel + 1;
-                                    continue;
+                                    if total_bytes.saturating_add(imported_body.len())
+                                        <= MAX_IMPORT_EXPANDED_BYTES
+                                    {
+                                        *expansions += 1;
+                                        *total_bytes = total_bytes.saturating_add(imported_body.len());
+                                        visited.insert(resolved.clone());
+                                        let child_dir = parent_dir_of(&resolved);
+                                        let expanded = expand_vfs_imports_inner(
+                                            imported_body,
+                                            child_dir,
+                                            visited,
+                                            depth + 1,
+                                            expansions,
+                                            total_bytes,
+                                        );
+                                        visited.remove(&resolved);
+                                        let trimmed_exp = expanded.trim_end_matches('\n');
+                                        if out.len().saturating_add(trimmed_exp.len())
+                                            <= MAX_IMPORT_EXPANDED_BYTES
+                                        {
+                                            out.push_str(trimmed_exp);
+                                            i += 8 + close_rel + 1;
+                                            continue;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2677,7 +2833,165 @@ fn render_login_page(next: &str, existing: Option<&AuthUser>) -> String {
     )
 }
 
+fn pages_auth_secret() -> Option<String> {
+    std::env::var("PAGES_AUTH_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn is_dev_login_enabled() -> bool {
+    let dev_flag = std::env::var("PAGES_DEV_LOGIN")
+        .ok()
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
+    dev_flag && pages_auth_secret().is_some()
+}
+
+fn trust_proxy_headers_enabled() -> bool {
+    std::env::var("PAGES_TRUST_PROXY_HEADERS")
+        .ok()
+        .map(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn sha256_bytes(msg: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (msg.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(msg.len() + 72);
+    padded.extend_from_slice(msg);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn hmac_sha256_hex(secret: &[u8], msg: &[u8]) -> String {
+    let mut key_block = [0u8; 64];
+    if secret.len() > 64 {
+        let h = sha256_bytes(secret);
+        key_block[..32].copy_from_slice(&h);
+    } else {
+        key_block[..secret.len()].copy_from_slice(secret);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(msg);
+    let inner_hash = sha256_bytes(&inner);
+
+    let mut outer = [0u8; 96];
+    outer[..64].copy_from_slice(&opad);
+    outer[64..].copy_from_slice(&inner_hash);
+    let tag = sha256_bytes(&outer);
+
+    let mut hex = String::with_capacity(64);
+    for b in tag {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
 fn handle_login_post(body: &[u8], response_out: ResponseOutparam) {
+    let Some(secret) = pages_auth_secret() else {
+        send_response(
+            response_out,
+            403,
+            "text/plain; charset=utf-8",
+            b"403 Forbidden: PAGES_AUTH_SECRET not configured",
+            &[],
+        );
+        return;
+    };
     let form = String::from_utf8_lossy(body);
     let mut username = String::new();
     let mut groups = String::new();
@@ -2688,7 +3002,15 @@ fn handle_login_post(body: &[u8], response_out: ResponseOutparam) {
             match k {
                 "username" => username = dec.trim().to_string(),
                 "groups" => groups = dec.trim().to_string(),
-                "next" if dec.starts_with('/') && !dec.starts_with("//") => next = dec,
+                "next"
+                    if dec.starts_with('/')
+                        && !dec.starts_with("//")
+                        && !dec.starts_with("/\\")
+                        && !dec.contains('\r')
+                        && !dec.contains('\n') =>
+                {
+                    next = dec
+                }
                 _ => {}
             }
         }
@@ -2711,17 +3033,22 @@ fn handle_login_post(body: &[u8], response_out: ResponseOutparam) {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(",");
+    let sig_input = format!("session:{clean_user}|{clean_groups}");
+    let mac = hmac_sha256_hex(secret.as_bytes(), sig_input.as_bytes());
     let cookie = format!(
-        "pages_session={clean_user}|{clean_groups}; Path=/; HttpOnly; SameSite=Lax"
+        "pages_session={clean_user}|{clean_groups}|{mac}; Path=/; HttpOnly; SameSite=Lax"
     );
     send_redirect_with_headers(response_out, 302, &next, &[("set-cookie", &cookie)]);
 }
 
 fn extract_auth_user(headers: &[(String, String)]) -> Option<AuthUser> {
-    // 1. Reverse-proxy / Grexie Pages Auth headers (`x-pages-user`, `x-pages-groups`)
+    // Fail closed to anonymous read-only whenever PAGES_AUTH_SECRET is not configured!
+    let secret = pages_auth_secret()?;
+
     let mut hdr_user: Option<String> = None;
     let mut hdr_groups: Vec<String> = Vec::new();
-    let mut cookie_header: Option<&str> = None;
+    let mut proxy_sig: Option<String> = None;
+    let mut cookie_headers: Vec<&str> = Vec::new();
 
     for (k, v) in headers {
         if k == "x-pages-user" || k == "x-forwarded-user" {
@@ -2736,31 +3063,59 @@ fn extract_auth_user(headers: &[(String, String)]) -> Option<AuthUser> {
                     hdr_groups.push(g.to_string());
                 }
             }
+        } else if k == "x-pages-auth-sig" || k == "x-pages-proxy-sig" {
+            let s = v.trim();
+            if !s.is_empty() {
+                proxy_sig = Some(s.to_ascii_lowercase());
+            }
         } else if k == "cookie" {
-            cookie_header = Some(v.as_str());
+            cookie_headers.push(v.as_str());
         }
     }
-    if let Some(username) = hdr_user {
-        return Some(AuthUser {
-            username,
-            groups: hdr_groups,
-        });
+
+    // 1. Reverse-proxy headers: ONLY accepted when PAGES_TRUST_PROXY_HEADERS is explicitly enabled
+    //    AND accompanied by a valid constant-time HMAC-SHA256 signature under PAGES_AUTH_SECRET!
+    if trust_proxy_headers_enabled() {
+        if let (Some(username), Some(sig_hex)) = (hdr_user, proxy_sig) {
+            if !username.contains('|') && hdr_groups.iter().all(|g| !g.contains('|')) {
+                let groups_joined = hdr_groups.join(",");
+                let msg = format!("proxy:{username}|{groups_joined}");
+                let expected = hmac_sha256_hex(secret.as_bytes(), msg.as_bytes());
+                if ct_eq_bytes(sig_hex.as_bytes(), expected.as_bytes()) {
+                    return Some(AuthUser {
+                        username,
+                        groups: hdr_groups,
+                    });
+                }
+            }
+        }
     }
 
-    // 2. `pages_session=<user>|<g1>,<g2>` cookie
-    if let Some(cookies) = cookie_header {
-        for part in cookies.split(';') {
+    // 2. Signed `pages_session=<user>|<g1>,<g2>|<hmac_hex>` cookie verified under PAGES_AUTH_SECRET.
+    if !cookie_headers.is_empty() {
+        let joined_cookies = cookie_headers.join("; ");
+        for part in joined_cookies.split(';') {
             let trimmed = part.trim();
             if let Some(val) = trimmed.strip_prefix("pages_session=") {
                 let val = val.trim();
                 if val.is_empty() {
                     continue;
                 }
-                let (user, grp_str) = match val.split_once('|') {
-                    Some((u, g)) => (u.trim(), g.trim()),
-                    None => (val, ""),
+                let mut segs = val.splitn(3, '|');
+                let (Some(user), Some(grp_str), Some(mac_hex)) =
+                    (segs.next(), segs.next(), segs.next())
+                else {
+                    continue;
                 };
-                if !user.is_empty() {
+                let user = user.trim();
+                let grp_str = grp_str.trim();
+                let mac_hex = mac_hex.trim().to_ascii_lowercase();
+                if user.is_empty() || mac_hex.len() != 64 {
+                    continue;
+                }
+                let msg = format!("session:{user}|{grp_str}");
+                let expected = hmac_sha256_hex(secret.as_bytes(), msg.as_bytes());
+                if ct_eq_bytes(mac_hex.as_bytes(), expected.as_bytes()) {
                     let groups = grp_str
                         .split(',')
                         .map(|s| s.trim().to_string())
@@ -3068,6 +3423,18 @@ fn send_file_response(
         &[len.to_string().into_bytes()],
     );
     let _ = headers.set(&"x-powered-by".to_string(), &[b"grexie-pages/solid".to_vec()]);
+    let _ = headers.set(&"x-content-type-options".to_string(), &[b"nosniff".to_vec()]);
+    if content_type.starts_with("image/svg+xml")
+        || content_type.starts_with("text/html")
+        || content_type.starts_with("application/xml")
+        || content_type.starts_with("text/xml")
+        || content_type.contains("+xml")
+    {
+        let _ = headers.set(
+            &"content-security-policy".to_string(),
+            &[b"sandbox".to_vec()],
+        );
+    }
     for (k, v) in extra {
         let _ = headers.set(&(*k).to_string(), &[v.as_bytes().to_vec()]);
     }
@@ -3107,6 +3474,7 @@ fn send_redirect_with_headers(
     let _ = headers.set(&"location".to_string(), &[location.as_bytes().to_vec()]);
     let _ = headers.set(&"content-length".to_string(), &[b"0".to_vec()]);
     let _ = headers.set(&"x-powered-by".to_string(), &[b"grexie-pages/solid".to_vec()]);
+    let _ = headers.set(&"x-content-type-options".to_string(), &[b"nosniff".to_vec()]);
     for (k, v) in extra {
         let _ = headers.set(&(*k).to_string(), &[v.as_bytes().to_vec()]);
     }
@@ -3134,6 +3502,7 @@ fn send_response(
         &[body.len().to_string().into_bytes()],
     );
     let _ = headers.set(&"x-powered-by".to_string(), &[b"grexie-pages/solid".to_vec()]);
+    let _ = headers.set(&"x-content-type-options".to_string(), &[b"nosniff".to_vec()]);
     if content_type.starts_with("text/html") {
         let _ = headers.set(
             &"content-security-policy".to_string(),

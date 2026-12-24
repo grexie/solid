@@ -71,6 +71,50 @@ struct LangFlags {
     #[arg(long)]
     ruby: bool,
 
+    /// Compile/run a Solid-focused Fortran 90+ project or file (fpm.toml / *.f90).
+    #[arg(long, visible_alias = "f90")]
+    fortran: bool,
+
+    /// Compile/run a Solid-focused Haskell project or file (*.cabal / package.yaml / *.hs).
+    #[arg(long, visible_alias = "hs")]
+    haskell: bool,
+
+    /// Compile/run a Solid-focused APL ("A Programming Language") script or project (*.apl / *.aplf).
+    #[arg(long)]
+    apl: bool,
+
+    /// Compile/run a Solid-focused COBOL program or copybook (*.cob / *.cbl).
+    #[arg(long, visible_alias = "cob")]
+    cobol: bool,
+
+    /// Compile/run a Solid-focused Kotlin project or file (*.kt / build.gradle.kts).
+    #[arg(long, visible_alias = "kt")]
+    kotlin: bool,
+
+    /// Compile/run a Solid-focused Zig project or file (*.zig / build.zig).
+    #[arg(long)]
+    zig: bool,
+
+    /// Compile/run a Solid-focused Erlang module or escript (*.erl / rebar.config).
+    #[arg(long, visible_alias = "erl")]
+    erlang: bool,
+
+    /// Compile/run a Solid-focused Lua script or module (*.lua).
+    #[arg(long)]
+    lua: bool,
+
+    /// Compile/run a Solid-focused Pascal program (*.pas / *.pp).
+    #[arg(long, visible_alias = "pas")]
+    pascal: bool,
+
+    /// Compile/run a Solid-focused Ada program (*.adb / *.ads).
+    #[arg(long)]
+    ada: bool,
+
+    /// Compile/run a Solid-focused Prolog logic program (*.pl / *.pro).
+    #[arg(long, visible_alias = "pro")]
+    prolog: bool,
+
     /// Compile/serve a Grexie Pages Markdown site (https://pages.grexie.com: GFM, cascading CSS, header/sidebar/footer, social embeds, [login]).
     #[arg(long)]
     pages: bool,
@@ -100,6 +144,28 @@ impl LangFlags {
             Some(Language::VisualBasic)
         } else if self.ruby {
             Some(Language::Ruby)
+        } else if self.fortran {
+            Some(Language::Fortran)
+        } else if self.haskell {
+            Some(Language::Haskell)
+        } else if self.apl {
+            Some(Language::Apl)
+        } else if self.cobol {
+            Some(Language::Cobol)
+        } else if self.kotlin {
+            Some(Language::Kotlin)
+        } else if self.zig {
+            Some(Language::Zig)
+        } else if self.erlang {
+            Some(Language::Erlang)
+        } else if self.lua {
+            Some(Language::Lua)
+        } else if self.pascal {
+            Some(Language::Pascal)
+        } else if self.ada {
+            Some(Language::Ada)
+        } else if self.prolog {
+            Some(Language::Prolog)
         } else {
             None
         }
@@ -172,7 +238,7 @@ enum Commands {
         args: Vec<String>,
     },
 
-    /// Compile a .wat, .wasm, solid.toml, or source language project (--typescript, --rust, --go, --c, --cpp, --swift, --java, --python, --cs, --vb, --ruby) into a compact .solid artifact.
+    /// Compile a .wat, .wasm, solid.toml, or source language project (--typescript, --rust, --go, --c, --cpp, --swift, --java, --python, --cs, --vb, --ruby, --fortran, --haskell, --apl) into a compact .solid artifact.
     Build {
         /// Input .wat, .wasm, solid.toml, or source project directory/file.
         input: PathBuf,
@@ -226,6 +292,10 @@ enum Commands {
         /// Optional prebuilt solid runtime stub binary (defaults to current executable).
         #[arg(long)]
         stub: Option<PathBuf>,
+
+        /// Target platform for packaged output (e.g. linux/arm64, linux/amd64, darwin/arm64, darwin/amd64, windows/amd64, windows/arm64, wasm).
+        #[arg(long)]
+        platform: Option<String>,
 
         /// Optional 32-byte hex Ed25519 signing seed to sign the embedded archive.
         #[arg(long)]
@@ -457,8 +527,9 @@ async fn main() -> Result<()> {
             output,
             bundle,
             stub,
+            platform,
             sign_key,
-        } => cmd_pkg(manifest, output, bundle, stub, sign_key),
+        } => cmd_pkg(plugin_host, manifest, output, bundle, stub, platform, sign_key).await,
         Commands::Bundle {
             entry,
             modules,
@@ -683,21 +754,26 @@ async fn cmd_run(
             }
         }
         for rel in &mod_names {
-            let full = base_dir.join(rel);
+            let full = solid_pkg::resolve_confined_path(base_dir, rel)?;
             modules.insert(rel.clone(), std::fs::read(&full)?);
         }
         let mut mounts = Vec::new();
         for m in &manifest.embed.mounts {
-            let src = base_dir.join(&m.source);
+            let src = solid_pkg::resolve_confined_path(base_dir, &m.source)?;
+            let meta = std::fs::symlink_metadata(&src)
+                .with_context(|| format!("mount source '{}' does not exist", src.display()))?;
+            if meta.file_type().is_symlink() {
+                bail!("symlinks are forbidden in manifest mounts: '{}'", src.display());
+            }
             let mut files = std::collections::BTreeMap::new();
-            if src.is_dir() {
+            if meta.is_dir() {
                 collect_dir_for_run(&src, &src, &mut files)?;
                 mounts.push(solid_pkg::PackedMount {
                     target: m.target.clone(),
                     readonly: m.readonly,
                     files,
                 });
-            } else if src.is_file() {
+            } else if meta.is_file() {
                 let data = std::fs::read(&src)?;
                 let trimmed = m.target.trim_end_matches('/');
                 let (dir, fname) = match trimmed.rfind('/') {
@@ -1445,9 +1521,13 @@ fn collect_dir_for_run(
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            bail!("symlinks are forbidden in embedded mounts: '{}'", path.display());
+        }
+        if meta.is_dir() {
             collect_dir_for_run(root, &path, out)?;
-        } else if path.is_file() {
+        } else if meta.is_file() {
             let rel = path
                 .strip_prefix(root)?
                 .to_string_lossy()
@@ -1647,6 +1727,17 @@ async fn cmd_build(
                         .to_string(),
                 )
             }
+            None if kind == "platform-assembler" => {
+                let plat = plugin_lang.as_deref().unwrap_or("native");
+                (
+                    vec![format!("--platform {plat}")],
+                    vec!["solid".to_string(), "wasm".to_string()],
+                    vec!["solid.toml".to_string()],
+                    format!(
+                        "Zero-LLVM native machine-code compiler & executable assembler for {plat} (solid-opt/v1 -> solid-isel-regalloc/v1 -> solid-link/v1)"
+                    ),
+                )
+            }
             None => (vec![], vec![], vec![], format!("Solid {kind} plugin")),
         };
         artifact = artifact.with_plugin_metadata(
@@ -1680,11 +1771,249 @@ async fn cmd_build(
     Ok(())
 }
 
-fn cmd_pkg(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetPlatform {
+    DarwinArm64,
+    DarwinAmd64,
+    LinuxArm64,
+    LinuxAmd64,
+    WindowsAmd64,
+    WindowsArm64,
+    Wasm,
+}
+
+impl TargetPlatform {
+    fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "darwin/arm64" | "darwin-arm64" | "macos/arm64" | "macos-arm64"
+            | "aarch64-apple-darwin" => Ok(Self::DarwinArm64),
+            "darwin/amd64" | "darwin-amd64" | "darwin/x86_64" | "macos/amd64"
+            | "macos-amd64" | "macos/x86_64" | "x86_64-apple-darwin" => Ok(Self::DarwinAmd64),
+            "linux/arm64" | "linux-arm64" | "linux/aarch64" | "aarch64-unknown-linux-gnu"
+            | "aarch64-unknown-linux-musl" => Ok(Self::LinuxArm64),
+            "linux/amd64" | "linux-amd64" | "linux/x86_64" | "x86_64-unknown-linux-gnu"
+            | "x86_64-unknown-linux-musl" => Ok(Self::LinuxAmd64),
+            "windows/amd64" | "windows-amd64" | "windows/x86_64" | "win/amd64" | "win-amd64"
+            | "x86_64-pc-windows-msvc" | "x86_64-pc-windows-gnu" => Ok(Self::WindowsAmd64),
+            "windows/arm64" | "windows-arm64" | "win/arm64" | "win-arm64"
+            | "aarch64-pc-windows-msvc" => Ok(Self::WindowsArm64),
+            "wasm" | "wasm32" | "wasip2" | "wasm/wasip2" | "wasm32/wasip2" | "wasm32-wasip2"
+            | "browser" | "portable" => Ok(Self::Wasm),
+            other => bail!(
+                "unsupported platform '{other}'; supported platforms: \
+                 darwin/arm64, darwin/amd64, linux/arm64, linux/amd64, \
+                 windows/amd64, windows/arm64, wasm"
+            ),
+        }
+    }
+
+    fn host() -> Option<Self> {
+        match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("macos", "aarch64") => Some(Self::DarwinArm64),
+            ("macos", "x86_64") => Some(Self::DarwinAmd64),
+            ("linux", "aarch64") => Some(Self::LinuxArm64),
+            ("linux", "x86_64") => Some(Self::LinuxAmd64),
+            ("windows", "x86_64") => Some(Self::WindowsAmd64),
+            ("windows", "aarch64") => Some(Self::WindowsArm64),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::DarwinArm64 => "darwin/arm64",
+            Self::DarwinAmd64 => "darwin/amd64",
+            Self::LinuxArm64 => "linux/arm64",
+            Self::LinuxAmd64 => "linux/amd64",
+            Self::WindowsAmd64 => "windows/amd64",
+            Self::WindowsArm64 => "windows/arm64",
+            Self::Wasm => "wasm32/wasip2",
+        }
+    }
+
+    fn slug(self) -> &'static str {
+        match self {
+            Self::DarwinArm64 => "darwin-arm64",
+            Self::DarwinAmd64 => "darwin-amd64",
+            Self::LinuxArm64 => "linux-arm64",
+            Self::LinuxAmd64 => "linux-amd64",
+            Self::WindowsAmd64 => "windows-amd64",
+            Self::WindowsArm64 => "windows-arm64",
+            Self::Wasm => "wasm32-wasip2",
+        }
+    }
+
+    fn is_windows(self) -> bool {
+        matches!(self, Self::WindowsAmd64 | Self::WindowsArm64)
+    }
+
+    fn verify_binary_magic(self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() < 4 {
+            bail!("runtime stub for {} is truncated", self.label());
+        }
+        let ok = match self {
+            Self::LinuxArm64 | Self::LinuxAmd64 => &bytes[..4] == b"\x7fELF",
+            Self::DarwinArm64 | Self::DarwinAmd64 => {
+                matches!(
+                    &bytes[..4],
+                    [0xCF, 0xFA, 0xED, 0xFE]
+                        | [0xFE, 0xED, 0xFA, 0xCF]
+                        | [0xCA, 0xFE, 0xBA, 0xBE]
+                        | [0xBE, 0xBA, 0xFE, 0xCA]
+                )
+            }
+            Self::WindowsAmd64 | Self::WindowsArm64 => &bytes[..2] == b"MZ",
+            Self::Wasm => true,
+        };
+        if !ok {
+            bail!(
+                "runtime stub binary header does not match target platform {}",
+                self.label()
+            );
+        }
+        Ok(())
+    }
+}
+
+fn resolve_target_stub(platform: TargetPlatform, explicit_stub: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(p) = explicit_stub {
+        let head = std::fs::read(&p)
+            .with_context(|| format!("failed to read --stub '{}'", p.display()))?;
+        platform.verify_binary_magic(&head)?;
+        return Ok(p);
+    }
+
+    if TargetPlatform::host() == Some(platform) {
+        return std::env::current_exe().context("could not resolve current executable as stub");
+    }
+
+    let ext = if platform.is_windows() { ".exe" } else { "" };
+    let stub_filename = format!("solid-{}{}", platform.slug(), ext);
+
+    let mut search_paths = Vec::new();
+    if let Ok(dir) = std::env::var("SOLID_STUBS_DIR") {
+        if !dir.trim().is_empty() {
+            search_paths.push(PathBuf::from(dir).join(&stub_filename));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            search_paths.push(parent.join("stubs").join(&stub_filename));
+            search_paths.push(parent.join(&stub_filename));
+        }
+    }
+    let solid_home = std::env::var("SOLID_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::env::var("HOME")
+                .map(|h| PathBuf::from(h).join(".solid"))
+                .unwrap_or_else(|_| PathBuf::from(".solid"))
+        });
+    let cache_path = solid_home.join("stubs").join(&stub_filename);
+    search_paths.push(cache_path.clone());
+
+    for cand in &search_paths {
+        if cand.is_file() {
+            if let Ok(bytes) = std::fs::read(cand) {
+                if platform.verify_binary_magic(&bytes).is_ok() {
+                    return Ok(cand.clone());
+                }
+            }
+        }
+    }
+
+    // Download official prebuilt runtime stub for the requested platform and cache it.
+    let base_url = std::env::var("SOLID_BASE_URL")
+        .unwrap_or_else(|_| "https://solid.grexie.com".to_string());
+    let base_url = base_url.trim_end_matches('/');
+    let url = format!("{base_url}/downloads/solid-{}.tar.gz", platform.slug());
+
+    eprintln!(
+        "solid pkg: downloading runtime stub for {} from {}...",
+        platform.label(),
+        url
+    );
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "solid-stub-{}-{}",
+        platform.slug(),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir)?;
+    let tgz_path = tmp_dir.join("stub.tar.gz");
+
+    let mut curl = std::process::Command::new("curl");
+    if base_url.starts_with("https://") {
+        curl.args(["--proto", "=https", "--tlsv1.2"]);
+    }
+    let status = curl
+        .args(["-fsSL", &url, "-o"])
+        .arg(&tgz_path)
+        .status()
+        .context("failed to invoke curl to fetch target platform runtime stub")?;
+    if !status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        bail!(
+            "no prebuilt runtime stub available for {} at {} (pass --stub <path> to supply one locally)",
+            platform.label(),
+            url
+        );
+    }
+
+    let extract_dir = tmp_dir.join("extract");
+    std::fs::create_dir_all(&extract_dir)?;
+    let tar_ok = std::process::Command::new("tar")
+        .args(["-xzf"])
+        .arg(&tgz_path)
+        .arg("-C")
+        .arg(&extract_dir)
+        .status()
+        .context("failed to invoke tar to extract target platform runtime stub")?;
+    if !tar_ok.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        bail!("failed to extract runtime stub archive from {}", url);
+    }
+
+    let bin_name = if platform.is_windows() { "solid.exe" } else { "solid" };
+    let mut found: Option<PathBuf> = None;
+    for candidate in [
+        extract_dir.join(bin_name),
+        extract_dir.join(&stub_filename),
+    ] {
+        if candidate.is_file() {
+            found = Some(candidate);
+            break;
+        }
+    }
+    let Some(src_bin) = found else {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        bail!("downloaded archive {} did not contain '{}'", url, bin_name);
+    };
+
+    let bin_bytes = std::fs::read(&src_bin)?;
+    platform.verify_binary_magic(&bin_bytes)?;
+    if let Some(parent) = cache_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&cache_path, &bin_bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&cache_path)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&cache_path, perms)?;
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    Ok(cache_path)
+}
+
+async fn cmd_pkg(
+    plugin_host: Arc<plugins::PluginHost>,
     manifest: PathBuf,
     output: PathBuf,
     bundle: bool,
     stub: Option<PathBuf>,
+    platform: Option<String>,
     sign_key: Option<String>,
 ) -> Result<()> {
     let sk = sign_key
@@ -1692,13 +2021,21 @@ fn cmd_pkg(
         .map(parse_ed25519_signing_key)
         .transpose()?;
 
+    let target_platform = match platform.as_deref() {
+        Some(p) => Some(TargetPlatform::parse(p)?),
+        None => None,
+    };
+
     let as_bundle = bundle
-        || (stub.is_none() && output.extension().and_then(|s| s.to_str()) == Some("solid"));
+        || target_platform == Some(TargetPlatform::Wasm)
+        || (target_platform.is_none()
+            && stub.is_none()
+            && output.extension().and_then(|s| s.to_str()) == Some("solid"));
 
     if as_bundle {
         let footer = package_bundle(&manifest, &output, sk.as_ref())?;
         println!(
-            "Bundled {} (portable .solid bundle, archive={} bytes, signed={}, sha256={}...)",
+            "Bundled {} (platform=wasm32/wasip2, portable .solid bundle, archive={} bytes, signed={}, sha256={}...)",
             output.display(),
             footer.archive_len,
             footer.sig_flags == 1,
@@ -1707,20 +2044,139 @@ fn cmd_pkg(
         return Ok(());
     }
 
-    let stub_path = match stub {
-        Some(p) => p,
-        None => std::env::current_exe().context("could not resolve current executable as stub")?,
+    let effective_platform = target_platform.or_else(TargetPlatform::host);
+
+    // Path A: Native Machine-Code Executable Assembly via `pkg-<platform>.solid-plugin`!
+    // Compiles `.solid` directly to optimized native machine instructions (zero LLVM, zero external linker)
+    // and assembles the target platform executable format (ELF64 / Mach-O 64-bit / PE32+).
+    if stub.is_none() {
+        if let Some(tp) = effective_platform {
+            if plugin_host.has_platform_assembler(tp.slug()) {
+                let candidate = resolve_standalone_solid_input(&manifest)?;
+                if let Some((solid_bytes, app_name)) = candidate {
+                    match plugin_host
+                        .assemble_native_via_plugin(tp.slug(), &solid_bytes, &app_name)
+                        .await
+                    {
+                        Ok(assembled) => {
+                            if let Some(parent) = output.parent() {
+                                if !parent.as_os_str().is_empty() {
+                                    std::fs::create_dir_all(parent)?;
+                                }
+                            }
+                            std::fs::write(&output, &assembled.binary_bytes).with_context(|| {
+                                format!("failed to write assembled executable '{}'", output.display())
+                            })?;
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let mut perms = std::fs::metadata(&output)?.permissions();
+                                perms.set_mode(0o755);
+                                std::fs::set_permissions(&output, perms)?;
+                            }
+                            println!(
+                                "Assembled {} (platform={}, format={}, arch={}, {} bytes, {} text bytes, {} funcs, zero-LLVM, host={}.solid-plugin ({}), sha256={}...)",
+                                output.display(),
+                                assembled.platform,
+                                assembled.format,
+                                assembled.arch,
+                                assembled.total_bytes,
+                                assembled.text_bytes,
+                                assembled.functions_compiled,
+                                assembled.plugin_name,
+                                if assembled.cache_hit { "csolid-hit" } else { "csolid-compiled" },
+                                &assembled.sha256[..12.min(assembled.sha256.len())]
+                            );
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            // If input was a direct `.solid`/`.wasm` file (no solid.toml), surface error directly;
+                            // if input was a solid.toml requiring full WASI P2 host (HTTP/VFS/DB/etc.), fall through cleanly.
+                            if manifest.extension().and_then(|s| s.to_str()) != Some("toml") {
+                                return Err(e);
+                            }
+                            eprintln!(
+                                "solid pkg: app requires full WASI P2 host ({e}); falling back to host-linked packaging"
+                            );
+                        }
+                    }
+                }
+            } else if manifest.extension().and_then(|s| s.to_str()) != Some("toml") {
+                bail!(
+                    "no platform assembler plugin discovered for {} (expected pkg-{}.solid-plugin next to solid)",
+                    tp.label(),
+                    tp.slug()
+                );
+            }
+        }
+    }
+
+    let (stub_path, plat_label) = match target_platform {
+        Some(tp) => (resolve_target_stub(tp, stub)?, tp.label().to_string()),
+        None => {
+            let p = match stub {
+                Some(p) => p,
+                None => {
+                    std::env::current_exe().context("could not resolve current executable as stub")?
+                }
+            };
+            let lbl = TargetPlatform::host()
+                .map(|h| h.label().to_string())
+                .unwrap_or_else(|| format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH));
+            (p, lbl)
+        }
     };
 
     let footer = package_executable(&manifest, &stub_path, &output, sk.as_ref())?;
     println!(
-        "Packaged {} (archive={} bytes, signed={}, sha256={}...)",
+        "Packaged {} (platform={}, archive={} bytes, signed={}, sha256={}...)",
         output.display(),
+        plat_label,
         footer.archive_len,
         footer.sig_flags == 1,
         &hex::encode(footer.archive_sha256)[..12]
     );
     Ok(())
+}
+
+/// Resolves a direct `.solid`/`.wasm` file or a single-module `solid.toml` (with no embedded VFS mounts
+/// or extra worker modules) for zero-runtime native machine-code assembly.
+fn resolve_standalone_solid_input(input: &Path) -> Result<Option<(Vec<u8>, String)>> {
+    let ext = input
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "solid" || ext == "wasm" {
+        let raw = std::fs::read(input)
+            .with_context(|| format!("failed to read '{}'", input.display()))?;
+        let name = input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("solid-app")
+            .to_string();
+        return Ok(Some((raw, name)));
+    }
+    if ext == "toml" {
+        let raw_toml = std::fs::read_to_string(input)
+            .with_context(|| format!("failed to read '{}'", input.display()))?;
+        let manifest = solid_pkg::SolidManifest::from_toml_str(&raw_toml)?;
+        if !manifest.embed.mounts.is_empty()
+            || !manifest.embed.modules.is_empty()
+            || !matches!(manifest.app.mode, AppMode::Cli)
+        {
+            return Ok(None);
+        }
+        let base_dir = input
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let entry_path = solid_pkg::resolve_confined_path(base_dir, &manifest.app.entry)?;
+        let raw = std::fs::read(&entry_path)
+            .with_context(|| format!("failed to read entry module '{}'", entry_path.display()))?;
+        return Ok(Some((raw, manifest.app.name)));
+    }
+    Ok(None)
 }
 
 fn cmd_bundle(
@@ -1892,11 +2348,17 @@ async fn cmd_debug(url: String, action: String, token: Option<String>) -> Result
     let token = token
         .or_else(|| std::env::var("SOLID_DEBUG_TOKEN").ok())
         .ok_or_else(|| anyhow::anyhow!("missing --token or SOLID_DEBUG_TOKEN"))?;
+    if token.contains('\r') || token.contains('\n') || token.contains('\0') {
+        bail!("debug token contains forbidden CR/LF/NUL characters");
+    }
 
     let stripped = url
         .trim_end_matches('/')
         .strip_prefix("http://")
         .ok_or_else(|| anyhow::anyhow!("solid debug expects an http://host:port URL"))?;
+    if stripped.contains('\r') || stripped.contains('\n') || stripped.contains('\0') || stripped.contains('/') {
+        bail!("invalid debug server host:port '{stripped}'");
+    }
     let (method, path, body) = if action == "health" {
         ("GET", "/debug/v1/health".to_string(), None)
     } else if action == "metrics" {
@@ -1907,12 +2369,21 @@ async fn cmd_debug(url: String, action: String, token: Option<String>) -> Result
         ("GET", "/debug/v1/workers".to_string(), None)
     } else if action == "events" {
         ("GET", "/debug/v1/events".to_string(), None)
-    } else if let Some(id) = action.strip_prefix("cancel:") {
+    } else if let Some(id_str) = action.strip_prefix("cancel:") {
+        let id: u64 = id_str
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid worker id '{id_str}' (expected u64)"))?;
         ("POST", format!("/debug/v1/workers/{id}/cancel"), Some("{}".to_string()))
     } else if let Some(rest) = action.strip_prefix("add-fuel:") {
-        let (id, delta) = rest
+        let (id_str, delta_str) = rest
             .split_once(':')
             .ok_or_else(|| anyhow::anyhow!("expected add-fuel:<worker-id>:<delta>"))?;
+        let id: u64 = id_str
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid worker id '{id_str}' (expected u64)"))?;
+        let delta: u64 = delta_str
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid fuel delta '{delta_str}' (expected u64)"))?;
         (
             "POST",
             format!("/debug/v1/workers/{id}/add-fuel"),
@@ -1933,7 +2404,10 @@ async fn cmd_debug(url: String, action: String, token: Option<String>) -> Result
     );
     stream.write_all(req.as_bytes()).await?;
     let mut resp = Vec::new();
-    stream.read_to_end(&mut resp).await?;
+    (&mut stream)
+        .take((16 * 1024 * 1024 + 1) as u64)
+        .read_to_end(&mut resp)
+        .await?;
     let text = String::from_utf8_lossy(&resp);
     let resp_body = text
         .split_once("\r\n\r\n")
@@ -2090,27 +2564,82 @@ fn language_plugin_manifest_fields(
             vec!["Gemfile".into(), "*.gemspec".into()],
             "Solid-focused Ruby language host (Bundler Gemfile / gemspec)".into(),
         ),
+        Language::Fortran => (
+            vec!["--fortran".into(), "--f90".into()],
+            exts,
+            vec!["fpm.toml".into()],
+            "Solid-focused Fortran 90+ language host (fpm.toml, zero gfortran/LLVM)".into(),
+        ),
+        Language::Haskell => (
+            vec!["--haskell".into(), "--hs".into()],
+            exts,
+            vec!["*.cabal".into(), "package.yaml".into()],
+            "Solid-focused Haskell language host (Cabal / Stack, zero GHC)".into(),
+        ),
+        Language::Apl => (
+            vec!["--apl".into()],
+            exts,
+            vec!["*.apl".into(), "*.aplf".into()],
+            "Solid-focused APL (A Programming Language) host with Unicode glyphs & dfns".into(),
+        ),
+        Language::Cobol => (
+            vec!["--cobol".into(), "--cob".into()],
+            exts,
+            vec!["*.cob".into(), "*.cbl".into()],
+            "Solid-focused COBOL language host (DIVISIONS, WORKING-STORAGE, PERFORM, COMPUTE)".into(),
+        ),
+        Language::Kotlin => (
+            vec!["--kotlin".into(), "--kt".into()],
+            exts,
+            vec!["build.gradle.kts".into(), "*.kt".into()],
+            "Solid-focused Kotlin language host (data classes, when, string templates, zero JVM)".into(),
+        ),
+        Language::Zig => (
+            vec!["--zig".into()],
+            exts,
+            vec!["build.zig".into(), "*.zig".into()],
+            "Solid-focused Zig language host (comptime-friendly structs, std.debug.print, zero LLVM)".into(),
+        ),
+        Language::Erlang => (
+            vec!["--erlang".into(), "--erl".into()],
+            exts,
+            vec!["rebar.config".into(), "*.erl".into()],
+            "Solid-focused Erlang language host (pattern matching, when guards, lists, zero BEAM)".into(),
+        ),
+        Language::Lua => (
+            vec!["--lua".into()],
+            exts,
+            vec!["*.lua".into()],
+            "Solid-focused Lua 5.4 language host (1-based tables, loops, math/string stdlib)".into(),
+        ),
+        Language::Pascal => (
+            vec!["--pascal".into(), "--pas".into()],
+            exts,
+            vec!["*.pas".into(), "*.pp".into()],
+            "Solid-focused Pascal language host (programs, records, functions, zero FPC)".into(),
+        ),
+        Language::Ada => (
+            vec!["--ada".into()],
+            exts,
+            vec!["*.adb".into(), "*.ads".into()],
+            "Solid-focused Ada language host (procedures, nested functions, attributes, zero GNAT)".into(),
+        ),
+        Language::Prolog => (
+            vec!["--prolog".into(), "--pro".into()],
+            exts,
+            vec!["*.pl".into(), "*.pro".into()],
+            "Solid-focused Prolog language host (facts, rules, arithmetic is, recursion)".into(),
+        ),
     }
 }
 
 fn cmd_keygen() -> Result<()> {
+    use zeroize::Zeroize;
     let mut seed = [0u8; 32];
-    let mut idx = 0usize;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    // Use OS randomness via /dev/urandom or fallback hash if unavailable.
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut seed);
-    } else {
-        for b in now.to_le_bytes() {
-            seed[idx % 32] ^= b;
-            idx += 1;
-        }
-    }
+    getrandom::getrandom(&mut seed)
+        .map_err(|e| anyhow::anyhow!("OS CSPRNG unavailable while generating Ed25519 key: {e}"))?;
     let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+    seed.zeroize();
     let vk = sk.verifying_key();
     println!("public_key = \"{}\"", format_ed25519_public_key(&vk));
     println!("signing_key_hex = \"{}\"", hex::encode(sk.to_bytes()));

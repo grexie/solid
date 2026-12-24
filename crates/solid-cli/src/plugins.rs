@@ -19,6 +19,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use bytes::Bytes;
+use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use solid_compiler::ir::{IrExport, WasiUsage};
@@ -28,28 +29,37 @@ use solid_compiler::{
     BuildSummary, CompiledMemoryArtifact, CompiledPagesSite, Language, RUNTIME_STUB_VERSION,
 };
 use solid_core::{
-    FsPolicy, HostDirFs, MemFs, MeteringConfig, MountEntry, NetPolicy, SolidEngine, Supervisor,
-    WorkerOutcome, WorkerSpec,
+    CapabilityCeiling, FsPolicy, HostDirFs, MemFs, MeteringConfig, MountEntry, NetPolicy,
+    SolidEngine, Supervisor, WorkerOutcome, WorkerSpec,
 };
 use solid_pkg::{
-    package_bundle_in_memory, package_bundle_with_mounts, AppMode, AppSection, EmbedSection,
-    MeteringSection, PackedMount, PluginManifestMeta, SolidArtifact, SolidManifest,
+    package_bundle_in_memory, package_bundle_with_mounts, resolve_confined_path, AppMode,
+    AppSection, EmbedSection, MeteringSection, PackedMount, PluginManifestMeta, SolidArtifact,
+    SolidManifest,
 };
 use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, SystemTime};
+use subtle::ConstantTimeEq;
 use wasmtime::component::Component;
+use zeroize::{Zeroize, Zeroizing};
 
-/// Binary magic header for precompiled `.csolid` plugin cache files in `tmp`.
-pub const CSOLID_MAGIC: &[u8; 8] = b"CSOLID01";
-const CSOLID_HEADER_LEN: usize = 8 + 32 + 32; // magic + src_sha256 + payload_sha256
+type HmacSha256 = Hmac<Sha256>;
+
+/// Binary magic header for HMAC-authenticated precompiled `.csolid` plugin cache files.
+pub const CSOLID_MAGIC: &[u8; 8] = b"CSOLID02";
+const CSOLID_HEADER_LEN: usize = 8 + 32 + 32 + 32; // magic + src_sha256 + payload_sha256 + hmac_sha256
+const CSOLID_HMAC_KEY_FILENAME: &str = ".csolid-hmac.key";
 const WASMTIME_CACHE_ABI: &str = "wt50";
 
-/// Extensible plugin classification — Language Hosts, Grexie Pages Host, or any future plugin kind.
+/// Extensible plugin classification — Language Hosts, Grexie Pages Host, Platform Assemblers, or custom plugins.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginKind {
     LanguageHost(Language),
     PagesHost,
+    PlatformAssembler(String),
     Custom(String),
 }
 
@@ -58,9 +68,30 @@ impl PluginKind {
         match self {
             PluginKind::LanguageHost(lang) => format!("language-host({})", lang.display_name()),
             PluginKind::PagesHost => "pages-host".to_string(),
+            PluginKind::PlatformAssembler(plat) => format!("platform-assembler({plat})"),
             PluginKind::Custom(k) => k.clone(),
         }
     }
+}
+
+/// Summary returned by a `platform-assembler` `.solid-plugin` (`pkg-<platform>.solid-plugin`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlatformAssembleOutput {
+    pub platform: String,
+    pub arch: String,
+    pub format: String,
+    pub optimizer: String,
+    pub entry_vaddr: u64,
+    pub text_bytes: usize,
+    pub total_bytes: usize,
+    pub functions_compiled: usize,
+    pub sha256: String,
+    #[serde(skip)]
+    pub binary_bytes: Vec<u8>,
+    #[serde(skip)]
+    pub plugin_name: String,
+    #[serde(skip)]
+    pub cache_hit: bool,
 }
 
 /// Lightweight metadata descriptor read from the `.solid-plugin` header during startup discovery
@@ -102,13 +133,13 @@ pub fn inspect_csolid_bytes(raw: &[u8]) -> Option<CsolidInfo> {
     }
     let src_sha = &raw[8..40];
     let pay_sha = &raw[40..72];
-    let payload = &raw[72..];
+    let payload = &raw[CSOLID_HEADER_LEN..];
     let actual_pay_sha: [u8; 32] = Sha256::digest(payload).into();
     Some(CsolidInfo {
         source_sha256: hex::encode(src_sha),
         payload_sha256: hex::encode(pay_sha),
         payload_len: payload.len(),
-        integrity_ok: actual_pay_sha.as_slice() == pay_sha,
+        integrity_ok: bool::from(actual_pay_sha.ct_eq(pay_sha)),
     })
 }
 
@@ -120,12 +151,17 @@ struct LazyWasmtime {
 /// Central runtime registry of `.solid-plugin` manifests + lazy on-demand Wasmtime `.csolid` host.
 pub struct PluginHost {
     wasmtime: OnceLock<LazyWasmtime>,
+    metered_wasmtime: OnceLock<LazyWasmtime>,
     plugin_dirs: Vec<PathBuf>,
     cache_dir: PathBuf,
     descriptors: BTreeMap<String, PluginDescriptor>,
     lang_hosts: HashMap<Language, String>,
+    platform_assemblers: HashMap<String, String>,
     pages_host: Option<String>,
     loaded: RwLock<HashMap<String, LoadedPlugin>>,
+    /// In-memory cache of metered compiled plugin components keyed by plugin path + (len, mtime)
+    /// so untrusted playground requests never re-read and Cranelift-recompile plugins per request.
+    metered_loaded: RwLock<HashMap<PathBuf, (u64, Option<SystemTime>, Component)>>,
 }
 
 impl PluginHost {
@@ -168,7 +204,7 @@ impl PluginHost {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("solid-csolid-cache"));
+            .unwrap_or_else(default_user_csolid_cache_dir);
 
         Self::discover_in_dirs(dirs, cache_dir)
     }
@@ -192,19 +228,25 @@ impl PluginHost {
 
         let mut descriptors = BTreeMap::new();
         let mut lang_hosts = HashMap::new();
+        let mut platform_assemblers = HashMap::new();
         let mut pages_host = None;
 
         for path in discovered {
             match read_plugin_descriptor(&path, &cache_dir) {
                 Ok(desc) => {
-                    match desc.kind {
+                    match &desc.kind {
                         PluginKind::LanguageHost(lang) => {
-                            lang_hosts.entry(lang).or_insert_with(|| desc.name.clone());
+                            lang_hosts.entry(*lang).or_insert_with(|| desc.name.clone());
                         }
                         PluginKind::PagesHost => {
                             if pages_host.is_none() {
                                 pages_host = Some(desc.name.clone());
                             }
+                        }
+                        PluginKind::PlatformAssembler(plat) => {
+                            platform_assemblers
+                                .entry(normalize_platform_key(plat))
+                                .or_insert_with(|| desc.name.clone());
                         }
                         PluginKind::Custom(_) => {}
                     }
@@ -218,12 +260,15 @@ impl PluginHost {
 
         Ok(Self {
             wasmtime: OnceLock::new(),
+            metered_wasmtime: OnceLock::new(),
             plugin_dirs,
             cache_dir,
             descriptors,
             lang_hosts,
+            platform_assemblers,
             pages_host,
             loaded: RwLock::new(HashMap::new()),
+            metered_loaded: RwLock::new(HashMap::new()),
         })
     }
 
@@ -235,6 +280,29 @@ impl PluginHost {
         let supervisor = Supervisor::new_root(engine.clone());
         let _ = self.wasmtime.set(LazyWasmtime { engine, supervisor });
         Ok(self.wasmtime.get().unwrap())
+    }
+
+    fn metered_wasmtime(&self) -> Result<&LazyWasmtime> {
+        if let Some(wt) = self.metered_wasmtime.get() {
+            return Ok(wt);
+        }
+        let engine = SolidEngine::new(MeteringConfig {
+            fuel: Some(50_000_000),
+            epoch_interval: Some(Duration::from_millis(10)),
+            max_memory_bytes: Some(64 * 1024 * 1024),
+        })?;
+        let ceiling = CapabilityCeiling {
+            allow_host_fs: false,
+            allow_raw_net: false,
+            allowed_net_rules: Some(Vec::new()),
+            max_fuel: Some(50_000_000),
+            max_memory_bytes: Some(64 * 1024 * 1024),
+            max_timeout: Some(Duration::from_secs(5)),
+            zero_ambient_authority: false,
+        };
+        let supervisor = Supervisor::new_with_ceiling(engine.clone(), ceiling);
+        let _ = self.metered_wasmtime.set(LazyWasmtime { engine, supervisor });
+        Ok(self.metered_wasmtime.get().unwrap())
     }
 
     pub fn cache_dir(&self) -> &Path {
@@ -256,6 +324,106 @@ impl PluginHost {
 
     pub fn has_pages_host(&self) -> bool {
         self.pages_host.is_some()
+    }
+
+    pub fn has_platform_assembler(&self, platform: &str) -> bool {
+        self.platform_assemblers
+            .contains_key(&normalize_platform_key(platform))
+    }
+
+    pub fn ensure_platform_assembler(&self, platform: &str) -> Result<LoadedPlugin> {
+        let key = normalize_platform_key(platform);
+        let name = self.platform_assemblers.get(&key).cloned().ok_or_else(|| {
+            anyhow!(
+                "no platform assembler plugin discovered for '{platform}' (expected pkg-{key}.solid-plugin next to solid)"
+            )
+        })?;
+        self.ensure_loaded(&name)
+    }
+
+    /// Invokes a sandboxed `platform-assembler` `.solid-plugin` (`pkg-<platform>.solid-plugin`)
+    /// inside Solid's independent bootstrap WASI P2 host to compile a `.solid` artifact to
+    /// optimized native machine code and assemble the target platform executable format
+    /// (`ELF64` / `Mach-O 64-bit` / `PE32+`) with zero LLVM and zero external linkers.
+    pub async fn assemble_native_via_plugin(
+        &self,
+        platform: &str,
+        solid_bytes: &[u8],
+        app_name: &str,
+    ) -> Result<PlatformAssembleOutput> {
+        let plugin = self.ensure_platform_assembler(platform)?;
+        let in_mem = Arc::new(MemFs::with_limits(128 * 1024 * 1024, 64 * 1024 * 1024));
+        in_mem.insert_file("app.solid", Bytes::copy_from_slice(solid_bytes));
+        let out_mem = Arc::new(MemFs::with_limits(128 * 1024 * 1024, 64 * 1024 * 1024));
+        let fs_policy = FsPolicy::MountTable(vec![
+            MountEntry::new("/in", in_mem, true),
+            MountEntry::new("/out", out_mem.clone(), false),
+        ]);
+        let args = vec![
+            plugin.descriptor.name.clone(),
+            "assemble".to_string(),
+            "--input".to_string(),
+            "/in/app.solid".to_string(),
+            "--output".to_string(),
+            "/out/app".to_string(),
+            "--name".to_string(),
+            app_name.to_string(),
+        ];
+        let (outcome, stdout, stderr) = self.run_plugin_raw(&plugin, args, fs_policy).await?;
+        if !matches!(outcome, WorkerOutcome::Completed) {
+            bail!(
+                "platform assembler plugin '{}' failed ({outcome:?}): {}",
+                plugin.descriptor.name,
+                String::from_utf8_lossy(&stderr)
+            );
+        }
+        #[derive(Deserialize)]
+        struct RawResp {
+            ok: bool,
+            error: Option<String>,
+            platform: Option<String>,
+            arch: Option<String>,
+            format: Option<String>,
+            optimizer: Option<String>,
+            entry_vaddr: Option<u64>,
+            text_bytes: Option<usize>,
+            total_bytes: Option<usize>,
+            functions_compiled: Option<usize>,
+            sha256: Option<String>,
+        }
+        let resp: RawResp = serde_json::from_slice(&stdout).with_context(|| {
+            format!(
+                "invalid JSON from platform assembler '{}': stdout='{}' stderr='{}'",
+                plugin.descriptor.name,
+                String::from_utf8_lossy(&stdout),
+                String::from_utf8_lossy(&stderr)
+            )
+        })?;
+        if !resp.ok {
+            bail!(
+                "{}",
+                resp.error
+                    .unwrap_or_else(|| "platform assembly failed".to_string())
+            );
+        }
+        let binary_bytes = out_mem
+            .get_file("app")
+            .ok_or_else(|| anyhow!("platform assembler '{}' did not emit /out/app", plugin.descriptor.name))?
+            .to_vec();
+        Ok(PlatformAssembleOutput {
+            platform: resp.platform.unwrap_or_else(|| platform.to_string()),
+            arch: resp.arch.unwrap_or_default(),
+            format: resp.format.unwrap_or_default(),
+            optimizer: resp.optimizer.unwrap_or_default(),
+            entry_vaddr: resp.entry_vaddr.unwrap_or(0),
+            text_bytes: resp.text_bytes.unwrap_or(0),
+            total_bytes: resp.total_bytes.unwrap_or(binary_bytes.len()),
+            functions_compiled: resp.functions_compiled.unwrap_or(0),
+            sha256: resp.sha256.unwrap_or_default(),
+            binary_bytes,
+            plugin_name: plugin.descriptor.name,
+            cache_hit: plugin.cache_hit,
+        })
     }
 
     pub fn find_descriptor(&self, name_or_lang: &str) -> Option<&PluginDescriptor> {
@@ -445,10 +613,10 @@ impl PluginHost {
             args.push(n.to_string());
         }
 
-        let fs_policy = FsPolicy::InheritHost {
-            host_path: mount_host_dir.clone(),
-            guest_path: "/workspace".to_string(),
-        };
+        // Mount `/workspace` STRICTLY READ-ONLY via HostDirFs so untrusted/buggy plugins cannot
+        // modify project files or traverse symlinks outside `mount_host_dir`.
+        let ro_workspace = Arc::new(HostDirFs::new(&mount_host_dir, true)?);
+        let fs_policy = FsPolicy::MountTable(vec![MountEntry::new("/workspace", ro_workspace, true)]);
 
         let (outcome, stdout, stderr) = self.run_plugin_raw(&plugin, args, fs_policy).await?;
         if !matches!(outcome, WorkerOutcome::Completed) {
@@ -482,14 +650,12 @@ impl PluginHost {
         let component_bytes = encode_wasip2_component(core_wasm, &wasi_usage, &ir_exports)?;
 
         let artifact_name = resp.artifact_name.unwrap_or_else(|| "app".to_string());
-        let project_root = map_guest_path_to_host(
-            resp.project_root.as_deref().unwrap_or("/workspace"),
-            &mount_host_dir,
-        );
+        // Always ignore plugin-supplied `project_root` and confine strictly to `mount_host_dir`.
+        let project_root = mount_host_dir.clone();
         let watched_files = resp
             .watched_files
             .into_iter()
-            .map(|p| map_guest_path_to_host(&p, &mount_host_dir))
+            .filter_map(|p| map_guest_path_to_host_confined(&p, &mount_host_dir))
             .collect();
 
         let manifest = reconstruct_manifest(
@@ -603,6 +769,7 @@ impl PluginHost {
 
     /// Compiles an in-memory source snippet on demand via the language's `.solid-plugin`
     /// using an ephemeral `MemFs` (zero host filesystem access, `NetPolicy::Deny`).
+    #[allow(dead_code)]
     pub async fn compile_snippet_to_component(
         &self,
         lang: Language,
@@ -635,6 +802,120 @@ impl PluginHost {
             );
         }
         let resp: PluginCompileResponse = serde_json::from_slice(&stdout)?;
+        if !resp.ok {
+            bail!(
+                "{}",
+                resp.error
+                    .unwrap_or_else(|| "plugin compilation failed".to_string())
+            );
+        }
+        let core_wasm = hex::decode(resp.core_wasm_hex.as_deref().unwrap_or_default())?;
+        let wasi_usage = resp.wasi_usage.unwrap_or_default();
+        let ir_exports = dto_to_ir_exports(&resp.wit_exports);
+        Ok(encode_wasip2_component(core_wasm, &wasi_usage, &ir_exports)?)
+    }
+
+    /// Compiles an in-memory source snippet on demand via the language's `.solid-plugin`
+    /// inside a strictly metered sandbox (fuel, epoch timeout, memory cap, ephemeral `MemFs`,
+    /// `NetPolicy::Deny`). Used by untrusted callers such as `PlaygroundHost`.
+    pub async fn compile_snippet_to_component_metered(
+        &self,
+        lang: Language,
+        source: &str,
+        name: &str,
+        fuel: u64,
+        timeout: Duration,
+        max_memory_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let desc = self
+            .lang_hosts
+            .get(&lang)
+            .and_then(|pname| self.descriptors.get(pname))
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!(
+                    "no language host plugin discovered for '{}'",
+                    lang.display_name()
+                )
+            })?;
+        let mwt = self.metered_wasmtime()?;
+        let plugin_path = desc.plugin_path.clone();
+        let meta = std::fs::metadata(&plugin_path)
+            .with_context(|| format!("failed to stat plugin '{}'", plugin_path.display()))?;
+        let file_len = meta.len();
+        let file_mtime = meta.modified().ok();
+
+        let cached_component = self
+            .metered_loaded
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&plugin_path)
+            .and_then(|(len, mtime, comp)| {
+                if *len == file_len && *mtime == file_mtime {
+                    Some(comp.clone())
+                } else {
+                    None
+                }
+            });
+
+        let component = if let Some(comp) = cached_component {
+            comp
+        } else {
+            let engine = mwt.engine.clone();
+            let path_for_task = plugin_path.clone();
+            let compiled = tokio::task::spawn_blocking(move || -> Result<Component> {
+                let raw = std::fs::read(&path_for_task).with_context(|| {
+                    format!("failed to read plugin '{}'", path_for_task.display())
+                })?;
+                let comp_bytes = if SolidArtifact::is_solid_envelope(&raw) {
+                    SolidArtifact::from_bytes(&raw)?.component_bytes
+                } else {
+                    raw
+                };
+                Ok(engine.compile_component(&comp_bytes)?)
+            })
+            .await
+            .context("metered plugin compilation task failed")??;
+            self.metered_loaded
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(plugin_path, (file_len, file_mtime, compiled.clone()));
+            compiled
+        };
+
+        let mem = Arc::new(MemFs::with_limits(4 * 1024 * 1024, 1024 * 1024));
+        let ext = lang.extensions().first().copied().unwrap_or("txt");
+        let fname = format!("snippet.{ext}");
+        mem.insert_file(&fname, Bytes::from(source.as_bytes().to_vec()));
+
+        let args = vec![
+            desc.name.clone(),
+            "compile-snippet".to_string(),
+            "--lang".to_string(),
+            lang.display_name().to_string(),
+            "--name".to_string(),
+            name.to_string(),
+            "--file".to_string(),
+            format!("/src/{fname}"),
+        ];
+        let spec = WorkerSpec::from_component(component)
+            .with_args(args)
+            .with_fs_policy(FsPolicy::MountTable(vec![MountEntry::new("/src", mem, true)]))
+            .with_net_policy(NetPolicy::Deny)
+            .with_fuel(fuel)
+            .with_timeout(timeout)
+            .with_max_memory_bytes(max_memory_bytes)
+            .with_capture_stdio(true);
+        let report = mwt.supervisor.run_component(spec).await?;
+        if !matches!(report.outcome, WorkerOutcome::Completed) {
+            bail!(
+                "metered language host plugin '{}' failed ({:?}): {}",
+                desc.name,
+                report.outcome,
+                String::from_utf8_lossy(&report.stderr)
+            );
+        }
+        let resp: PluginCompileResponse = serde_json::from_slice(&report.stdout)?;
         if !resp.ok {
             bail!(
                 "{}",
@@ -743,7 +1024,7 @@ impl PluginHost {
         let watched_files: Vec<PathBuf> = resp
             .watched_files
             .iter()
-            .map(|p| map_guest_path_to_host(p, &mount_host_dir))
+            .filter_map(|p| map_guest_path_to_host_confined(p, &mount_host_dir))
             .collect();
 
         Ok((
@@ -902,9 +1183,20 @@ fn detect_plugin_kind(
                 return PluginKind::LanguageHost(lang);
             }
         }
+        if pm.kind == "platform-assembler" {
+            if let Some(plat) = pm.language.as_deref() {
+                return PluginKind::PlatformAssembler(normalize_platform_key(plat));
+            }
+        }
         if !pm.kind.is_empty() {
             return PluginKind::Custom(pm.kind.clone());
         }
+    }
+    if let Some(rest) = name
+        .strip_prefix("solid-pkg-")
+        .or_else(|| name.strip_prefix("pkg-"))
+    {
+        return PluginKind::PlatformAssembler(normalize_platform_key(rest));
     }
     if name.eq_ignore_ascii_case("solid-pages") || name.eq_ignore_ascii_case("pages") {
         return PluginKind::PagesHost;
@@ -931,25 +1223,279 @@ fn detect_plugin_kind(
     PluginKind::Custom("generic".to_string())
 }
 
+fn normalize_platform_key(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .replace('/', "-")
+        .replace('_', "-")
+}
+
+fn default_user_csolid_cache_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|s| !s.is_empty()) {
+        return PathBuf::from(xdg).join("solid").join("csolid");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+        return PathBuf::from(home).join(".solid").join("cache").join("csolid");
+    }
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir().join(format!("solid-csolid-cache-{uid}"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("solid-csolid-cache")
+    }
+}
+
+/// Validates that `dir` is a real directory (not a symlink), owned by the current effective UID,
+/// and not group- or world-writable (`mode & 0o022 == 0`).
+fn verify_secure_cache_dir(dir: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(dir)
+        .with_context(|| format!("cache dir '{}' does not exist", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        bail!(
+            "refusing insecure .csolid cache dir '{}' (symlink or non-directory)",
+            dir.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            bail!(
+                "refusing .csolid cache dir '{}' not owned by current effective UID ({})",
+                dir.display(),
+                euid
+            );
+        }
+        let mode = meta.mode() & 0o777;
+        if mode & 0o022 != 0 {
+            bail!(
+                "refusing group/world-writable .csolid cache dir '{}' (mode {:04o})",
+                dir.display(),
+                mode
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Ensures `dir` exists with mode `0700` (on Unix) and passes all ownership/permission checks.
+fn ensure_secure_cache_dir(dir: &Path) -> Result<()> {
+    if !dir.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(dir)?;
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    verify_secure_cache_dir(dir)
+}
+
+/// Validates that a cache or key file is a regular file (not a symlink), owned by the current
+/// effective UID, and obeys `max_forbidden_bits` (e.g. `0o022` for cache blobs, `0o077` for key).
+fn verify_secure_file_meta(path: &Path, forbidden_mode_bits: u32) -> Result<std::fs::Metadata> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("failed to stat '{}'", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!(
+            "refusing symlink or non-regular file '{}'",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            bail!(
+                "refusing file '{}' not owned by current effective UID ({})",
+                path.display(),
+                euid
+            );
+        }
+        let mode = meta.mode() & 0o777;
+        if mode & forbidden_mode_bits != 0 {
+            bail!(
+                "refusing file '{}' with overly permissive mode {:04o}",
+                path.display(),
+                mode
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = forbidden_mode_bits;
+    Ok(meta)
+}
+
+fn open_secure_readonly(path: &Path, forbidden_mode_bits: u32) -> Result<std::fs::File> {
+    verify_secure_file_meta(path, forbidden_mode_bits)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("failed to open '{}'", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        let euid = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.uid() != euid || ((meta.mode() & 0o777) & forbidden_mode_bits != 0)
+        {
+            bail!("refusing insecure file descriptor for '{}'", path.display());
+        }
+    }
+    Ok(file)
+}
+
+fn load_or_create_csolid_hmac_key(
+    cache_dir: &Path,
+    create_if_missing: bool,
+) -> Result<Zeroizing<[u8; 32]>> {
+    if create_if_missing {
+        ensure_secure_cache_dir(cache_dir)?;
+    } else {
+        verify_secure_cache_dir(cache_dir)?;
+    }
+    let key_path = cache_dir.join(CSOLID_HMAC_KEY_FILENAME);
+    if key_path.exists() || key_path.symlink_metadata().is_ok() {
+        let mut f = open_secure_readonly(&key_path, 0o077)?;
+        let mut key = Zeroizing::new([0u8; 32]);
+        f.read_exact(&mut *key)
+            .with_context(|| format!("invalid .csolid HMAC key file '{}'", key_path.display()))?;
+        return Ok(key);
+    }
+    if !create_if_missing {
+        bail!("missing .csolid HMAC key file '{}'", key_path.display());
+    }
+
+    let mut key = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(&mut *key)
+        .map_err(|e| anyhow!("OS CSPRNG unavailable while generating .csolid HMAC key: {e}"))?;
+
+    // Write key atomically via randomized `0600` temp file + `sync_all` + `hard_link`/`rename`
+    // so concurrent readers never observe a half-written key file!
+    let mut rnd = [0u8; 8];
+    getrandom::getrandom(&mut rnd)
+        .map_err(|e| anyhow!("OS CSPRNG unavailable while generating key temp suffix: {e}"))?;
+    let tmp_path = cache_dir.join(format!(
+        "{}.{}.{}.tmp",
+        CSOLID_HMAC_KEY_FILENAME,
+        std::process::id(),
+        hex::encode(rnd)
+    ));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let write_res: Result<()> = (|| {
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(&*key)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    // Prefer `hard_link` so we never overwrite a key created concurrently by a sibling process;
+    // fall back to atomic `rename` if the filesystem does not support hard links.
+    match std::fs::hard_link(&tmp_path, &key_path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Ok(key)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp_path);
+            let mut f = open_secure_readonly(&key_path, 0o077)?;
+            let mut existing = Zeroizing::new([0u8; 32]);
+            f.read_exact(&mut *existing)?;
+            Ok(existing)
+        }
+        Err(_) => {
+            if let Err(e) = std::fs::rename(&tmp_path, &key_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e.into());
+            }
+            Ok(key)
+        }
+    }
+}
+
+fn compute_csolid_hmac(key: &[u8; 32], header_prefix: &[u8], payload: &[u8]) -> [u8; 32] {
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC accepts 32-byte key");
+    mac.update(header_prefix);
+    mac.update(payload);
+    mac.finalize().into_bytes().into()
+}
+
 fn try_load_csolid_cache(
     engine: &SolidEngine,
     cache_path: &Path,
     expected_src_sha: &[u8; 32],
 ) -> Option<(Component, usize)> {
-    let bytes = std::fs::read(cache_path).ok()?;
+    let parent = cache_path.parent()?;
+    verify_secure_cache_dir(parent).ok()?;
+    let mut key = load_or_create_csolid_hmac_key(parent, false).ok()?;
+    let mut f = match open_secure_readonly(cache_path, 0o022) {
+        Ok(f) => f,
+        Err(_) => {
+            key.zeroize();
+            return None;
+        }
+    };
+    let mut bytes = Vec::new();
+    if f.read_to_end(&mut bytes).is_err() {
+        key.zeroize();
+        return None;
+    }
     if bytes.len() < CSOLID_HEADER_LEN || &bytes[..8] != CSOLID_MAGIC {
+        key.zeroize();
         return None;
     }
-    if &bytes[8..40] != expected_src_sha {
+    if !bool::from(bytes[8..40].ct_eq(expected_src_sha)) {
+        key.zeroize();
         return None;
     }
-    let payload = &bytes[72..];
+    let stored_pay_sha = &bytes[40..72];
+    let stored_hmac = &bytes[72..104];
+    let payload = &bytes[CSOLID_HEADER_LEN..];
+
+    let expected_hmac = compute_csolid_hmac(&key, &bytes[..72], payload);
+    key.zeroize();
+    if !bool::from(expected_hmac.ct_eq(stored_hmac)) {
+        tracing::warn!(
+            "solid-plugin: .csolid HMAC authentication failed for '{}'; recompiling",
+            cache_path.display()
+        );
+        return None;
+    }
     let actual_pay_sha: [u8; 32] = Sha256::digest(payload).into();
-    if actual_pay_sha.as_slice() != &bytes[40..72] {
+    if !bool::from(actual_pay_sha.ct_eq(stored_pay_sha)) {
         return None;
     }
-    // SAFETY: Both source SHA-256 and payload SHA-256 match, and file was created by this
-    // matching Wasmtime ABI + OS/Arch tuple.
+    // SAFETY: Cache dir & file passed ownership/mode/no-symlink checks, HMAC-SHA256 verified
+    // in constant time under the per-user 0600 key, and source/payload SHA-256 hashes match.
     let component = unsafe { engine.deserialize_component(payload).ok()? };
     Some((component, bytes.len()))
 }
@@ -959,30 +1505,74 @@ fn write_csolid_cache_atomic(
     src_sha: &[u8; 32],
     cwasm: &[u8],
 ) -> Result<usize> {
-    if let Some(parent) = cache_path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let parent = cache_path
+        .parent()
+        .ok_or_else(|| anyhow!("invalid .csolid cache path '{}'", cache_path.display()))?;
+    ensure_secure_cache_dir(parent)?;
+    if cache_path.symlink_metadata().is_ok() {
+        verify_secure_file_meta(cache_path, 0o022)?;
     }
+
+    let mut key = load_or_create_csolid_hmac_key(parent, true)?;
     let pay_sha: [u8; 32] = Sha256::digest(cwasm).into();
+    let mut prefix = [0u8; 72];
+    prefix[..8].copy_from_slice(CSOLID_MAGIC);
+    prefix[8..40].copy_from_slice(src_sha);
+    prefix[40..72].copy_from_slice(&pay_sha);
+    let tag = compute_csolid_hmac(&key, &prefix, cwasm);
+    key.zeroize();
+
     let mut buf = Vec::with_capacity(CSOLID_HEADER_LEN + cwasm.len());
-    buf.extend_from_slice(CSOLID_MAGIC);
-    buf.extend_from_slice(src_sha);
-    buf.extend_from_slice(&pay_sha);
+    buf.extend_from_slice(&prefix);
+    buf.extend_from_slice(&tag);
     buf.extend_from_slice(cwasm);
 
-    let tmp_path = cache_path.with_extension(format!("csolid.{}.tmp", std::process::id()));
-    std::fs::write(&tmp_path, &buf)?;
-    let _ = std::fs::rename(&tmp_path, cache_path);
+    let mut nonce = [0u8; 16];
+    getrandom::getrandom(&mut nonce)
+        .map_err(|e| anyhow!("OS CSPRNG unavailable while generating temp cache name: {e}"))?;
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        cache_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("plugin"),
+        hex::encode(nonce)
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts
+        .open(&tmp_path)
+        .with_context(|| format!("failed to create temp cache file '{}'", tmp_path.display()))?;
+    if let Err(e) = f.write_all(&buf).and_then(|_| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp_path, cache_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
     Ok(buf.len())
 }
 
-fn map_guest_path_to_host(guest: &str, mount_host_dir: &Path) -> PathBuf {
+/// Strictly maps a guest `/workspace/...` path back to a confined host path inside `mount_host_dir`.
+/// Rejects any path outside `/workspace`, `..` traversal, symlinks, NUL bytes, or backslashes.
+fn map_guest_path_to_host_confined(guest: &str, mount_host_dir: &Path) -> Option<PathBuf> {
     if guest == "/workspace" || guest == "/workspace/" || guest == "." {
-        mount_host_dir.to_path_buf()
-    } else if let Some(rel) = guest.strip_prefix("/workspace/") {
-        mount_host_dir.join(rel)
-    } else {
-        PathBuf::from(guest)
+        return Some(mount_host_dir.to_path_buf());
     }
+    let rel = guest.strip_prefix("/workspace/")?;
+    if rel.contains('\0') || rel.contains('\\') {
+        return None;
+    }
+    resolve_confined_path(mount_host_dir, rel).ok()
 }
 
 fn reconstruct_manifest(
@@ -1035,6 +1625,7 @@ struct PluginCompileResponse {
     #[serde(default)]
     artifact_name: Option<String>,
     #[serde(default)]
+    #[allow(dead_code)]
     project_root: Option<String>,
     #[serde(default)]
     manifest_json: Option<serde_json::Value>,

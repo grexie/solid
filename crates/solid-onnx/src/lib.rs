@@ -84,6 +84,26 @@ impl MlPolicy {
             MlPolicy::AllowModels(ids) => ids.iter().any(|id| id == model_id),
         }
     }
+
+    /// Attenuates (intersects) two `MlPolicy` values so child workers can never escalate
+    /// beyond their parent's allowed model set.
+    pub fn intersect(&self, other: &MlPolicy) -> MlPolicy {
+        match (self, other) {
+            (MlPolicy::Deny, _) | (_, MlPolicy::Deny) => MlPolicy::Deny,
+            (MlPolicy::AllowModels(a), MlPolicy::AllowModels(b)) => {
+                let allowed: Vec<ModelId> = a
+                    .iter()
+                    .filter(|id| b.iter().any(|bid| bid == *id))
+                    .cloned()
+                    .collect();
+                if allowed.is_empty() {
+                    MlPolicy::Deny
+                } else {
+                    MlPolicy::AllowModels(allowed)
+                }
+            }
+        }
+    }
 }
 
 /// Registered model entry verified by SHA-256.
@@ -563,6 +583,21 @@ impl HostExtension for MlExtension {
         )?;
 
         Ok(())
+    }
+
+    fn capture_child_init(
+        &self,
+        parent: &WorkerState,
+    ) -> Option<Arc<dyn Fn(&mut WorkerState) + Send + Sync>> {
+        let parent_policy = self.effective_policy(parent).clone();
+        Some(Arc::new(move |child: &mut WorkerState| {
+            let effective = if let Some(existing) = child.get_extension::<WorkerMlState>() {
+                parent_policy.intersect(&existing.policy)
+            } else {
+                parent_policy.clone()
+            };
+            child.insert_extension(WorkerMlState::new(effective));
+        }))
     }
 }
 

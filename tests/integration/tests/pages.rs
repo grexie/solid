@@ -13,6 +13,7 @@
 //!   and custom category/tag page headers (`/engineering/wasm.md`, `/tags/solid.md`)
 //! - WordPress-style admin bar + live editor (`GET /_pages/api/page`, `POST /_pages/api/save`) persisting to writable `/content` VFS
 
+use sha2::{Digest, Sha256};
 use solid_compiler::build_pages_bundle;
 use solid_core::{
     EmbeddedFs, FsPolicy, MemFs, MeteringConfig, MountEntry, NetPolicy, SolidEngine, Supervisor,
@@ -23,6 +24,32 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+fn pages_proxy_sig(secret: &str, user: &str, groups: &str) -> String {
+    let mut key_block = [0u8; 64];
+    let sb = secret.as_bytes();
+    if sb.len() > 64 {
+        key_block[..32].copy_from_slice(&Sha256::digest(sb));
+    } else {
+        key_block[..sb.len()].copy_from_slice(sb);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let msg = format!("proxy:{user}|{groups}");
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg.as_bytes());
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    hex::encode(outer.finalize())
+}
 
 async fn http_request(
     addr: SocketAddr,
@@ -185,14 +212,30 @@ async fn grexie_pages_end_to_end_bundle_and_runtime() {
     let mut mounts = bundle.build_mount_entries();
     let writable_content = Arc::new(MemFs::new());
     mounts.push(MountEntry::new("/content", writable_content.clone(), false));
-    // Simulate a BYO S3 bucket mounted at `/s3` serving arbitrary assets like `/my-page.png`
-    let s3_bucket_fs = Arc::new(EmbeddedFs::from_files([(
-        "my-page.png",
-        b"\x89PNG\r\n\x1a\nFAKE_S3_PNG_BYTES".as_slice(),
-    )]));
+    // Simulate a BYO S3 bucket mounted at `/s3` serving arbitrary assets like `/my-page.png`,
+    // `/diagram.svg`, and RFC 8615 `/.well-known/security.txt`
+    let s3_bucket_fs = Arc::new(EmbeddedFs::from_files([
+        (
+            "my-page.png",
+            b"\x89PNG\r\n\x1a\nFAKE_S3_PNG_BYTES".as_slice(),
+        ),
+        (
+            "diagram.svg",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".as_slice(),
+        ),
+        (
+            ".well-known/security.txt",
+            b"Contact: security@grexie.com\n".as_slice(),
+        ),
+    ]));
     mounts.push(MountEntry::new("/s3", s3_bucket_fs, true));
 
+    let auth_secret = "test-pages-hmac-secret-0123456789abcdef";
     let spec = WorkerSpec::from_component(component)
+        .with_env(vec![
+            ("PAGES_AUTH_SECRET".to_string(), auth_secret.to_string()),
+            ("PAGES_TRUST_PROXY_HEADERS".to_string(), "1".to_string()),
+        ])
         .with_fs_policy(FsPolicy::MountTable(mounts))
         .with_net_policy(NetPolicy::Deny);
 
@@ -283,35 +326,72 @@ async fn grexie_pages_end_to_end_bundle_and_runtime() {
     assert!(auth_body.contains("Welcome Home"), "authored page missing");
 
     // 9. Access control: `draft: true` (404 public, 200 logged-in) and `groups: [admin]` (403 unauthorized, 200 admin)
+    //    Forged/unsigned proxy headers & cookies MUST be rejected, and `/login` MUST return 403 unless PAGES_DEV_LOGIN=1!
+    let (st, _, _) = http_request(addr, "GET", "/login", &[], None).await;
+    assert_eq!(st, 403, "/login must be disabled unless PAGES_DEV_LOGIN=1");
     let (st, _, _) = http_request(addr, "GET", "/wip/", &[], None).await;
     assert_eq!(st, 404, "draft must return 404 to public");
+    let (st, _, _) = http_request(
+        addr,
+        "GET",
+        "/wip/",
+        &[("x-pages-user", "forged"), ("x-pages-groups", "admin")],
+        None,
+    )
+    .await;
+    assert_eq!(st, 404, "unsigned proxy headers must be rejected");
+    let (st, _, _) = http_request(
+        addr,
+        "GET",
+        "/wip/",
+        &[("cookie", "pages_session=forged|admin")],
+        None,
+    )
+    .await;
+    assert_eq!(st, 404, "unsigned session cookie must be rejected");
+
+    let alice_sig = pages_proxy_sig(auth_secret, "alice", "editors");
     let (st, _, draft_logged_in) = http_request(
         addr,
         "GET",
         "/wip/",
-        &[("x-pages-user", "alice"), ("x-pages-groups", "editors")],
+        &[
+            ("x-pages-user", "alice"),
+            ("x-pages-groups", "editors"),
+            ("x-pages-auth-sig", &alice_sig),
+        ],
         None,
     )
     .await;
-    assert_eq!(st, 200, "draft must be visible to logged-in users");
+    assert_eq!(st, 200, "draft must be visible to authenticated users");
     assert!(draft_logged_in.contains("pab-draft"), "admin bar DRAFT pill missing");
 
     let (st, _, _) = http_request(addr, "GET", "/secret/", &[], None).await;
     assert_eq!(st, 403, "groups-restricted page must return 403 to public");
+    let bob_sig = pages_proxy_sig(auth_secret, "bob", "viewers");
     let (st, _, _) = http_request(
         addr,
         "GET",
         "/secret/",
-        &[("x-pages-user", "bob"), ("x-pages-groups", "viewers")],
+        &[
+            ("x-pages-user", "bob"),
+            ("x-pages-groups", "viewers"),
+            ("x-pages-auth-sig", &bob_sig),
+        ],
         None,
     )
     .await;
     assert_eq!(st, 403, "groups-restricted page must return 403 to non-member");
+    let tim_sig = pages_proxy_sig(auth_secret, "tim", "admin");
     let (st, _, secret_ok) = http_request(
         addr,
         "GET",
         "/secret/",
-        &[("x-pages-user", "tim"), ("x-pages-groups", "admin")],
+        &[
+            ("x-pages-user", "tim"),
+            ("x-pages-groups", "admin"),
+            ("x-pages-auth-sig", &tim_sig),
+        ],
         None,
     )
     .await;
@@ -319,6 +399,39 @@ async fn grexie_pages_end_to_end_bundle_and_runtime() {
     assert!(secret_ok.contains("Top secret content."));
 
     // 10. WordPress-style admin bar + live save to writable `/content` VFS
+    //     First verify path traversal & dotfile paths are rejected on BOTH GET & POST API endpoints!
+    for bad_path in ["../secret", "/.env", "//etc/passwd", "a/./b"] {
+        let (st, _, _) = http_request(
+            addr,
+            "GET",
+            &format!("/_pages/api/page?path={bad_path}"),
+            &[
+                ("x-pages-user", "tim"),
+                ("x-pages-groups", "admin"),
+                ("x-pages-auth-sig", &tim_sig),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(st, 400, "GET /_pages/api/page must reject bad path '{bad_path}'");
+
+        let bad_save = format!(r#"{{"path":"{bad_path}","markdown":"pwned"}}"#);
+        let (st, _, _) = http_request(
+            addr,
+            "POST",
+            "/_pages/api/save",
+            &[
+                ("x-pages-user", "tim"),
+                ("x-pages-groups", "admin"),
+                ("x-pages-auth-sig", &tim_sig),
+                ("content-type", "application/json"),
+            ],
+            Some(bad_save.as_bytes()),
+        )
+        .await;
+        assert_eq!(st, 400, "POST /_pages/api/save must reject bad path '{bad_path}'");
+    }
+
     let save_payload = r#"{"path":"/folder2/","markdown":"---\ntitle: Live Edited Folder Two\ndate: 2026-12-24\nauthor: tim-grexie\n---\n\nEdited via **WordPress-style** admin bar!"}"#;
     let (st, _, save_resp) = http_request(
         addr,
@@ -327,6 +440,7 @@ async fn grexie_pages_end_to_end_bundle_and_runtime() {
         &[
             ("x-pages-user", "tim"),
             ("x-pages-groups", "admin"),
+            ("x-pages-auth-sig", &tim_sig),
             ("content-type", "application/json"),
         ],
         Some(save_payload.as_bytes()),
@@ -340,14 +454,28 @@ async fn grexie_pages_end_to_end_bundle_and_runtime() {
     assert!(updated_body.contains("Live Edited Folder Two"), "live edit not reflected: {updated_body}");
     assert!(updated_body.contains("Edited via <strong>WordPress-style</strong> admin bar!"));
 
-    // 11. Arbitrary static asset `/my-page.png` streamed directly from S3 mount (`/s3/my-page.png`)
+    // 11. Arbitrary static asset `/my-page.png` and sandboxed `/diagram.svg` streamed from S3 mount
     let (st, png_hdrs, png_body) = http_request(addr, "GET", "/my-page.png", &[], None).await;
     assert_eq!(st, 200, "S3 static asset failed: {png_hdrs}");
     assert!(
         png_hdrs.to_ascii_lowercase().contains("content-type: image/png"),
         "expected image/png header: {png_hdrs}"
     );
+    assert!(
+        png_hdrs.to_ascii_lowercase().contains("x-content-type-options: nosniff"),
+        "expected nosniff header: {png_hdrs}"
+    );
     assert!(png_body.contains("FAKE_S3_PNG_BYTES"), "S3 PNG bytes mismatch");
+
+    let (st, svg_hdrs, _) = http_request(addr, "GET", "/diagram.svg", &[], None).await;
+    assert_eq!(st, 200);
+    assert!(svg_hdrs.to_ascii_lowercase().contains("content-security-policy: sandbox"));
+    assert!(svg_hdrs.to_ascii_lowercase().contains("x-content-type-options: nosniff"));
+
+    // RFC 8615 `/.well-known/` is allowed while all other dotfiles return 404
+    let (st, _, wk_body) = http_request(addr, "GET", "/.well-known/security.txt", &[], None).await;
+    assert_eq!(st, 200, "/.well-known/security.txt must be served");
+    assert!(wk_body.contains("security@grexie.com"));
 
     // 12. Dotfiles must NEVER be served (`404 Not Found`)
     for dotpath in ["/.categories.yml", "/.tags.yml", "/.authors.yml", "/.env", "/sub/.hidden"] {

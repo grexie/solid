@@ -13,16 +13,48 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
 use wasmtime_wasi_http::io::TokioIo;
 
 const MAX_RETAINED_WORKERS: usize = 256;
 const MAX_RETAINED_EVENTS: usize = 1024;
 const MAX_LOG_TAIL_BYTES: usize = 16 * 1024;
 const MAX_DEBUG_POST_BODY_BYTES: usize = 4 * 1024;
+const MAX_DEBUG_CONNS: usize = 64;
+const DEBUG_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Minimal `hyper::rt::Timer` backed by `tokio::time::Sleep` for HTTP header read timeouts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TokioTimer;
+
+struct TokioSleep(std::pin::Pin<Box<tokio::time::Sleep>>);
+
+impl std::future::Future for TokioSleep {
+    type Output = ();
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        self.0.as_mut().poll(cx)
+    }
+}
+
+impl hyper::rt::Sleep for TokioSleep {}
+
+impl hyper::rt::Timer for TokioTimer {
+    fn sleep(&self, duration: Duration) -> std::pin::Pin<Box<dyn hyper::rt::Sleep>> {
+        Box::pin(TokioSleep(Box::pin(tokio::time::sleep(duration))))
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> std::pin::Pin<Box<dyn hyper::rt::Sleep>> {
+        Box::pin(TokioSleep(Box::pin(tokio::time::sleep_until(
+            tokio::time::Instant::from_std(deadline),
+        ))))
+    }
+}
 
 /// Structured debug event emitted by the core runtime.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,7 +176,7 @@ impl DebugHub {
             detail,
         };
         {
-            let mut buf = self.inner.events.lock().unwrap();
+            let mut buf = self.inner.events.lock().unwrap_or_else(|e| e.into_inner());
             if buf.len() >= MAX_RETAINED_EVENTS {
                 buf.pop_front();
             }
@@ -181,8 +213,12 @@ impl DebugHub {
         };
 
         {
-            let mut map = self.inner.workers.lock().unwrap();
-            let mut order = self.inner.worker_order.lock().unwrap();
+            let mut map = self.inner.workers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut order = self
+                .inner
+                .worker_order
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             map.insert(
                 id,
                 TrackedWorker {
@@ -193,7 +229,16 @@ impl DebugHub {
             );
             order.push_back(id);
             while order.len() > MAX_RETAINED_WORKERS {
-                if let Some(oldest) = order.pop_front() {
+                // Evict completed/terminated workers FIRST so active running workers stay tracked.
+                if let Some(pos) = order.iter().position(|wid| {
+                    map.get(wid)
+                        .map(|w| w.control.current_state() != WorkerStateKind::Running)
+                        .unwrap_or(true)
+                }) {
+                    if let Some(evicted) = order.remove(pos) {
+                        map.remove(&evicted);
+                    }
+                } else if let Some(oldest) = order.pop_front() {
                     map.remove(&oldest);
                 }
             }
@@ -246,7 +291,13 @@ impl DebugHub {
         let stdout_tail = tail_utf8(&report.stdout, MAX_LOG_TAIL_BYTES);
         let stderr_tail = tail_utf8(&report.stderr, MAX_LOG_TAIL_BYTES);
 
-        if let Some(entry) = self.inner.workers.lock().unwrap().get_mut(&id) {
+        if let Some(entry) = self
+            .inner
+            .workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&id)
+        {
             entry.snapshot.state = state_str.clone();
             entry.snapshot.fuel_consumed = report.fuel_consumed;
             entry.snapshot.elapsed_ms = report.elapsed.as_secs_f64() * 1000.0;
@@ -323,7 +374,7 @@ solid_network_egress_bytes_total {}\n",
     }
 
     pub fn list_workers(&self) -> Vec<WorkerDebugSnapshot> {
-        let map = self.inner.workers.lock().unwrap();
+        let map = self.inner.workers.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<WorkerDebugSnapshot> = map
             .values()
             .map(|w| {
@@ -339,7 +390,7 @@ solid_network_egress_bytes_total {}\n",
     }
 
     pub fn get_worker(&self, id: u64) -> Option<WorkerDebugSnapshot> {
-        let map = self.inner.workers.lock().unwrap();
+        let map = self.inner.workers.lock().unwrap_or_else(|e| e.into_inner());
         map.get(&id).map(|w| {
             let mut snap = w.snapshot.clone();
             if w.control.current_state() == WorkerStateKind::Running {
@@ -354,7 +405,7 @@ solid_network_egress_bytes_total {}\n",
             .inner
             .workers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&id)
             .map(|w| w.control.clone())
             .ok_or_else(|| format!("worker {id} not found"))?;
@@ -368,7 +419,7 @@ solid_network_egress_bytes_total {}\n",
             .inner
             .workers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&id)
             .map(|w| w.control.clone())
             .ok_or_else(|| format!("worker {id} not found"))?;
@@ -378,7 +429,7 @@ solid_network_egress_bytes_total {}\n",
     }
 
     pub fn recent_events(&self, since_seq: u64, limit: usize) -> Vec<DebugEvent> {
-        let buf = self.inner.events.lock().unwrap();
+        let buf = self.inner.events.lock().unwrap_or_else(|e| e.into_inner());
         buf.iter()
             .filter(|e| e.seq > since_seq)
             .rev()
@@ -435,6 +486,8 @@ pub async fn start_debug_server(
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let expected_auth = Arc::new(format!("Bearer {auth_token}"));
 
+    let conn_sem = Arc::new(Semaphore::new(MAX_DEBUG_CONNS));
+
     let join = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -444,9 +497,14 @@ pub async fn start_debug_server(
                         Ok(v) => v,
                         Err(_) => continue,
                     };
+                    let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let hub_c = hub.clone();
                     let auth_c = expected_auth.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let io = TokioIo::new(stream);
                         let svc = hyper::service::service_fn(move |req| {
                             let hub_c = hub_c.clone();
@@ -457,9 +515,15 @@ pub async fn start_debug_server(
                                 )
                             }
                         });
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(io, svc)
-                            .await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(30),
+                            hyper::server::conn::http1::Builder::new()
+                                .timer(TokioTimer)
+                                .header_read_timeout(DEBUG_HEADER_READ_TIMEOUT)
+                                .keep_alive(false)
+                                .serve_connection(io, svc),
+                        )
+                        .await;
                     });
                 }
             }
@@ -547,25 +611,32 @@ async fn handle_debug_req(
             if parts.len() == 2 && parts[1] == "add-fuel" && method == hyper::Method::POST {
                 let mut incoming = req.into_body();
                 let mut body = BytesMut::new();
-                while let Some(frame_res) = incoming.frame().await {
-                    let frame = match frame_res {
-                        Ok(f) => f,
-                        Err(e) => {
-                            return json_resp(
-                                400,
-                                &serde_json::json!({"error": e.to_string()}).to_string(),
-                            );
+                let read_res = tokio::time::timeout(Duration::from_secs(10), async {
+                    while let Some(frame_res) = incoming.frame().await {
+                        let frame = match frame_res {
+                            Ok(f) => f,
+                            Err(e) => return Err((400u16, e.to_string())),
+                        };
+                        if let Ok(data) = frame.into_data() {
+                            if body.len().saturating_add(data.len()) > MAX_DEBUG_POST_BODY_BYTES {
+                                return Err((413u16, "request body exceeds 4 KiB limit".to_string()));
+                            }
+                            body.extend_from_slice(&data);
                         }
-                    };
-                    if let Ok(data) = frame.into_data() {
-                        if body.len().saturating_add(data.len()) > MAX_DEBUG_POST_BODY_BYTES {
-                            return json_resp(
-                                413,
-                                &serde_json::json!({"error": "request body exceeds 4 KiB limit"})
-                                    .to_string(),
-                            );
-                        }
-                        body.extend_from_slice(&data);
+                    }
+                    Ok(())
+                })
+                .await;
+                match read_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err((code, msg))) => {
+                        return json_resp(code, &serde_json::json!({"error": msg}).to_string());
+                    }
+                    Err(_) => {
+                        return json_resp(
+                            408,
+                            &serde_json::json!({"error": "request body read timed out"}).to_string(),
+                        );
                     }
                 }
                 #[derive(Deserialize)]

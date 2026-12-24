@@ -28,15 +28,25 @@ struct OpenFile {
 pub const DEFAULT_MEMFS_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 /// Default single-file byte quota in a `MemFs` (16 MiB).
 pub const DEFAULT_MEMFS_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+/// Default maximum number of files + directories in a `MemFs`.
+pub const DEFAULT_MEMFS_MAX_ENTRIES: usize = 4096;
+/// Default maximum path length in bytes in a `MemFs`.
+pub const DEFAULT_MEMFS_MAX_PATH_BYTES: usize = 4096;
+/// Default maximum cumulative path/metadata bytes across all entries in a `MemFs` (4 MiB).
+pub const DEFAULT_MEMFS_MAX_PATH_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+/// Default maximum concurrent open handles in a `MemFs`.
+pub const DEFAULT_MEMFS_MAX_HANDLES: usize = 1024;
 
 #[derive(Debug)]
 struct MemState {
     nodes: BTreeMap<String, MemNode>,
     total_bytes: usize,
+    total_path_bytes: usize,
 }
 
 /// Thread-safe in-memory `VirtualFs` implementation for isolated workers and tests,
-/// enforcing strict per-file and total byte quotas to prevent host OOM.
+/// enforcing strict per-file, total byte, entry count, path byte, and open-handle quotas
+/// to prevent host OOM.
 #[derive(Debug)]
 pub struct MemFs {
     state: RwLock<MemState>,
@@ -44,6 +54,10 @@ pub struct MemFs {
     next_handle: AtomicU64,
     max_total_bytes: usize,
     max_file_bytes: usize,
+    max_entries: usize,
+    max_path_bytes: usize,
+    max_path_total_bytes: usize,
+    max_handles: usize,
 }
 
 impl Default for MemFs {
@@ -69,12 +83,29 @@ impl MemFs {
             state: RwLock::new(MemState {
                 nodes,
                 total_bytes: 0,
+                total_path_bytes: 0,
             }),
             handles: RwLock::new(HashMap::new()),
             next_handle: AtomicU64::new(1),
             max_total_bytes,
             max_file_bytes,
+            max_entries: DEFAULT_MEMFS_MAX_ENTRIES,
+            max_path_bytes: DEFAULT_MEMFS_MAX_PATH_BYTES,
+            max_path_total_bytes: DEFAULT_MEMFS_MAX_PATH_TOTAL_BYTES,
+            max_handles: DEFAULT_MEMFS_MAX_HANDLES,
         }
+    }
+
+    pub fn with_entry_limits(
+        mut self,
+        max_entries: usize,
+        max_path_bytes: usize,
+        max_handles: usize,
+    ) -> Self {
+        self.max_entries = max_entries.max(1);
+        self.max_path_bytes = max_path_bytes.max(1);
+        self.max_handles = max_handles.max(1);
+        self
     }
 
     pub fn max_total_bytes(&self) -> usize {
@@ -159,7 +190,23 @@ fn ensure_parents(nodes: &mut BTreeMap<String, MemNode>, key: &str) {
 #[async_trait]
 impl VirtualFs for MemFs {
     async fn open(&self, path: &str, flags: OpenFlags) -> FsResult<VfsHandle> {
+        if path.contains('\0') {
+            return Err(FsError::InvalidPath(path.to_string()));
+        }
         let key = clean_rel(path);
+        if key.len() > self.max_path_bytes {
+            return Err(FsError::InvalidPath(format!(
+                "path length {} exceeds max_path_bytes {}",
+                key.len(),
+                self.max_path_bytes
+            )));
+        }
+        if self.handles.read().unwrap().len() >= self.max_handles {
+            return Err(FsError::Io(format!(
+                "MemFs open handle limit ({}) reached",
+                self.max_handles
+            )));
+        }
         let mut st = self.state.write().unwrap();
 
         match st.nodes.get_mut(&key) {
@@ -181,6 +228,19 @@ impl VirtualFs for MemFs {
             }
             None => {
                 if flags.create && !flags.directory {
+                    if st.nodes.len() >= self.max_entries {
+                        return Err(FsError::Io(format!(
+                            "MemFs entry limit ({}) reached",
+                            self.max_entries
+                        )));
+                    }
+                    let new_path_bytes = st.total_path_bytes.saturating_add(key.len());
+                    if new_path_bytes > self.max_path_total_bytes {
+                        return Err(FsError::Io(format!(
+                            "MemFs path metadata quota ({}) exceeded",
+                            self.max_path_total_bytes
+                        )));
+                    }
                     // Parent directory must exist.
                     if let Some(parent) = parent_of(&key) {
                         match st.nodes.get(&parent) {
@@ -189,6 +249,7 @@ impl VirtualFs for MemFs {
                             None => return Err(FsError::NotFound(parent)),
                         }
                     }
+                    st.total_path_bytes = new_path_bytes;
                     st.nodes.insert(
                         key.clone(),
                         MemNode::File {
@@ -462,13 +523,36 @@ impl VirtualFs for MemFs {
     }
 
     async fn create_dir(&self, path: &str) -> FsResult<()> {
+        if path.contains('\0') {
+            return Err(FsError::InvalidPath(path.to_string()));
+        }
         let key = clean_rel(path);
         if key.is_empty() {
             return Err(FsError::AlreadyExists("/".to_string()));
         }
+        if key.len() > self.max_path_bytes {
+            return Err(FsError::InvalidPath(format!(
+                "path length {} exceeds max_path_bytes {}",
+                key.len(),
+                self.max_path_bytes
+            )));
+        }
         let mut st = self.state.write().unwrap();
         if st.nodes.contains_key(&key) {
             return Err(FsError::AlreadyExists(key));
+        }
+        if st.nodes.len() >= self.max_entries {
+            return Err(FsError::Io(format!(
+                "MemFs entry limit ({}) reached",
+                self.max_entries
+            )));
+        }
+        let new_path_bytes = st.total_path_bytes.saturating_add(key.len());
+        if new_path_bytes > self.max_path_total_bytes {
+            return Err(FsError::Io(format!(
+                "MemFs path metadata quota ({}) exceeded",
+                self.max_path_total_bytes
+            )));
         }
         if let Some(parent) = parent_of(&key) {
             match st.nodes.get(&parent) {
@@ -477,6 +561,7 @@ impl VirtualFs for MemFs {
                 None => return Err(FsError::NotFound(parent)),
             }
         }
+        st.total_path_bytes = new_path_bytes;
         st.nodes.insert(
             key,
             MemNode::Dir {
@@ -499,12 +584,14 @@ impl VirtualFs for MemFs {
                     return Err(FsError::NotEmpty(key));
                 }
                 st.nodes.remove(&key);
+                st.total_path_bytes = st.total_path_bytes.saturating_sub(key.len());
                 Ok(())
             }
             Some(MemNode::File { data, .. }) => {
                 let freed = data.len();
                 st.nodes.remove(&key);
                 st.total_bytes = st.total_bytes.saturating_sub(freed);
+                st.total_path_bytes = st.total_path_bytes.saturating_sub(key.len());
                 Ok(())
             }
             None => Err(FsError::NotFound(key)),

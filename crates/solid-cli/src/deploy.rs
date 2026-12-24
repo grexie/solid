@@ -622,6 +622,13 @@ pub(crate) async fn http_request_url(
     http_request_raw(scheme, host, port, method, pq, headers, body).await
 }
 
+fn reject_crlf(label: &str, val: &str) -> Result<()> {
+    if val.contains('\r') || val.contains('\n') || val.contains('\0') {
+        bail!("forbidden CR/LF/NUL character in HTTP {label}");
+    }
+    Ok(())
+}
+
 /// Minimal pure-Rust HTTP/1.1 + rustls HTTPS client (zero external curl dependency).
 pub(crate) async fn http_request_raw(
     scheme: &str,
@@ -632,6 +639,31 @@ pub(crate) async fn http_request_raw(
     headers: &[(String, String)],
     body: &[u8],
 ) -> Result<TunnelHttpResponse> {
+    let addr = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("failed to resolve {host}:{port}"))?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("no addresses resolved for {host}:{port}"))?;
+    http_request_raw_pinned(scheme, host, port, addr, method, path_and_query, headers, body).await
+}
+
+/// Pure-Rust HTTP/1.1 + rustls HTTPS client connecting directly to a pre-validated `SocketAddr`,
+/// rejecting CR/LF header injection and capping response body size.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn http_request_raw_pinned(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    pinned_addr: std::net::SocketAddr,
+    method: &str,
+    path_and_query: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<TunnelHttpResponse> {
+    reject_crlf("method", method)?;
+    reject_crlf("path", path_and_query)?;
+    reject_crlf("host", host)?;
+
     let host_hdr = if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
         host.to_string()
     } else {
@@ -641,8 +673,14 @@ pub(crate) async fn http_request_raw(
         "{method} {path_and_query} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: solid-cli/0.1\r\nAccept-Encoding: identity\r\n"
     );
     for (k, v) in headers {
+        reject_crlf("header name", k)?;
+        reject_crlf("header value", v)?;
         let kl = k.to_ascii_lowercase();
-        if kl == "host" || kl == "content-length" || kl == "connection" {
+        if kl == "host"
+            || kl == "content-length"
+            || kl == "connection"
+            || kl == "transfer-encoding"
+        {
             continue;
         }
         raw.push_str(&format!("{k}: {v}\r\n"));
@@ -652,10 +690,13 @@ pub(crate) async fn http_request_raw(
         body.len()
     ));
 
-    let tcp = TcpStream::connect((host, port))
+    const RAW_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    let tcp = tokio::time::timeout(RAW_HTTP_TIMEOUT, TcpStream::connect(pinned_addr))
         .await
-        .with_context(|| format!("failed to connect to {host}:{port}"))?;
+        .with_context(|| format!("timed out connecting to {host}:{port} ({pinned_addr})"))?
+        .with_context(|| format!("failed to connect to {host}:{port} ({pinned_addr})"))?;
 
+    let max_resp = crate::stack_runner::MAX_RAW_HTTP_RESPONSE_BYTES;
     let mut resp_buf = Vec::new();
     if scheme == "https" {
         let mut roots = rustls::RootCertStore::empty();
@@ -667,23 +708,51 @@ pub(crate) async fn http_request_raw(
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
-        let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+        let sni_host = solid_core::net::normalize_host(host);
+        let server_name = rustls::pki_types::ServerName::try_from(sni_host)
             .map_err(|_| anyhow::anyhow!("invalid TLS hostname '{host}'"))?;
-        let mut tls = connector.connect(server_name, tcp).await?;
-        tls.write_all(raw.as_bytes()).await?;
-        if !body.is_empty() {
-            tls.write_all(body).await?;
-        }
-        tls.flush().await?;
-        let _ = tls.read_to_end(&mut resp_buf).await;
+        let mut tls = tokio::time::timeout(RAW_HTTP_TIMEOUT, connector.connect(server_name, tcp))
+            .await
+            .with_context(|| format!("TLS handshake timed out for {host}:{port}"))??;
+        tokio::time::timeout(RAW_HTTP_TIMEOUT, async {
+            tls.write_all(raw.as_bytes()).await?;
+            if !body.is_empty() {
+                tls.write_all(body).await?;
+            }
+            tls.flush().await
+        })
+        .await
+        .with_context(|| format!("HTTPS write timed out for {host}:{port}"))??;
+        tokio::time::timeout(
+            RAW_HTTP_TIMEOUT,
+            (&mut tls)
+                .take((max_resp + 1) as u64)
+                .read_to_end(&mut resp_buf),
+        )
+        .await
+        .with_context(|| format!("HTTPS read timed out for {host}:{port}"))??;
     } else {
         let mut tcp = tcp;
-        tcp.write_all(raw.as_bytes()).await?;
-        if !body.is_empty() {
-            tcp.write_all(body).await?;
-        }
-        tcp.flush().await?;
-        let _ = tcp.read_to_end(&mut resp_buf).await;
+        tokio::time::timeout(RAW_HTTP_TIMEOUT, async {
+            tcp.write_all(raw.as_bytes()).await?;
+            if !body.is_empty() {
+                tcp.write_all(body).await?;
+            }
+            tcp.flush().await
+        })
+        .await
+        .with_context(|| format!("HTTP write timed out for {host}:{port}"))??;
+        tokio::time::timeout(
+            RAW_HTTP_TIMEOUT,
+            (&mut tcp)
+                .take((max_resp + 1) as u64)
+                .read_to_end(&mut resp_buf),
+        )
+        .await
+        .with_context(|| format!("HTTP read timed out for {host}:{port}"))??;
+    }
+    if resp_buf.len() > max_resp {
+        bail!("HTTP response from {host}:{port} exceeded maximum {max_resp} bytes");
     }
 
     parse_raw_http_response(&resp_buf)

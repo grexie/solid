@@ -18,233 +18,30 @@ use http_body_util::{BodyExt, Full};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use solid_core::{
-    DirEntry, FileStat, FileType, FsError, FsPolicy, FsResult, HttpServerHandle, MeteringConfig,
-    MountEntry, NetPolicy, NetworkTunnel, OpenFlags, SolidEngine, Supervisor, TunnelHttpRequest,
-    TunnelHttpResponse, VfsHandle, VirtualFs, WorkerSpec,
+    FsPolicy, HostDirFs, HttpServerHandle, MeteringConfig, MountEntry, NetPolicy, NetworkTunnel,
+    SolidEngine, Supervisor, TunnelHttpRequest, TunnelHttpResponse, WorkerSpec,
 };
 use solid_pkg::{
     is_solid_bundle, load_solid_bundle_bytes, package_bundle, parse_bind_spec,
-    validate_bind_socket_addr, PackedBundle, SolidArtifact, SolidStackManifest, StackVnetTopology,
+    resolve_confined_path, validate_bind_socket_addr, PackedBundle, SolidArtifact,
+    SolidStackManifest, StackVnetTopology,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-/// Host-directory-backed `VirtualFs` for local stack volumes, enforcing path containment and `:ro`.
-pub struct HostDirFs {
-    root: PathBuf,
-    readonly: bool,
-    next_handle: AtomicU64,
-    handles: RwLock<HashMap<VfsHandle, OpenHostFile>>,
-}
+/// Hard cap on raw HTTP response bytes read by local stack vnet / gateway forwarders (64 MiB).
+pub(crate) const MAX_RAW_HTTP_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
-struct OpenHostFile {
-    path: PathBuf,
-    writable: bool,
-    is_dir: bool,
-}
-
-impl HostDirFs {
-    pub fn open_dir(root: PathBuf, readonly: bool) -> Result<Self> {
-        std::fs::create_dir_all(&root)
-            .with_context(|| format!("failed to create volume directory '{}'", root.display()))?;
-        let canonical = root.canonicalize().unwrap_or(root);
-        Ok(Self {
-            root: canonical,
-            readonly,
-            next_handle: AtomicU64::new(1),
-            handles: RwLock::new(HashMap::new()),
-        })
+fn validate_no_crlf(label: &str, val: &str) -> Result<()> {
+    if val.contains('\r') || val.contains('\n') || val.contains('\0') {
+        bail!("forbidden CR/LF/NUL character in HTTP {label}");
     }
-
-    fn resolve_path(&self, rel: &str) -> FsResult<PathBuf> {
-        let mut p = self.root.clone();
-        for seg in rel.split('/') {
-            match seg {
-                "" | "." => continue,
-                ".." => return Err(FsError::PermissionDenied(format!("path escape: {rel}"))),
-                s => p.push(s),
-            }
-        }
-        Ok(p)
-    }
-}
-
-#[async_trait]
-impl VirtualFs for HostDirFs {
-    async fn open(&self, path: &str, flags: OpenFlags) -> FsResult<VfsHandle> {
-        let writable = flags.write || flags.create || flags.truncate || flags.append;
-        if writable && self.readonly {
-            return Err(FsError::ReadOnly);
-        }
-        let target = self.resolve_path(path)?;
-
-        if flags.directory || target.is_dir() {
-            let h = self.next_handle.fetch_add(1, Ordering::Relaxed);
-            self.handles.write().unwrap().insert(
-                h,
-                OpenHostFile {
-                    path: target,
-                    writable: false,
-                    is_dir: true,
-                },
-            );
-            return Ok(h);
-        }
-
-        if flags.create || flags.truncate {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| FsError::Io(e.to_string()))?;
-            }
-            if flags.truncate || !target.exists() {
-                std::fs::write(&target, &[]).map_err(|e| FsError::Io(e.to_string()))?;
-            }
-        } else if !target.exists() {
-            return Err(FsError::NotFound(path.to_string()));
-        }
-
-        let h = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        self.handles.write().unwrap().insert(
-            h,
-            OpenHostFile {
-                path: target,
-                writable,
-                is_dir: false,
-            },
-        );
-        Ok(h)
-    }
-
-    async fn read(&self, handle: VfsHandle, offset: u64, len: usize) -> FsResult<Vec<u8>> {
-        let path = {
-            let map = self.handles.read().unwrap();
-            let f = map.get(&handle).ok_or(FsError::InvalidHandle(handle))?;
-            if f.is_dir {
-                return Err(FsError::IsDirectory(f.path.display().to_string()));
-            }
-            f.path.clone()
-        };
-        let bytes = std::fs::read(&path).map_err(|e| FsError::Io(e.to_string()))?;
-        let start = (offset as usize).min(bytes.len());
-        let end = start.saturating_add(len).min(bytes.len());
-        Ok(bytes[start..end].to_vec())
-    }
-
-    async fn write(&self, handle: VfsHandle, offset: u64, data: &[u8]) -> FsResult<usize> {
-        if self.readonly {
-            return Err(FsError::ReadOnly);
-        }
-        let path = {
-            let map = self.handles.read().unwrap();
-            let f = map.get(&handle).ok_or(FsError::InvalidHandle(handle))?;
-            if f.is_dir {
-                return Err(FsError::IsDirectory(f.path.display().to_string()));
-            }
-            if !f.writable {
-                return Err(FsError::PermissionDenied("file opened read-only".into()));
-            }
-            f.path.clone()
-        };
-        let mut buf = std::fs::read(&path).unwrap_or_default();
-        let start = if offset == u64::MAX {
-            buf.len()
-        } else {
-            offset as usize
-        };
-        let end = start
-            .checked_add(data.len())
-            .ok_or_else(|| FsError::Io("write offset overflow".into()))?;
-        if buf.len() < end {
-            buf.resize(end, 0);
-        }
-        buf[start..end].copy_from_slice(data);
-        std::fs::write(&path, &buf).map_err(|e| FsError::Io(e.to_string()))?;
-        Ok(data.len())
-    }
-
-    async fn set_size(&self, handle: VfsHandle, size: u64) -> FsResult<()> {
-        if self.readonly {
-            return Err(FsError::ReadOnly);
-        }
-        let path = {
-            let map = self.handles.read().unwrap();
-            let f = map.get(&handle).ok_or(FsError::InvalidHandle(handle))?;
-            if !f.writable {
-                return Err(FsError::PermissionDenied("file opened read-only".into()));
-            }
-            f.path.clone()
-        };
-        let mut buf = std::fs::read(&path).unwrap_or_default();
-        buf.resize(size as usize, 0);
-        std::fs::write(&path, &buf).map_err(|e| FsError::Io(e.to_string()))?;
-        Ok(())
-    }
-
-    async fn stat(&self, path: &str) -> FsResult<FileStat> {
-        let target = self.resolve_path(path)?;
-        let meta = std::fs::metadata(&target).map_err(|_| FsError::NotFound(path.to_string()))?;
-        Ok(FileStat {
-            file_type: if meta.is_dir() {
-                FileType::Directory
-            } else {
-                FileType::File
-            },
-            size: if meta.is_dir() { 0 } else { meta.len() },
-            readonly: self.readonly || meta.permissions().readonly(),
-            modified: meta.modified().ok(),
-            accessed: meta.accessed().ok(),
-        })
-    }
-
-    async fn readdir(&self, path: &str) -> FsResult<Vec<DirEntry>> {
-        let target = self.resolve_path(path)?;
-        let rd = std::fs::read_dir(&target).map_err(|_| FsError::NotFound(path.to_string()))?;
-        let mut out = Vec::new();
-        for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let file_type = if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                FileType::Directory
-            } else {
-                FileType::File
-            };
-            out.push(DirEntry { name, file_type });
-        }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(out)
-    }
-
-    async fn create_dir(&self, path: &str) -> FsResult<()> {
-        if self.readonly {
-            return Err(FsError::ReadOnly);
-        }
-        let target = self.resolve_path(path)?;
-        std::fs::create_dir_all(&target).map_err(|e| FsError::Io(e.to_string()))
-    }
-
-    async fn remove(&self, path: &str) -> FsResult<()> {
-        if self.readonly {
-            return Err(FsError::ReadOnly);
-        }
-        let target = self.resolve_path(path)?;
-        if target == self.root {
-            return Err(FsError::PermissionDenied("cannot remove volume root".into()));
-        }
-        if target.is_dir() {
-            std::fs::remove_dir_all(&target).map_err(|e| FsError::Io(e.to_string()))
-        } else {
-            std::fs::remove_file(&target).map_err(|e| FsError::Io(e.to_string()))
-        }
-    }
-
-    async fn close(&self, handle: VfsHandle) -> FsResult<()> {
-        self.handles.write().unwrap().remove(&handle);
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Builds or loads a service's `.solid` artifact bytes from its `solid` or `build` path in
@@ -257,7 +54,12 @@ pub fn build_or_load_service_solid(
     source_path: &str,
     base_dir: &Path,
 ) -> Result<Vec<u8>> {
-    let resolved = base_dir.join(source_path);
+    let resolved = resolve_confined_path(base_dir, source_path).with_context(|| {
+        format!(
+            "service '{service_name}' source path '{source_path}' escapes stack directory '{}'",
+            base_dir.display()
+        )
+    })?;
     let manifest_path = if resolved.is_dir() {
         let m = resolved.join("solid.toml");
         if m.is_file() {
@@ -362,15 +164,32 @@ impl NetworkTunnel for LocalStackVnetTunnel {
             );
         }
 
-        // External HTTP/HTTPS fallback in local mode.
+        // External HTTP/HTTPS fallback in local mode (enforces SSRF IP blocklist & pinned IP!).
         let scheme = uri.scheme_str().unwrap_or("http");
         let port = uri
             .port_u16()
             .unwrap_or(if scheme == "https" { 443 } else { 80 });
-        crate::deploy::http_request_raw(
+        let norm_host = solid_core::net::normalize_host(&host);
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((norm_host.as_str(), port))
+            .await
+            .with_context(|| format!("failed to resolve external host '{host}'"))?
+            .collect();
+        if addrs.is_empty() {
+            bail!("external host '{host}' resolved to no addresses");
+        }
+        for addr in &addrs {
+            if solid_core::net::is_blocked_ssrf_ip(addr.ip()) {
+                bail!(
+                    "external egress to blocked private/internal IP {} (host '{host}') is forbidden",
+                    addr.ip()
+                );
+            }
+        }
+        crate::deploy::http_request_raw_pinned(
             scheme,
             &host,
             port,
+            addrs[0],
             &req.method,
             path_and_query,
             &req.headers,
@@ -388,14 +207,24 @@ async fn forward_http_raw(
     headers: &[(String, String)],
     body: &[u8],
 ) -> Result<TunnelHttpResponse> {
+    validate_no_crlf("method", method)?;
+    validate_no_crlf("path", path_and_query)?;
+    validate_no_crlf("host header", host_hdr)?;
+
     let mut stream = TcpStream::connect(addr)
         .await
         .with_context(|| format!("failed to connect to local stack service at {addr}"))?;
 
     let mut raw = format!("{method} {path_and_query} HTTP/1.1\r\nHost: {host_hdr}\r\n");
     for (k, v) in headers {
+        validate_no_crlf("header name", k)?;
+        validate_no_crlf("header value", v)?;
         let lower = k.to_ascii_lowercase();
-        if lower == "host" || lower == "content-length" || lower == "connection" {
+        if lower == "host"
+            || lower == "content-length"
+            || lower == "connection"
+            || lower == "transfer-encoding"
+        {
             continue;
         }
         raw.push_str(&format!("{k}: {v}\r\n"));
@@ -410,9 +239,20 @@ async fn forward_http_raw(
     }
 
     let mut resp_buf = Vec::new();
-    tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut resp_buf))
-        .await
-        .context("local stack vnet call timed out")??;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        (&mut stream)
+            .take((MAX_RAW_HTTP_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut resp_buf),
+    )
+    .await
+    .context("local stack vnet call timed out")??;
+    if resp_buf.len() > MAX_RAW_HTTP_RESPONSE_BYTES {
+        bail!(
+            "local stack HTTP response exceeded maximum {} bytes",
+            MAX_RAW_HTTP_RESPONSE_BYTES
+        );
+    }
     parse_raw_http_response(&resp_buf)
 }
 
@@ -571,14 +411,101 @@ pub async fn cmd_run_stack(
             (art.component_bytes, Vec::new())
         };
 
-        // Mount stack volumes (or local bind paths) with `:ro` enforcement!
+        // Mount stack volumes (or local bind paths) with `:ro` enforcement using solid_core::HostDirFs!
         for vol in &svc_spec.volumes {
             let host_dir = if vol.source.starts_with('.') || vol.source.starts_with('/') {
-                base_dir.join(&vol.source)
+                let rel = vol.source.trim_start_matches("./");
+                if vol.source.starts_with('/') || rel.is_empty() && vol.source != "." {
+                    bail!(
+                        "absolute or invalid volume source '{}' is forbidden in service '{svc_name}'",
+                        vol.source
+                    );
+                }
+                // Validate every path component and verify no existing ancestor is a symlink
+                // before creating a missing bind-mount directory, then fail closed via
+                // `resolve_confined_path` (never fall back to unconfined `base_dir.join`).
+                let rel_path = Path::new(rel);
+                if rel_path.is_absolute() {
+                    bail!(
+                        "absolute volume source '{}' is forbidden in service '{svc_name}'",
+                        vol.source
+                    );
+                }
+                let mut cur = base_dir.to_path_buf();
+                let mut cleaned = PathBuf::new();
+                for comp in rel_path.components() {
+                    match comp {
+                        std::path::Component::Normal(seg) => {
+                            cleaned.push(seg);
+                            cur.push(seg);
+                            match std::fs::symlink_metadata(&cur) {
+                                Ok(meta) => {
+                                    if meta.file_type().is_symlink() {
+                                        bail!(
+                                            "symlink forbidden in volume source '{}' for service '{svc_name}'",
+                                            vol.source
+                                        );
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                    std::fs::create_dir(&cur).with_context(|| {
+                                        format!("failed to create volume directory '{}'", cur.display())
+                                    })?;
+                                }
+                                Err(e) => {
+                                    return Err(e).with_context(|| {
+                                        format!("failed to inspect volume path '{}'", cur.display())
+                                    });
+                                }
+                            }
+                        }
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_) => {
+                            bail!(
+                                "path traversal '{}' is forbidden in volume source for service '{svc_name}'",
+                                vol.source
+                            );
+                        }
+                    }
+                }
+                let rel_str = cleaned.to_str().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "non-UTF-8 volume source '{}' in service '{svc_name}'",
+                        vol.source
+                    )
+                })?;
+                resolve_confined_path(base_dir, rel_str).with_context(|| {
+                    format!(
+                        "volume source '{}' escapes stack base directory for service '{svc_name}'",
+                        vol.source
+                    )
+                })?
             } else {
-                volumes_root.join(&vol.source)
+                if vol.source.is_empty()
+                    || vol.source.contains('/')
+                    || vol.source.contains('\\')
+                    || vol.source.contains("..")
+                    || vol.source.starts_with('.')
+                {
+                    bail!(
+                        "invalid named volume '{}' in service '{svc_name}'",
+                        vol.source
+                    );
+                }
+                let vdir = volumes_root.join(&vol.source);
+                std::fs::create_dir_all(&vdir).with_context(|| {
+                    format!("failed to create volume directory '{}'", vdir.display())
+                })?;
+                resolve_confined_path(&volumes_root, &vol.source).with_context(|| {
+                    format!(
+                        "named volume '{}' escapes stack volumes root for service '{svc_name}'",
+                        vol.source
+                    )
+                })?
             };
-            let fs = Arc::new(HostDirFs::open_dir(host_dir, vol.read_only)?);
+            let fs = Arc::new(HostDirFs::new(host_dir, vol.read_only)?);
             mounts.push(MountEntry::new(&vol.target, fs, vol.read_only));
         }
 
@@ -1032,13 +959,15 @@ impl hyper::rt::Write for TokioIoCompat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solid_core::{FsError, OpenFlags, VirtualFs};
 
     #[tokio::test]
     async fn host_dir_fs_enforces_readonly_and_containment() {
         let tmp = std::env::temp_dir().join(format!("solid_hostdir_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
 
-        let rw = HostDirFs::open_dir(tmp.clone(), false).unwrap();
+        let rw = HostDirFs::new(tmp.clone(), false).unwrap();
         let h = rw.open("hello.txt", OpenFlags::read_write_create()).await.unwrap();
         rw.write(h, 0, b"stack-data").await.unwrap();
         rw.close(h).await.unwrap();
@@ -1050,7 +979,7 @@ mod tests {
         ));
 
         // Read-only mount can read but rejects writes/deletes with ReadOnly!
-        let ro = HostDirFs::open_dir(tmp.clone(), true).unwrap();
+        let ro = HostDirFs::new(tmp.clone(), true).unwrap();
         let hr = ro.open("hello.txt", OpenFlags::read_only()).await.unwrap();
         let data = ro.read(hr, 0, 64).await.unwrap();
         assert_eq!(data, b"stack-data");

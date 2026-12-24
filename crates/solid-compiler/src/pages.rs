@@ -91,8 +91,17 @@ pub fn compile_pages_tree(
 
     let mut watched_files = Vec::new();
     let solid_toml = project_root.join("solid.toml");
-    if solid_toml.is_file() {
-        watched_files.push(solid_toml);
+    if let Ok(meta) = std::fs::symlink_metadata(&solid_toml) {
+        if meta.file_type().is_symlink() {
+            return Err(CompilerError::Resolve {
+                specifier: solid_toml.display().to_string(),
+                from: project_root.clone(),
+                reason: "refusing symlinked solid.toml manifest".to_string(),
+            });
+        }
+        if meta.is_file() {
+            watched_files.push(solid_toml);
+        }
     }
     let manifest = load_sibling_solid_toml(&project_root, &artifact_name)?;
 
@@ -410,15 +419,31 @@ pub fn resolve_import_rel_path(base_dir: &str, raw_target: &str) -> Option<Strin
     Some(stack.join("/"))
 }
 
+/// Maximum total expanded bytes produced across `[import ...]` directives for a single page (2 MiB).
+const MAX_IMPORT_EXPANDED_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum total `[import ...]` directive expansions performed for a single page.
+const MAX_IMPORT_EXPAND_COUNT: usize = 256;
+
 /// Expands `[import ../../file.md]` directives at the current position, skipping
-/// fenced code blocks and inline code spans, with recursion depth limit & cycle guard.
+/// fenced code blocks and inline code spans, with recursion depth limit, cycle guard,
+/// and cumulative output byte / expansion count caps (anti-DAG-bomb).
 pub fn expand_markdown_imports(
     md: &str,
     base_dir: &str,
     vfs_files: &BTreeMap<String, Vec<u8>>,
 ) -> String {
     let mut visited = HashSet::new();
-    expand_markdown_imports_inner(md, base_dir, vfs_files, &mut visited, 0)
+    let mut total_bytes = md.len();
+    let mut expand_count = 0usize;
+    expand_markdown_imports_inner(
+        md,
+        base_dir,
+        vfs_files,
+        &mut visited,
+        0,
+        &mut total_bytes,
+        &mut expand_count,
+    )
 }
 
 fn expand_markdown_imports_inner(
@@ -427,8 +452,14 @@ fn expand_markdown_imports_inner(
     vfs_files: &BTreeMap<String, Vec<u8>>,
     visited: &mut HashSet<String>,
     depth: usize,
+    total_bytes: &mut usize,
+    expand_count: &mut usize,
 ) -> String {
-    if depth >= 16 || !md.contains("[import ") {
+    if depth >= 16
+        || *expand_count >= MAX_IMPORT_EXPAND_COUNT
+        || *total_bytes >= MAX_IMPORT_EXPANDED_BYTES
+        || !md.contains("[import ")
+    {
         return md.to_string();
     }
     let mut out = String::with_capacity(md.len());
@@ -475,27 +506,38 @@ fn expand_markdown_imports_inner(
                     let target_raw = &line[i + 8..i + 8 + close_rel];
                     if !target_raw.contains('\n') && !target_raw.contains('[') {
                         if let Some(resolved) = resolve_import_rel_path(base_dir, target_raw) {
-                            if !visited.contains(&resolved) {
+                            if !visited.contains(&resolved)
+                                && *expand_count < MAX_IMPORT_EXPAND_COUNT
+                                && *total_bytes < MAX_IMPORT_EXPANDED_BYTES
+                            {
                                 if let Some(raw_bytes) = vfs_files.get(&resolved) {
                                     if let Ok(imported_raw) = std::str::from_utf8(raw_bytes) {
-                                        visited.insert(resolved.clone());
                                         let imported_body = if resolved.ends_with(".md") {
                                             parse_frontmatter(imported_raw).1
                                         } else {
                                             imported_raw
                                         };
-                                        let child_dir = parent_dir_of(&resolved);
-                                        let expanded = expand_markdown_imports_inner(
-                                            imported_body,
-                                            child_dir,
-                                            vfs_files,
-                                            visited,
-                                            depth + 1,
-                                        );
-                                        visited.remove(&resolved);
-                                        out.push_str(expanded.trim_end_matches('\n'));
-                                        i += 8 + close_rel + 1;
-                                        continue;
+                                        let next_bytes =
+                                            total_bytes.saturating_add(imported_body.len());
+                                        if next_bytes <= MAX_IMPORT_EXPANDED_BYTES {
+                                            *expand_count += 1;
+                                            *total_bytes = next_bytes;
+                                            visited.insert(resolved.clone());
+                                            let child_dir = parent_dir_of(&resolved);
+                                            let expanded = expand_markdown_imports_inner(
+                                                imported_body,
+                                                child_dir,
+                                                vfs_files,
+                                                visited,
+                                                depth + 1,
+                                                total_bytes,
+                                                expand_count,
+                                            );
+                                            visited.remove(&resolved);
+                                            out.push_str(expanded.trim_end_matches('\n'));
+                                            i += 8 + close_rel + 1;
+                                            continue;
+                                        }
                                     }
                                 }
                             }
@@ -1135,9 +1177,18 @@ fn collect_pages_dir(
         {
             continue;
         }
-        if p.is_dir() {
+        let meta = std::fs::symlink_metadata(&p).map_err(|e| {
+            CompilerError::Codegen(format!("failed to stat '{}': {e}", p.display()))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(CompilerError::Codegen(format!(
+                "symlinks are forbidden in Grexie Pages source tree: '{}'",
+                p.display()
+            )));
+        }
+        if meta.is_dir() {
             collect_pages_dir(root, &p, out)?;
-        } else if p.is_file() {
+        } else if meta.is_file() {
             let rel = p
                 .strip_prefix(root)
                 .unwrap_or(&p)

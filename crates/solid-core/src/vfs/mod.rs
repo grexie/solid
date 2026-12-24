@@ -123,6 +123,14 @@ pub trait VirtualFs: Send + Sync + 'static {
     async fn append(&self, handle: VfsHandle, data: &[u8]) -> FsResult<usize> {
         self.write(handle, u64::MAX, data).await
     }
+
+    /// Returns `true` if this `VirtualFs` backend accesses the host OS filesystem.
+    ///
+    /// Used by `CapabilityCeiling` to prevent bypassing `allow_host_fs: false` via
+    /// `FsPolicy::MountTable`.
+    fn is_host_backed(&self) -> bool {
+        false
+    }
 }
 
 /// Single mount mapping a virtual path prefix to a `VirtualFs` backend.

@@ -24,6 +24,12 @@ tracing.workspace = true
 wasmparser.workspace = true
 getrandom = "0.2"
 subtle = "2.6"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 wat.workspace = true

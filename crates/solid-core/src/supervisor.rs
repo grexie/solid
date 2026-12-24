@@ -1,3 +1,4 @@
+use crate::debug::TokioTimer;
 use crate::engine::SolidEngine;
 use crate::error::{SolidError, SolidResult};
 use crate::metering::{ExecutionReport, MemoryLimiter, WorkerOutcome};
@@ -6,13 +7,13 @@ use crate::net::{is_blocked_ssrf_ip, NetPolicy, NetRule};
 use crate::vfs::wasi_adapter::{add_mount_table_to_linker, MountTableView};
 use crate::vfs::{FsPolicy, MountTable};
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify, Semaphore};
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{AsContext, Store, StoreContextMut, Trap, UpdateDeadline};
 use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
@@ -34,12 +35,35 @@ pub mod wit_bindings {
 /// to register their WIT host bindings onto a worker `Linker`.
 pub trait HostExtension: Send + Sync + 'static {
     fn add_to_linker(&self, linker: &mut Linker<WorkerState>) -> anyhow::Result<()>;
+
+    /// Optional hook invoked when a parent worker spawns a child worker, returning an
+    /// initializer that propagates or attenuates per-worker extension state (e.g.
+    /// `WorkerCryptoPolicy`) into the child's `WorkerState`.
+    fn capture_child_init(
+        &self,
+        _parent: &WorkerState,
+    ) -> Option<Arc<dyn Fn(&mut WorkerState) + Send + Sync>> {
+        None
+    }
 }
 
 /// Maximum active child workers a single guest worker may spawn via `solid:supervisor/control`.
 pub const MAX_CHILD_WORKERS: usize = 64;
+/// Default maximum active workers across an entire supervisor tree (anti-fork-bomb).
+pub const DEFAULT_MAX_TREE_WORKERS: usize = 64;
 /// Maximum nested supervisor/worker spawn depth.
 pub const MAX_SPAWN_DEPTH: u32 = 8;
+/// Maximum retained `ExecutionReport` entries in a `spawn_interval` ring buffer.
+pub const MAX_INTERVAL_REPORTS: usize = 16;
+/// Minimum interval (ms) permitted when a guest worker calls `wit::spawn_interval`.
+pub const MIN_WIT_INTERVAL_MS: u64 = 100;
+/// Maximum interval (ms) permitted for `spawn_interval` (24 hours; prevents `tokio::time::interval` overflow panics).
+pub const MAX_WIT_INTERVAL_MS: u64 = 86_400_000;
+/// Maximum single IPC message payload size (64 KiB).
+pub const MAX_IPC_MESSAGE_BYTES: usize = 64 * 1024;
+const MAX_HTTP_CONNS: usize = 256;
+const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn min_opt<T: Ord + Copy>(a: Option<T>, b: Option<T>) -> Option<T> {
     match (a, b) {
@@ -182,11 +206,22 @@ impl CapabilityCeiling {
                 ));
             }
         }
-        if matches!(spec.fs_policy, FsPolicy::InheritHost { .. }) && !self.allow_host_fs {
-            return Err(SolidError::PrivilegeEscalation(
-                "worker requested FsPolicy::InheritHost under a ceiling that forbids host FS"
-                    .to_string(),
-            ));
+        match &spec.fs_policy {
+            FsPolicy::InheritHost { .. } if !self.allow_host_fs => {
+                return Err(SolidError::PrivilegeEscalation(
+                    "worker requested FsPolicy::InheritHost under a ceiling that forbids host FS"
+                        .to_string(),
+                ));
+            }
+            FsPolicy::MountTable(entries)
+                if !self.allow_host_fs && entries.iter().any(|e| e.fs.is_host_backed()) =>
+            {
+                return Err(SolidError::PrivilegeEscalation(
+                    "worker requested a host-backed MountTable entry under a ceiling that forbids host FS"
+                        .to_string(),
+                ));
+            }
+            _ => {}
         }
         match &spec.net_policy {
             NetPolicy::InheritRaw if !self.allow_raw_net => {
@@ -456,12 +491,10 @@ impl WorkerControl {
         }
     }
 
-    pub(crate) fn charge_vfs_write_fuel(&self, bytes: usize) -> Result<(), Trap> {
-        if !self.fuel_enabled.load(Ordering::Acquire) {
+    pub(crate) fn charge_host_fuel(&self, cost: u64) -> Result<(), Trap> {
+        if !self.fuel_enabled.load(Ordering::Acquire) || cost == 0 {
             return Ok(());
         }
-        let kib = bytes.div_ceil(1024) as u64;
-        let cost = 500u64.saturating_add(kib.saturating_mul(100));
         let prev = self.pending_fuel_debit.fetch_add(cost, Ordering::AcqRel);
         let new_debit = prev.saturating_add(cost);
         let granted = self.total_fuel_granted.load(Ordering::Acquire);
@@ -471,8 +504,24 @@ impl WorkerControl {
         Ok(())
     }
 
+    pub(crate) fn charge_vfs_op_fuel(&self) -> Result<(), Trap> {
+        self.charge_host_fuel(250)
+    }
+
+    pub(crate) fn charge_vfs_read_fuel(&self, bytes: usize) -> Result<(), Trap> {
+        let kib = bytes.div_ceil(1024) as u64;
+        let cost = 200u64.saturating_add(kib.saturating_mul(25));
+        self.charge_host_fuel(cost)
+    }
+
+    pub(crate) fn charge_vfs_write_fuel(&self, bytes: usize) -> Result<(), Trap> {
+        let kib = bytes.div_ceil(1024) as u64;
+        let cost = 500u64.saturating_add(kib.saturating_mul(100));
+        self.charge_host_fuel(cost)
+    }
+
     pub(crate) fn current_state(&self) -> WorkerStateKind {
-        self.status.lock().unwrap().state
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).state
     }
 
     pub(crate) fn request_cancel(&self) {
@@ -486,7 +535,7 @@ impl WorkerControl {
     }
 
     fn finish(&self, report: &ExecutionReport) {
-        let mut st = self.status.lock().unwrap();
+        let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
         st.fuel_consumed = report.fuel_consumed;
         st.elapsed = report.elapsed;
         match &report.outcome {
@@ -555,6 +604,24 @@ impl WorkerState {
     }
 }
 
+impl Drop for WorkerState {
+    fn drop(&mut self) {
+        // Cancel and immediately wake any child interval timers spawned by this worker when it exits/drops.
+        if let Some(ref sup) = self.supervisor {
+            let mut intervals = sup
+                .registry
+                .intervals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (flag, notify) in intervals.values() {
+                flag.store(true, Ordering::Release);
+                notify.notify_waiters();
+            }
+            intervals.clear();
+        }
+    }
+}
+
 impl WasiView for WorkerState {
     fn ctx(&mut self) -> WasiCtxView<'_> {
         WasiCtxView {
@@ -614,7 +681,12 @@ impl WorkerHandle {
 
     /// Returns a snapshot of the worker's current status.
     pub fn status(&self) -> WorkerStatus {
-        let mut st = self.control.status.lock().unwrap().clone();
+        let mut st = self
+            .control
+            .status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if st.state == WorkerStateKind::Running {
             st.elapsed = self.control.started_at.elapsed();
         }
@@ -623,6 +695,13 @@ impl WorkerHandle {
 
     /// Sends an IPC message to the worker.
     pub async fn send_message(&self, payload: Vec<u8>) -> SolidResult<()> {
+        if payload.len() > MAX_IPC_MESSAGE_BYTES {
+            return Err(SolidError::Runtime(anyhow::anyhow!(
+                "ipc payload size {} exceeds maximum {} bytes",
+                payload.len(),
+                MAX_IPC_MESSAGE_BYTES
+            )));
+        }
         self.ipc_to_worker
             .send(payload)
             .await
@@ -631,7 +710,11 @@ impl WorkerHandle {
 
     /// Attempts to receive the next IPC message from the worker without blocking.
     pub fn try_recv_message(&self) -> Option<Vec<u8>> {
-        self.ipc_from_worker.lock().unwrap().try_recv().ok()
+        self.ipc_from_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_recv()
+            .ok()
     }
 
     /// Waits for the worker to finish and returns its `ExecutionReport`.
@@ -666,8 +749,9 @@ impl WorkerHandle {
 pub struct IntervalHandle {
     id: u64,
     cancelled: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
     run_count: Arc<AtomicU64>,
-    reports: Arc<Mutex<Vec<ExecutionReport>>>,
+    reports: Arc<Mutex<VecDeque<ExecutionReport>>>,
     join: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -678,6 +762,7 @@ impl IntervalHandle {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.cancel_notify.notify_waiters();
     }
 
     pub fn run_count(&self) -> u64 {
@@ -685,17 +770,27 @@ impl IntervalHandle {
     }
 
     pub fn reports_snapshot(&self) -> Vec<ExecutionReport> {
-        self.reports.lock().unwrap().clone()
+        self.reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Cancels the interval loop and waits for any in-flight execution to settle,
-    /// returning all collected `ExecutionReport`s.
+    /// returning the bounded ring buffer of collected `ExecutionReport`s.
     pub async fn cancel_and_wait(mut self) -> Vec<ExecutionReport> {
         self.cancel();
         if let Some(j) = self.join.take() {
             let _ = j.await;
         }
-        self.reports.lock().unwrap().clone()
+        self.reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
 }
 
@@ -728,17 +823,19 @@ impl HttpServerHandle {
 }
 
 struct ManagedRegistry {
-    next_id: AtomicU64,
+    /// Tree-wide monotonic worker/interval ID generator shared across parent and child
+    /// supervisors so `DebugHub::record_spawn` never collides on ID `1`.
+    next_id: Arc<AtomicU64>,
     workers: Mutex<HashMap<u64, Arc<WorkerControl>>>,
     worker_ipc_tx: Mutex<HashMap<u64, mpsc::Sender<Vec<u8>>>>,
     worker_ipc_rx: Mutex<HashMap<u64, mpsc::Receiver<Vec<u8>>>>,
-    intervals: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    intervals: Mutex<HashMap<u64, (Arc<AtomicBool>, Arc<Notify>)>>,
 }
 
 impl ManagedRegistry {
-    fn new() -> Self {
+    fn new(next_id: Arc<AtomicU64>) -> Self {
         Self {
-            next_id: AtomicU64::new(1),
+            next_id,
             workers: Mutex::new(HashMap::new()),
             worker_ipc_tx: Mutex::new(HashMap::new()),
             worker_ipc_rx: Mutex::new(HashMap::new()),
@@ -749,7 +846,7 @@ impl ManagedRegistry {
     /// Prunes finished workers when the registry exceeds `MAX_CHILD_WORKERS` and returns the
     /// current number of active (`Running`) workers.
     fn prune_completed_and_count_active(&self) -> usize {
-        let mut workers = self.workers.lock().unwrap();
+        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
         let active = workers
             .values()
             .filter(|c| c.current_state() == WorkerStateKind::Running)
@@ -762,8 +859,8 @@ impl ManagedRegistry {
                 .collect();
             finished_ids.sort_unstable();
             let to_remove = workers.len().saturating_sub(MAX_CHILD_WORKERS / 2);
-            let mut tx_map = self.worker_ipc_tx.lock().unwrap();
-            let mut rx_map = self.worker_ipc_rx.lock().unwrap();
+            let mut tx_map = self.worker_ipc_tx.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rx_map = self.worker_ipc_rx.lock().unwrap_or_else(|e| e.into_inner());
             for id in finished_ids.into_iter().take(to_remove) {
                 workers.remove(&id);
                 tx_map.remove(&id);
@@ -771,6 +868,38 @@ impl ManagedRegistry {
             }
         }
         active
+    }
+}
+
+/// RAII drop guard bounding concurrent active workers across an entire supervisor tree.
+struct ActiveWorkerGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ActiveWorkerGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> SolidResult<Self> {
+        loop {
+            let cur = counter.load(Ordering::Acquire);
+            if cur >= limit {
+                return Err(SolidError::PrivilegeEscalation(format!(
+                    "maximum tree-wide active workers ({limit}) reached"
+                )));
+            }
+            if counter
+                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(Self {
+                    counter: counter.clone(),
+                });
+            }
+        }
+    }
+}
+
+impl Drop for ActiveWorkerGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -785,6 +914,8 @@ pub struct Supervisor {
     debug_hub: crate::debug::DebugHub,
     spawn_depth: u32,
     allow_supervisor_control: bool,
+    tree_active_workers: Arc<AtomicUsize>,
+    max_tree_workers: usize,
 }
 
 impl Supervisor {
@@ -812,11 +943,24 @@ impl Supervisor {
             ceiling,
             modules: Arc::new(RwLock::new(HashMap::new())),
             extensions: Arc::new(RwLock::new(Vec::new())),
-            registry: Arc::new(ManagedRegistry::new()),
+            registry: Arc::new(ManagedRegistry::new(Arc::new(AtomicU64::new(1)))),
             debug_hub: crate::debug::DebugHub::new(),
             spawn_depth: 0,
             allow_supervisor_control: allow_control,
+            tree_active_workers: Arc::new(AtomicUsize::new(0)),
+            max_tree_workers: DEFAULT_MAX_TREE_WORKERS,
         }
+    }
+
+    /// Configures the tree-wide active worker limit shared across this supervisor and all descendants.
+    pub fn with_max_tree_workers(mut self, max_workers: usize) -> Self {
+        self.max_tree_workers = max_workers.max(1);
+        self
+    }
+
+    /// Returns the current number of active workers across this supervisor tree.
+    pub fn tree_active_workers(&self) -> usize {
+        self.tree_active_workers.load(Ordering::Acquire)
     }
 
     /// Opt-in / opt-out toggle for exposing `solid:supervisor/control` to spawned workers.
@@ -825,7 +969,8 @@ impl Supervisor {
         self
     }
 
-    /// Verifies this supervisor has not exceeded `MAX_SPAWN_DEPTH` or `MAX_CHILD_WORKERS` (`[SW-H02]`).
+    /// Verifies this supervisor has not exceeded `MAX_SPAWN_DEPTH`, `MAX_CHILD_WORKERS`, or
+    /// the shared tree-wide active worker cap.
     pub fn check_spawn_limits(&self) -> SolidResult<()> {
         if self.spawn_depth >= MAX_SPAWN_DEPTH {
             return Err(SolidError::PrivilegeEscalation(format!(
@@ -838,23 +983,87 @@ impl Supervisor {
                 "maximum active child workers ({MAX_CHILD_WORKERS}) reached"
             )));
         }
+        if self.tree_active_workers.load(Ordering::Acquire) >= self.max_tree_workers {
+            return Err(SolidError::PrivilegeEscalation(format!(
+                "maximum tree-wide active workers ({}) reached",
+                self.max_tree_workers
+            )));
+        }
         Ok(())
+    }
+
+    /// Registers a `WorkerHandle` spawned on an isolated child supervisor (e.g., via
+    /// `execute-solid`) inside `self.registry` with a unique ID from `self.registry.next_id`
+    /// so `status`, `cancel`, `add_fuel`, `set_deadline`, IPC, and per-supervisor limits work.
+    pub fn register_child_worker(&self, handle: WorkerHandle) -> u64 {
+        let id = handle.id();
+        self.registry
+            .workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, handle.control.clone());
+        self.registry
+            .worker_ipc_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, handle.ipc_to_worker.clone());
+        if let Ok(rx) = handle.ipc_from_worker.into_inner() {
+            self.registry
+                .worker_ipc_rx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, rx);
+        }
+        let _ = handle.join;
+        id
+    }
+
+    /// Captures inheritable extension initializers from `parent` (e.g. `WorkerCryptoPolicy`,
+    /// `WorkerDbState`, `WorkerMlState`) and attaches them to `spec.init_state` AFTER any
+    /// caller-provided `init_state` so parent attenuation always intersects/overrides.
+    pub fn propagate_parent_state(&self, parent: &WorkerState, mut spec: WorkerSpec) -> WorkerSpec {
+        let captured: Vec<Arc<dyn Fn(&mut WorkerState) + Send + Sync>> = self
+            .extensions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|ext| ext.capture_child_init(parent))
+            .collect();
+        if captured.is_empty() {
+            return spec;
+        }
+        let existing = spec.init_state.take();
+        spec.init_state = Some(Arc::new(move |child: &mut WorkerState| {
+            if let Some(ref orig) = existing {
+                orig(child);
+            }
+            for init_fn in &captured {
+                init_fn(child);
+            }
+        }));
+        spec
     }
 
     /// Creates an isolated child supervisor with its own `ManagedRegistry` and cloned module map
     /// so untrusted bundles or child workers cannot overwrite parent modules or control
-    /// sibling/parent workers.
+    /// sibling/parent workers, while sharing the tree-wide active-worker counter and worker ID generator.
     pub fn isolated_child(&self) -> Self {
-        let modules_snapshot = self.modules.read().unwrap().clone();
+        let modules_snapshot = self
+            .modules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         Self {
             engine: self.engine.clone(),
             ceiling: self.ceiling.clone(),
             modules: Arc::new(RwLock::new(modules_snapshot)),
             extensions: self.extensions.clone(),
-            registry: Arc::new(ManagedRegistry::new()),
+            registry: Arc::new(ManagedRegistry::new(self.registry.next_id.clone())),
             debug_hub: self.debug_hub.clone(),
             spawn_depth: self.spawn_depth.saturating_add(1),
             allow_supervisor_control: self.allow_supervisor_control,
+            tree_active_workers: self.tree_active_workers.clone(),
+            max_tree_workers: self.max_tree_workers,
         }
     }
 
@@ -884,21 +1093,30 @@ impl Supervisor {
     pub fn child_supervisor(&self, requested: CapabilityCeiling) -> SolidResult<Self> {
         let ceiling = self.ceiling.attenuate(requested)?;
         let allow_control = self.allow_supervisor_control && !ceiling.zero_ambient_authority;
-        let modules_snapshot = self.modules.read().unwrap().clone();
+        let modules_snapshot = self
+            .modules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         Ok(Self {
             engine: self.engine.clone(),
             ceiling,
             modules: Arc::new(RwLock::new(modules_snapshot)),
             extensions: self.extensions.clone(),
-            registry: Arc::new(ManagedRegistry::new()),
+            registry: Arc::new(ManagedRegistry::new(self.registry.next_id.clone())),
             debug_hub: self.debug_hub.clone(),
             spawn_depth: self.spawn_depth.saturating_add(1),
             allow_supervisor_control: allow_control,
+            tree_active_workers: self.tree_active_workers.clone(),
+            max_tree_workers: self.max_tree_workers,
         })
     }
 
     pub fn register_module(&self, name: impl Into<String>, component: Component) {
-        self.modules.write().unwrap().insert(name.into(), component);
+        self.modules
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.into(), component);
     }
 
     pub fn register_module_bytes(
@@ -912,11 +1130,18 @@ impl Supervisor {
     }
 
     pub fn get_module(&self, name: &str) -> Option<Component> {
-        self.modules.read().unwrap().get(name).cloned()
+        self.modules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
     }
 
     pub fn add_extension(&self, ext: Arc<dyn HostExtension>) {
-        self.extensions.write().unwrap().push(ext);
+        self.extensions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(ext);
     }
 
     fn resolve_component(&self, source: &ComponentSource) -> SolidResult<Component> {
@@ -961,7 +1186,7 @@ impl Supervisor {
             }
         }
 
-        for ext in self.extensions.read().unwrap().iter() {
+        for ext in self.extensions.read().unwrap_or_else(|e| e.into_inner()).iter() {
             ext.add_to_linker(&mut linker)?;
         }
 
@@ -1111,7 +1336,7 @@ impl Supervisor {
                 wasi_builder
                     .allow_tcp(true)
                     .allow_udp(false)
-                    .allow_ip_name_lookup(true)
+                    .allow_ip_name_lookup(false)
                     .socket_addr_check(move |addr, _use| {
                         let ip = addr.ip();
                         let port = addr.port();
@@ -1140,6 +1365,11 @@ impl Supervisor {
             None
         };
 
+        let mut limiter = MemoryLimiter::new(max_mem);
+        if let Some(cfg) = self.engine.chain_config() {
+            limiter.max_table_elements = cfg.max_table_elements;
+        }
+
         let mut state = WorkerState {
             table: ResourceTable::new(),
             wasi: wasi_builder.build(),
@@ -1147,7 +1377,7 @@ impl Supervisor {
             http_hooks: SolidHttpHooks::new(spec.net_policy.clone(), egress_bytes.clone()),
             mount_table,
             fs_policy: spec.fs_policy.clone(),
-            limiter: MemoryLimiter::new(max_mem),
+            limiter,
             extensions: HashMap::new(),
             out_of_fuel: false,
             timed_out: false,
@@ -1167,6 +1397,7 @@ impl Supervisor {
         store.limiter(|s| &mut s.limiter);
 
         // Configure fuel budget: spec overrides engine default, strictly capped by ceiling.max_fuel.
+        // Fail closed if fuel was requested on an engine built without fuel metering enabled.
         let effective_fuel = min_opt(
             spec.fuel.or(self.engine.metering().fuel),
             self.ceiling.max_fuel,
@@ -1178,7 +1409,21 @@ impl Supervisor {
                     .map_err(|e| SolidError::Runtime(anyhow::anyhow!(e)))?;
                 control.total_fuel_granted.store(fuel, Ordering::Release);
                 control.fuel_enabled.store(true, Ordering::Release);
+            } else {
+                return Err(SolidError::EngineConfig(
+                    "worker requested fuel budget on an engine without fuel metering enabled"
+                        .to_string(),
+                ));
             }
+        }
+
+        // Fail closed if a wall-clock timeout was requested on an engine without epoch interruption.
+        let effective_timeout = min_opt(spec.timeout, self.ceiling.max_timeout);
+        if effective_timeout.is_some() && self.engine.metering().epoch_interval.is_none() {
+            return Err(SolidError::EngineConfig(
+                "worker requested timeout on an engine without epoch interruption enabled"
+                    .to_string(),
+            ));
         }
 
         // Configure epoch interruption / cooperative async yielding if engine has epoch enabled.
@@ -1242,11 +1487,15 @@ impl Supervisor {
         let (mut store, stdout_pipe, stderr_pipe, egress_bytes) =
             self.build_store(&spec, control.clone(), to_worker_rx, from_worker_tx)?;
 
+        // Atomically reserve a slot in the tree-wide active worker counter BEFORE spawning.
+        let active_guard =
+            ActiveWorkerGuard::try_acquire(&self.tree_active_workers, self.max_tree_workers)?;
+
         let id = self.registry.next_id.fetch_add(1, Ordering::Relaxed);
         self.registry
             .workers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(id, control.clone());
 
         self.debug_hub.record_spawn(
@@ -1263,6 +1512,7 @@ impl Supervisor {
         let fuel_enabled = self.engine.metering().fuel.is_some();
 
         let join = tokio::spawn(async move {
+            let _active_guard = active_guard;
             let started = Instant::now();
             let run_result: wasmtime::Result<()> = async {
                 let exports_cli_run = component
@@ -1399,6 +1649,9 @@ impl Supervisor {
     /// fuel and timeout budgets.
     pub fn spawn_interval(&self, spec: WorkerSpec, every: Duration) -> SolidResult<IntervalHandle> {
         self.ceiling.validate_worker(&spec)?;
+        let clamped_every = every
+            .max(Duration::from_millis(1))
+            .min(Duration::from_millis(MAX_WIT_INTERVAL_MS));
         // Pre-compile component once so every tick is fast.
         let compiled = self.resolve_component(&spec.component)?;
         let mut compiled_spec = spec;
@@ -1406,51 +1659,66 @@ impl Supervisor {
 
         let id = self.registry.next_id.fetch_add(1, Ordering::Relaxed);
         let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
         let run_count = Arc::new(AtomicU64::new(0));
-        let reports = Arc::new(Mutex::new(Vec::new()));
+        let reports = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_INTERVAL_REPORTS)));
 
         self.registry
             .intervals
             .lock()
-            .unwrap()
-            .insert(id, cancelled.clone());
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, (cancelled.clone(), cancel_notify.clone()));
 
         let supervisor = self.clone();
         let cancelled_c = cancelled.clone();
+        let cancel_notify_c = cancel_notify.clone();
         let run_count_c = run_count.clone();
         let reports_c = reports.clone();
 
         let join = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(every);
+            let mut ticker = tokio::time::interval(clamped_every);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             while !cancelled_c.load(Ordering::Acquire) {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = cancel_notify_c.notified() => break,
+                    _ = ticker.tick() => {}
+                }
                 if cancelled_c.load(Ordering::Acquire) {
                     break;
                 }
-                match supervisor.spawn(compiled_spec.clone()) {
+                let report = match supervisor.spawn(compiled_spec.clone()) {
                     Ok(handle) => {
-                        let report = handle.wait().await;
+                        let rep = handle.wait().await;
                         run_count_c.fetch_add(1, Ordering::AcqRel);
-                        reports_c.lock().unwrap().push(report);
+                        rep
                     }
-                    Err(e) => {
-                        reports_c.lock().unwrap().push(ExecutionReport {
-                            fuel_consumed: None,
-                            elapsed: Duration::ZERO,
-                            outcome: WorkerOutcome::Trapped(e.to_string()),
-                            stdout: Vec::new(),
-                            stderr: Vec::new(),
-                            network_egress_bytes: 0,
-                        });
-                    }
+                    Err(e) => ExecutionReport {
+                        fuel_consumed: None,
+                        elapsed: Duration::ZERO,
+                        outcome: WorkerOutcome::Trapped(e.to_string()),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        network_egress_bytes: 0,
+                    },
+                };
+                let mut ring = reports_c.lock().unwrap_or_else(|e| e.into_inner());
+                if ring.len() >= MAX_INTERVAL_REPORTS {
+                    ring.pop_front();
                 }
+                ring.push_back(report);
             }
+            supervisor
+                .registry
+                .intervals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
         });
 
         Ok(IntervalHandle {
             id,
             cancelled,
+            cancel_notify,
             run_count,
             reports,
             join: Some(join),
@@ -1486,6 +1754,7 @@ impl Supervisor {
 
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let supervisor = self.clone();
+        let conn_sem = Arc::new(Semaphore::new(MAX_HTTP_CONNS));
 
         let join = tokio::spawn(async move {
             loop {
@@ -1499,10 +1768,15 @@ impl Supervisor {
                                 continue;
                             }
                         };
+                        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let sup = supervisor.clone();
                         let spec_c = spec.clone();
                         let pre_c = proxy_pre.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let io = TokioIo::new(stream);
                             let service = hyper::service::service_fn(move |req| {
                                 let sup = sup.clone();
@@ -1512,12 +1786,23 @@ impl Supervisor {
                                     handle_wasi_http_request(sup, spec_c, pre_c, req).await
                                 }
                             });
-                            if let Err(e) = hyper::server::conn::http1::Builder::new()
-                                .keep_alive(true)
-                                .serve_connection(io, service)
-                                .await
+                            match tokio::time::timeout(
+                                HTTP_CONNECTION_TIMEOUT,
+                                hyper::server::conn::http1::Builder::new()
+                                    .timer(TokioTimer)
+                                    .header_read_timeout(HTTP_HEADER_READ_TIMEOUT)
+                                    .keep_alive(false)
+                                    .serve_connection(io, service),
+                            )
+                            .await
                             {
-                                tracing::debug!("HTTP connection ended: {e}");
+                                Ok(Err(e)) => {
+                                    tracing::debug!("HTTP connection ended: {e}");
+                                }
+                                Err(_) => {
+                                    tracing::debug!("HTTP connection timed out");
+                                }
+                                Ok(Ok(())) => {}
                             }
                         });
                     }
@@ -1602,6 +1887,10 @@ impl wit_bindings::solid::supervisor::control::Host for WorkerState {
         &mut self,
         spec: wit_bindings::solid::supervisor::control::WorkerSpec,
     ) -> Result<u64, String> {
+        if self.control.charge_host_fuel(5_000).is_err() {
+            self.out_of_fuel = true;
+            return Err("out of fuel".to_string());
+        }
         let sup = self
             .supervisor
             .clone()
@@ -1609,17 +1898,7 @@ impl wit_bindings::solid::supervisor::control::Host for WorkerState {
         if !sup.allow_supervisor_control {
             return Err("solid:supervisor/control is disabled".to_string());
         }
-        if sup.spawn_depth >= MAX_SPAWN_DEPTH {
-            return Err(format!(
-                "maximum worker spawn depth ({MAX_SPAWN_DEPTH}) exceeded"
-            ));
-        }
-        let active = sup.registry.prune_completed_and_count_active();
-        if active >= MAX_CHILD_WORKERS {
-            return Err(format!(
-                "maximum active child workers ({MAX_CHILD_WORKERS}) reached"
-            ));
-        }
+        sup.check_spawn_limits().map_err(|e| e.to_string())?;
         let mut wspec = WorkerSpec::from_named(spec.module_name).with_args(spec.args);
         if let Some(f) = spec.fuel {
             wspec = wspec.with_fuel(f);
@@ -1628,15 +1907,23 @@ impl wit_bindings::solid::supervisor::control::Host for WorkerState {
             wspec = wspec.with_timeout(Duration::from_millis(ms));
         }
         if let Some(mem) = spec.max_memory_bytes {
-            wspec = wspec.with_max_memory_bytes(mem as usize);
+            wspec = wspec.with_max_memory_bytes(usize::try_from(mem).unwrap_or(usize::MAX));
         }
+        wspec = sup.propagate_parent_state(self, wspec);
         let handle = sup.spawn(wspec).map_err(|e| e.to_string())?;
         let id = handle.id();
         sup.registry
             .worker_ipc_tx
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(id, handle.ipc_to_worker.clone());
+        if let Ok(rx) = handle.ipc_from_worker.into_inner() {
+            sup.registry
+                .worker_ipc_rx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, rx);
+        }
         // Detach wait task; status remains queryable in registry.
         let _ = handle.join;
         Ok(id)
@@ -1647,6 +1934,20 @@ impl wit_bindings::solid::supervisor::control::Host for WorkerState {
         spec: wit_bindings::solid::supervisor::control::WorkerSpec,
         interval_ms: u64,
     ) -> Result<u64, String> {
+        if self.control.charge_host_fuel(10_000).is_err() {
+            self.out_of_fuel = true;
+            return Err("out of fuel".to_string());
+        }
+        if interval_ms < MIN_WIT_INTERVAL_MS {
+            return Err(format!(
+                "interval_ms {interval_ms} is below minimum allowed interval ({MIN_WIT_INTERVAL_MS} ms)"
+            ));
+        }
+        if interval_ms > MAX_WIT_INTERVAL_MS {
+            return Err(format!(
+                "interval_ms {interval_ms} exceeds maximum allowed interval ({MAX_WIT_INTERVAL_MS} ms)"
+            ));
+        }
         let sup = self
             .supervisor
             .clone()
@@ -1654,19 +1955,15 @@ impl wit_bindings::solid::supervisor::control::Host for WorkerState {
         if !sup.allow_supervisor_control {
             return Err("solid:supervisor/control is disabled".to_string());
         }
-        if sup.spawn_depth >= MAX_SPAWN_DEPTH {
-            return Err(format!(
-                "maximum worker spawn depth ({MAX_SPAWN_DEPTH}) exceeded"
-            ));
-        }
+        sup.check_spawn_limits().map_err(|e| e.to_string())?;
         let active = sup.registry.prune_completed_and_count_active();
         let active_intervals = sup
             .registry
             .intervals
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
-            .filter(|c| !c.load(Ordering::Acquire))
+            .filter(|(c, _)| !c.load(Ordering::Acquire))
             .count();
         if active + active_intervals >= MAX_CHILD_WORKERS {
             return Err(format!(
@@ -1681,10 +1978,11 @@ impl wit_bindings::solid::supervisor::control::Host for WorkerState {
             wspec = wspec.with_timeout(Duration::from_millis(ms));
         }
         if let Some(mem) = spec.max_memory_bytes {
-            wspec = wspec.with_max_memory_bytes(mem as usize);
+            wspec = wspec.with_max_memory_bytes(usize::try_from(mem).unwrap_or(usize::MAX));
         }
+        wspec = sup.propagate_parent_state(self, wspec);
         let handle = sup
-            .spawn_interval(wspec, Duration::from_millis(interval_ms.max(1)))
+            .spawn_interval(wspec, Duration::from_millis(interval_ms))
             .map_err(|e| e.to_string())?;
         Ok(handle.id())
     }
@@ -1698,7 +1996,7 @@ impl wit_bindings::solid::supervisor::control::Host for WorkerState {
             .registry
             .workers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&worker_id)
             .cloned()
             .ok_or_else(|| format!("worker {worker_id} not found"))?;
@@ -1741,7 +2039,7 @@ impl wit_bindings::solid::supervisor::control::Host for WorkerState {
             .registry
             .workers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&worker_id)
             .cloned()
             .ok_or_else(|| format!("worker {worker_id} not found"))?;
@@ -1765,20 +2063,27 @@ impl wit_bindings::solid::supervisor::control::Host for WorkerState {
             .supervisor
             .as_ref()
             .ok_or_else(|| "supervisor context unavailable".to_string())?;
-        if let Some(ctrl) = sup.registry.workers.lock().unwrap().get(&worker_id).cloned() {
+        if let Some(ctrl) = sup
+            .registry
+            .workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&worker_id)
+            .cloned()
+        {
             ctrl.cancelled.store(true, Ordering::Release);
             ctrl.deadline_epoch.store(0, Ordering::Release);
             return Ok(());
         }
-        if let Some(flag) = sup
+        if let Some((flag, notify)) = sup
             .registry
             .intervals
             .lock()
-            .unwrap()
-            .get(&worker_id)
-            .cloned()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&worker_id)
         {
             flag.store(true, Ordering::Release);
+            notify.notify_waiters();
             return Ok(());
         }
         Err(format!("worker or interval {worker_id} not found"))
@@ -1797,11 +2102,11 @@ impl wit_bindings::solid::supervisor::control::Host for WorkerState {
             .registry
             .workers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&worker_id)
             .cloned()
             .ok_or_else(|| format!("worker {worker_id} not found"))?;
-        let st = ctrl.status.lock().unwrap().clone();
+        let st = ctrl.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let state = match st.state {
             WorkerStateKind::Running => wit::WorkerState::Running,
             WorkerStateKind::Completed => wit::WorkerState::Completed,
@@ -1824,6 +2129,13 @@ impl wit_bindings::solid::supervisor::control::Host for WorkerState {
     }
 
     async fn send_message(&mut self, worker_id: u64, payload: Vec<u8>) -> Result<(), String> {
+        if payload.len() > MAX_IPC_MESSAGE_BYTES {
+            return Err(format!(
+                "ipc payload size {} exceeds maximum {} bytes",
+                payload.len(),
+                MAX_IPC_MESSAGE_BYTES
+            ));
+        }
         let sup = self
             .supervisor
             .as_ref()
@@ -1832,11 +2144,15 @@ impl wit_bindings::solid::supervisor::control::Host for WorkerState {
             .registry
             .worker_ipc_tx
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&worker_id)
             .cloned()
             .ok_or_else(|| format!("worker {worker_id} not found"))?;
-        tx.send(payload).await.map_err(|e| e.to_string())
+        match tokio::time::timeout(Duration::from_secs(1), tx.send(payload)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("ipc send timed out (channel full)".to_string()),
+        }
     }
 
     async fn recv_message(&mut self, worker_id: u64) -> Result<Option<Vec<u8>>, String> {
@@ -1844,7 +2160,11 @@ impl wit_bindings::solid::supervisor::control::Host for WorkerState {
             .supervisor
             .as_ref()
             .ok_or_else(|| "supervisor context unavailable".to_string())?;
-        let mut rx_map = sup.registry.worker_ipc_rx.lock().unwrap();
+        let mut rx_map = sup
+            .registry
+            .worker_ipc_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(rx) = rx_map.get_mut(&worker_id) {
             Ok(rx.try_recv().ok())
         } else {
@@ -1901,6 +2221,7 @@ mod tests {
         let engine = SolidEngine::new(
             MeteringConfig::default()
                 .with_fuel(10_000_000)
+                .with_epoch_interval(Duration::from_millis(10))
                 .with_max_memory_bytes(64 * 1024 * 1024),
         )
         .unwrap();
@@ -1912,6 +2233,30 @@ mod tests {
         let (store, _, _, _) = sup.build_store(&spec, control, rx1, tx2).unwrap();
         assert_eq!(store.get_fuel().unwrap(), 50_000);
         assert_eq!(store.data().limiter.max_memory_bytes, Some(2 * 1024 * 1024));
+
+        // Unmetered engine must fail closed when fuel or timeout is requested.
+        let unmetered_engine = SolidEngine::new(MeteringConfig::unmetered()).unwrap();
+        let unmetered_sup = Supervisor::new_root(unmetered_engine);
+        let (_tx3, rx3) = mpsc::channel(4);
+        let (tx4, _rx4) = mpsc::channel(4);
+        assert!(unmetered_sup
+            .build_store(
+                &WorkerSpec::from_bytes(vec![]).with_fuel(1_000),
+                Arc::new(WorkerControl::new(Some(1_000), None)),
+                rx3,
+                tx4,
+            )
+            .is_err());
+        let (_tx5, rx5) = mpsc::channel(4);
+        let (tx6, _rx6) = mpsc::channel(4);
+        assert!(unmetered_sup
+            .build_store(
+                &WorkerSpec::from_bytes(vec![]).with_timeout(Duration::from_millis(50)),
+                Arc::new(WorkerControl::new(None, None)),
+                rx5,
+                tx6,
+            )
+            .is_err());
     }
 
     #[test]
@@ -1925,5 +2270,30 @@ mod tests {
         parent.registry.workers.lock().unwrap().insert(99, dummy);
         assert!(child.registry.workers.lock().unwrap().get(&99).is_none());
         assert_eq!(child.spawn_depth, 1);
+        // Tree-wide active counter is shared between parent and isolated_child!
+        assert!(Arc::ptr_eq(
+            &parent.tree_active_workers,
+            &child.tree_active_workers
+        ));
+    }
+
+    #[test]
+    fn capability_ceiling_blocks_host_backed_mount_table_when_host_fs_forbidden() {
+        use crate::vfs::{HostDirFs, MemFs, MountEntry};
+        let ceiling = CapabilityCeiling::sandboxed();
+        let mem = Arc::new(MemFs::new());
+        let ok_spec = WorkerSpec::from_bytes(vec![])
+            .with_fs_policy(FsPolicy::MountTable(vec![MountEntry::new("/tmp", mem, false)]));
+        assert!(ceiling.validate_worker(&ok_spec).is_ok());
+
+        let tmp = std::env::temp_dir();
+        let host = Arc::new(HostDirFs::new(&tmp, true).unwrap());
+        let bad_spec = WorkerSpec::from_bytes(vec![]).with_fs_policy(FsPolicy::MountTable(vec![
+            MountEntry::new("/host", host, true),
+        ]));
+        assert!(matches!(
+            ceiling.validate_worker(&bad_spec),
+            Err(SolidError::PrivilegeEscalation(_))
+        ));
     }
 }

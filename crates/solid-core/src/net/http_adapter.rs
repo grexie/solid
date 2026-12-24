@@ -6,15 +6,38 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::net::TcpStream;
+use wasmtime_wasi_http::io::TokioIo;
 use wasmtime_wasi_http::{Error as HttpError, RequestOptions, WasiBody, WasiHttpHooks};
 
 /// Default maximum HTTP request/response body size (16 MiB) to prevent host OOM.
 pub const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Default connect timeout for pinned allow-list HTTP/HTTPS requests.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn shared_tls_config() -> Result<Arc<rustls::ClientConfig>, HttpError> {
+    static TLS_CFG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    let res = TLS_CFG.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Arc::new(cfg))
+    });
+    res.clone().map_err(|_| HttpError::TlsProtocolError)
+}
 
 /// `WasiHttpHooks` implementation that enforces `NetPolicy`, SSRF/DNS protections,
-/// request/response body caps, and meters egress bytes.
+/// pinned-IP HTTP/HTTPS connections (eliminating DNS rebinding TOCTOU), request/response
+/// body caps, and meters egress bytes.
 pub struct SolidHttpHooks {
     pub policy: NetPolicy,
     pub egress_bytes: Arc<AtomicU64>,
@@ -106,8 +129,8 @@ where
 
 /// Resolves `host:port` once and validates every returned IP against SSRF blocklists.
 ///
-/// Private/loopback/link-local/IMDS/CGNAT/ULA/IPv4-mapped-IPv6 addresses are rejected unless
-/// explicitly matched by an explicit IP literal rule in `rules`.
+/// Private/loopback/link-local/IMDS/CGNAT/ULA/IPv4-mapped-IPv6/6to4/Teredo/NAT64-local addresses
+/// are rejected unless explicitly matched by an explicit IP literal rule in `rules`.
 pub(crate) async fn resolve_and_validate_allowlist(
     host: &str,
     port: u16,
@@ -144,6 +167,94 @@ pub(crate) async fn resolve_and_validate_allowlist(
     Ok(addrs[0])
 }
 
+/// Sends an HTTP/1.1 request directly over a pre-validated `pinned_addr` TCP connection
+/// (wrapping in rustls with SNI & certificate verification bound to `original_host` for HTTPS),
+/// eliminating any second DNS lookup / DNS rebinding TOCTOU window.
+async fn send_pinned_request(
+    pinned_addr: SocketAddr,
+    is_https: bool,
+    original_host: &str,
+    request: http::Request<Full<Bytes>>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    max_body_bytes: usize,
+) -> Result<
+    (
+        http::Response<WasiBody>,
+        Box<dyn Future<Output = Result<(), HttpError>> + Send>,
+    ),
+    HttpError,
+> {
+    let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect(pinned_addr))
+        .await
+        .map_err(|_| HttpError::ConnectionTimeout)?
+        .map_err(|_| HttpError::ConnectionRefused)?;
+
+    if is_https {
+        let tls_cfg = shared_tls_config()?;
+        let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+        let sni_host = normalize_host(original_host);
+        let server_name = rustls::pki_types::ServerName::try_from(sni_host)
+            .map_err(|_| HttpError::HttpRequestUriInvalid)?;
+        let tls = tokio::time::timeout(connect_timeout, connector.connect(server_name, tcp))
+            .await
+            .map_err(|_| HttpError::ConnectionTimeout)?
+            .map_err(|_| HttpError::TlsProtocolError)?;
+
+        let (mut sender, conn) = tokio::time::timeout(
+            connect_timeout,
+            hyper::client::conn::http1::handshake(TokioIo::new(tls)),
+        )
+        .await
+        .map_err(|_| HttpError::ConnectionTimeout)?
+        .map_err(|_| HttpError::HttpProtocolError)?;
+
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let res = tokio::time::timeout(request_timeout, sender.send_request(request))
+            .await
+            .map_err(|_| HttpError::ConnectionReadTimeout)?
+            .map_err(|_| HttpError::HttpProtocolError)?;
+        let mapped = res.map(|incoming| {
+            let err_mapped = incoming.map_err(|_| HttpError::HttpProtocolError);
+            LimitedResponseBody::new(err_mapped.boxed_unsync(), max_body_bytes).boxed_unsync()
+        });
+        let io_fut = Box::new(async move {
+            let _ = conn_task.await;
+            Ok(())
+        }) as Box<dyn Future<Output = Result<(), HttpError>> + Send>;
+        Ok((mapped, io_fut))
+    } else {
+        let (mut sender, conn) = tokio::time::timeout(
+            connect_timeout,
+            hyper::client::conn::http1::handshake(TokioIo::new(tcp)),
+        )
+        .await
+        .map_err(|_| HttpError::ConnectionTimeout)?
+        .map_err(|_| HttpError::HttpProtocolError)?;
+
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let res = tokio::time::timeout(request_timeout, sender.send_request(request))
+            .await
+            .map_err(|_| HttpError::ConnectionReadTimeout)?
+            .map_err(|_| HttpError::HttpProtocolError)?;
+        let mapped = res.map(|incoming| {
+            let err_mapped = incoming.map_err(|_| HttpError::HttpProtocolError);
+            LimitedResponseBody::new(err_mapped.boxed_unsync(), max_body_bytes).boxed_unsync()
+        });
+        let io_fut = Box::new(async move {
+            let _ = conn_task.await;
+            Ok(())
+        }) as Box<dyn Future<Output = Result<(), HttpError>> + Send>;
+        Ok((mapped, io_fut))
+    }
+}
+
 impl WasiHttpHooks for SolidHttpHooks {
     fn send_request(
         &mut self,
@@ -166,13 +277,18 @@ impl WasiHttpHooks for SolidHttpHooks {
             match policy {
                 NetPolicy::Deny => Err(HttpError::HttpRequestDenied.into()),
                 NetPolicy::AllowList(rules) => {
+                    let scheme = request.uri().scheme_str().unwrap_or_default();
+                    let is_https = match scheme {
+                        "https" => true,
+                        "http" => false,
+                        _ => return Err(HttpError::HttpRequestUriInvalid.into()),
+                    };
                     let host = request
                         .uri()
                         .host()
-                        .unwrap_or_default()
+                        .ok_or(HttpError::HttpRequestUriInvalid)?
                         .to_string();
-                    let is_http = request.uri().scheme_str() == Some("http");
-                    let default_port = if is_http { 80 } else { 443 };
+                    let default_port = if is_https { 443 } else { 80 };
                     let port = request.uri().port_u16().unwrap_or(default_port);
 
                     // Resolve DNS once and validate all resolved IPs against SSRF blocklist.
@@ -182,52 +298,49 @@ impl WasiHttpHooks for SolidHttpHooks {
                     let collected = collect_limited_body(body, max_body_bytes).await?;
                     egress.fetch_add(collected.len() as u64, Ordering::Relaxed);
 
-                    // For plain HTTP, pin the validated resolved IP directly in the URI authority
-                    // while preserving the original Host header to prevent DNS rebinding TOCTOU.
-                    if is_http {
-                        if !parts.headers.contains_key(http::header::HOST) {
-                            let host_header_val = if parts.uri.port_u16().is_some() {
-                                format!("{host}:{port}")
-                            } else {
-                                host.clone()
-                            };
-                            if let Ok(hv) = http::HeaderValue::from_str(&host_header_val) {
-                                parts.headers.insert(http::header::HOST, hv);
-                            }
-                        }
-                        let path_and_query = parts
-                            .uri
-                            .path_and_query()
-                            .map(|pq| pq.as_str())
-                            .unwrap_or("/");
-                        let pinned_authority = match pinned_addr {
-                            SocketAddr::V4(v4) => format!("{}:{}", v4.ip(), v4.port()),
-                            SocketAddr::V6(v6) => format!("[{}]:{}", v6.ip(), v6.port()),
-                        };
-                        if let Ok(pinned_uri) = http::Uri::builder()
-                            .scheme("http")
-                            .authority(pinned_authority)
-                            .path_and_query(path_and_query)
-                            .build()
-                        {
-                            parts.uri = pinned_uri;
-                        }
-                    }
+                    // Unconditionally overwrite Host header to match the validated authority
+                    // (preventing domain fronting via caller-supplied Host headers).
+                    let host_header_val = if port != default_port {
+                        format!("{host}:{port}")
+                    } else {
+                        host.clone()
+                    };
+                    let hv = http::HeaderValue::from_str(&host_header_val)
+                        .map_err(|_| HttpError::HttpRequestUriInvalid)?;
+                    parts.headers.insert(http::header::HOST, hv);
 
-                    let rebuilt = http::Request::from_parts(
-                        parts,
-                        Full::new(collected)
-                            .map_err(|never| match never {})
-                            .boxed_unsync(),
-                    );
-                    let (res, io) = wasmtime_wasi_http::default_send_request(rebuilt, options).await?;
-                    let limited_res = res.map(|b| {
-                        LimitedResponseBody::new(b.boxed_unsync(), max_body_bytes).boxed_unsync()
-                    });
-                    Ok((
-                        limited_res,
-                        Box::new(io) as Box<dyn Future<Output = Result<(), HttpError>> + Send>,
-                    ))
+                    // Rewrite request target to origin-form path+query; fail closed if URI reconstruction fails.
+                    let path_and_query = parts
+                        .uri
+                        .path_and_query()
+                        .map(|pq| pq.as_str())
+                        .unwrap_or("/");
+                    parts.uri = http::Uri::builder()
+                        .path_and_query(path_and_query)
+                        .build()
+                        .map_err(|_| HttpError::HttpRequestUriInvalid)?;
+
+                    let rebuilt = http::Request::from_parts(parts, Full::new(collected));
+                    let connect_timeout = options
+                        .as_ref()
+                        .and_then(|o| o.connect_timeout)
+                        .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
+                    let request_timeout = options
+                        .as_ref()
+                        .and_then(|o| o.first_byte_timeout)
+                        .unwrap_or(Duration::from_secs(30));
+
+                    let (resp, io) = send_pinned_request(
+                        pinned_addr,
+                        is_https,
+                        &host,
+                        rebuilt,
+                        connect_timeout,
+                        request_timeout,
+                        max_body_bytes,
+                    )
+                    .await?;
+                    Ok((resp, io))
                 }
                 NetPolicy::Tunnel(tunnel) => {
                     let method = request.method().to_string();
@@ -241,7 +354,8 @@ impl WasiHttpHooks for SolidHttpHooks {
                                 .map(|val| (k.as_str().to_string(), val.to_string()))
                         })
                         .collect::<Vec<_>>();
-                    let body_bytes = collect_limited_body(request.into_body(), max_body_bytes).await?;
+                    let body_bytes =
+                        collect_limited_body(request.into_body(), max_body_bytes).await?;
 
                     egress.fetch_add(body_bytes.len() as u64, Ordering::Relaxed);
 
@@ -257,7 +371,9 @@ impl WasiHttpHooks for SolidHttpHooks {
                         .map_err(|_| HttpError::ConnectionRefused)?;
 
                     if tunnel_res.body.len() > max_body_bytes {
-                        return Err(HttpError::HttpResponseBodySize(Some(max_body_bytes as u64)).into());
+                        return Err(
+                            HttpError::HttpResponseBodySize(Some(max_body_bytes as u64)).into(),
+                        );
                     }
 
                     let mut builder = http::Response::builder().status(tunnel_res.status);
@@ -296,7 +412,7 @@ mod tests {
 
     #[tokio::test]
     async fn blocks_ssrf_loopback_and_imds_unless_explicit_ip() {
-        // Wildcard allowlist must NOT allow loopback or IMDS
+        // Wildcard allowlist must NOT allow loopback, IMDS, or IPv6 transition prefixes
         let wildcard_rules = vec![NetRule::new("*", None)];
         assert!(resolve_and_validate_allowlist("127.0.0.1", 80, &wildcard_rules)
             .await
@@ -308,6 +424,15 @@ mod tests {
             .await
             .is_err());
         assert!(resolve_and_validate_allowlist("[::ffff:127.0.0.1]", 80, &wildcard_rules)
+            .await
+            .is_err());
+        assert!(resolve_and_validate_allowlist("[64:ff9b:1::127.0.0.1]", 80, &wildcard_rules)
+            .await
+            .is_err());
+        assert!(resolve_and_validate_allowlist("[2002:7f00:0001::1]", 80, &wildcard_rules)
+            .await
+            .is_err());
+        assert!(resolve_and_validate_allowlist("[2001::1]", 80, &wildcard_rules)
             .await
             .is_err());
 

@@ -129,6 +129,23 @@ impl PackedBundle {
         if art.runtime_stub_bytes.is_none() {
             if let Some(ref stub_ref) = art.metadata.runtime_stub {
                 if let Some(rt_bytes) = self.runtimes.get(&stub_ref.dedupe_key()) {
+                    if rt_bytes.len() != stub_ref.size {
+                        bail!(
+                            "deduplicated runtime stub '{}' size mismatch: expected {}, got {}",
+                            stub_ref.dedupe_key(),
+                            stub_ref.size,
+                            rt_bytes.len()
+                        );
+                    }
+                    let actual_sha = hex::encode(Sha256::digest(rt_bytes));
+                    if actual_sha != stub_ref.sha256 {
+                        bail!(
+                            "deduplicated runtime stub '{}' SHA-256 mismatch: expected {}, got {}",
+                            stub_ref.dedupe_key(),
+                            stub_ref.sha256,
+                            actual_sha
+                        );
+                    }
                     art.runtime_stub_bytes = Some(rt_bytes.clone());
                 }
             }
@@ -207,7 +224,8 @@ pub fn package_bundle(
     output_path: impl AsRef<Path>,
     signing_key: Option<&SigningKey>,
 ) -> Result<PackageFooter> {
-    let (archive_bytes, archive_sha256) = build_archive_from_manifest(manifest_path.as_ref())?;
+    let (archive_bytes, archive_sha256) =
+        build_archive_from_manifest(manifest_path.as_ref(), signing_key)?;
     let archive_len = archive_bytes.len() as u64;
 
     let (sig_flags, signature) = if let Some(sk) = signing_key {
@@ -251,7 +269,9 @@ pub fn package_bundle_with_mounts(
     output_path: impl AsRef<Path>,
     signing_key: Option<&SigningKey>,
 ) -> Result<PackageFooter> {
-    let manifest_raw = toml::to_string_pretty(manifest)?;
+    let mut manifest = manifest.clone();
+    let initial_raw = toml::to_string_pretty(&manifest)?;
+    let manifest_raw = ensure_manifest_signing_key(&initial_raw, &mut manifest, signing_key)?;
     let (deduped_modules, runtimes) = deduplicate_module_runtimes(&modules);
     let archive_bytes =
         encode_archive_with_runtimes(&manifest_raw, &deduped_modules, &mounts, &runtimes);
@@ -350,7 +370,9 @@ pub fn package_bundle_in_memory(
         });
     }
 
-    let manifest_raw = toml::to_string_pretty(manifest)?;
+    let mut manifest = manifest.clone();
+    let initial_raw = toml::to_string_pretty(&manifest)?;
+    let manifest_raw = ensure_manifest_signing_key(&initial_raw, &mut manifest, signing_key)?;
     let (deduped_modules, runtimes) = deduplicate_module_runtimes(&modules);
     let archive_bytes = encode_archive_with_runtimes(&manifest_raw, &deduped_modules, &mounts, &runtimes);
     let archive_sha256: [u8; 32] = Sha256::digest(&archive_bytes).into();
@@ -406,6 +428,14 @@ pub fn bundle_solids(
         .unwrap_or("entry.solid")
         .to_string();
 
+    let entry_meta = fs::symlink_metadata(entry_path)
+        .with_context(|| format!("failed to stat entry '{}'", entry_path.display()))?;
+    if entry_meta.file_type().is_symlink() {
+        bail!(
+            "symlinks are forbidden for bundle entry '{}'",
+            entry_path.display()
+        );
+    }
     let mut modules = BTreeMap::<String, Vec<u8>>::new();
     let entry_bytes = fs::read(entry_path)
         .with_context(|| format!("failed to read entry '{}'", entry_path.display()))?;
@@ -414,6 +444,11 @@ pub fn bundle_solids(
     let mut embed_mod_names = Vec::new();
     for p in additional_paths {
         let p = p.as_ref();
+        let meta = fs::symlink_metadata(p)
+            .with_context(|| format!("failed to stat module '{}'", p.display()))?;
+        if meta.file_type().is_symlink() {
+            bail!("symlinks are forbidden for bundle module '{}'", p.display());
+        }
         let fname = p
             .file_name()
             .and_then(|s| s.to_str())
@@ -430,15 +465,23 @@ pub fn bundle_solids(
     let mut mounts = Vec::new();
     let mut manifest_mounts = Vec::new();
     for (src, target, readonly) in extra_mounts {
+        let meta = fs::symlink_metadata(src)
+            .with_context(|| format!("mount source '{}' does not exist", src.display()))?;
+        if meta.file_type().is_symlink() {
+            bail!(
+                "symlinks are forbidden in bundle mount source '{}'",
+                src.display()
+            );
+        }
         let mut files = BTreeMap::new();
-        if src.is_dir() {
+        if meta.is_dir() {
             collect_dir_files(src, src, &mut files)?;
             mounts.push(PackedMount {
                 target: target.clone(),
                 readonly: *readonly,
                 files,
             });
-        } else if src.is_file() {
+        } else if meta.is_file() {
             let data = fs::read(src)
                 .with_context(|| format!("failed to read mount file '{}'", src.display()))?;
             let (mount_target, file_rel) = split_single_file_mount(target, src);
@@ -449,7 +492,10 @@ pub fn bundle_solids(
                 files,
             });
         } else {
-            bail!("mount source '{}' does not exist", src.display());
+            bail!(
+                "mount source '{}' is neither a regular file nor directory",
+                src.display()
+            );
         }
         manifest_mounts.push(crate::manifest::EmbedMount {
             source: src.to_string_lossy().into_owned(),
@@ -529,19 +575,22 @@ pub fn load_solid_bundle_bytes(bytes: &[u8]) -> Result<Option<PackedBundle>> {
         Some(f) => f,
         None => return Ok(None),
     };
-    if footer.archive_len as usize > MAX_ARCHIVE_BYTES {
+    let archive_len = usize::try_from(footer.archive_len)
+        .map_err(|_| anyhow::anyhow!("Solid bundle archive length exceeds usize::MAX"))?;
+    if archive_len > MAX_ARCHIVE_BYTES {
         bail!(
             "Solid bundle archive length {} exceeds maximum {} bytes",
             footer.archive_len,
             MAX_ARCHIVE_BYTES
         );
     }
-    let start = footer.archive_offset as usize;
+    let start = usize::try_from(footer.archive_offset)
+        .map_err(|_| anyhow::anyhow!("Solid bundle archive offset exceeds usize::MAX"))?;
     let end = start
-        .checked_add(footer.archive_len as usize)
+        .checked_add(archive_len)
         .ok_or_else(|| anyhow::anyhow!("corrupt Solid bundle footer: offset overflow"))?;
-    if end > bytes.len() {
-        bail!("corrupt Solid bundle footer: archive bounds exceed buffer length");
+    if start != 0 || end != bytes.len() - FOOTER_SIZE {
+        bail!("corrupt Solid bundle footer: archive bounds are not contiguous with footer");
     }
     let archive_bytes = &bytes[start..end];
     let actual_sha: [u8; 32] = Sha256::digest(archive_bytes).into();
@@ -560,15 +609,43 @@ pub fn load_solid_bundle_bytes(bytes: &[u8]) -> Result<Option<PackedBundle>> {
     }))
 }
 
-fn build_archive_from_manifest(manifest_path: &Path) -> Result<(Vec<u8>, [u8; 32])> {
+fn ensure_manifest_signing_key(
+    manifest_raw: &str,
+    manifest: &mut SolidManifest,
+    signing_key: Option<&SigningKey>,
+) -> Result<String> {
+    let Some(sk) = signing_key else {
+        return Ok(manifest_raw.to_string());
+    };
+    let derived_vk = sk.verifying_key();
+    if let Some(existing_vk) = manifest.verifying_key()? {
+        if existing_vk.to_bytes() != derived_vk.to_bytes() {
+            bail!(
+                "manifest [signing].public_key does not match the provided --sign-key (expected {})",
+                crate::manifest::format_ed25519_public_key(&derived_vk)
+            );
+        }
+        return Ok(manifest_raw.to_string());
+    }
+    manifest.signing = Some(crate::manifest::SigningSection {
+        public_key: Some(crate::manifest::format_ed25519_public_key(&derived_vk)),
+    });
+    Ok(toml::to_string_pretty(manifest)?)
+}
+
+fn build_archive_from_manifest(
+    manifest_path: &Path,
+    signing_key: Option<&SigningKey>,
+) -> Result<(Vec<u8>, [u8; 32])> {
     let base_dir = manifest_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    let manifest_raw = fs::read_to_string(manifest_path)
+    let initial_raw = fs::read_to_string(manifest_path)
         .with_context(|| format!("failed to read {}", manifest_path.display()))?;
-    let manifest = SolidManifest::from_toml_str(&manifest_raw)?;
+    let mut manifest = SolidManifest::from_toml_str(&initial_raw)?;
+    let manifest_raw = ensure_manifest_signing_key(&initial_raw, &mut manifest, signing_key)?;
 
     // Collect entry module + embed.modules.
     let mut modules = BTreeMap::<String, Vec<u8>>::new();
@@ -635,7 +712,8 @@ pub fn package_executable(
     output_path: impl AsRef<Path>,
     signing_key: Option<&SigningKey>,
 ) -> Result<PackageFooter> {
-    let (archive_bytes, archive_sha256) = build_archive_from_manifest(manifest_path.as_ref())?;
+    let (archive_bytes, archive_sha256) =
+        build_archive_from_manifest(manifest_path.as_ref(), signing_key)?;
 
     // Read stub binary (stripping any existing trailer if stub was itself packaged).
     let raw_stub = fs::read(stub_path.as_ref())
@@ -704,35 +782,42 @@ pub fn load_embedded_bundle(exe_path: impl AsRef<Path>) -> Result<Option<PackedB
     let mut tail = [0u8; FOOTER_SIZE];
     file.read_exact(&mut tail)?;
 
-    let footer = if let Some(f) = PackageFooter::from_bytes(&tail) {
-        Some(f)
+    let footer_and_pos = if let Some(f) = PackageFooter::from_bytes(&tail) {
+        Some((f, file_len - FOOTER_SIZE as u64))
     } else {
         // Fallback: scan up to the last 256 KiB in case a platform code-signing tool
         // appended a signature blob after our footer.
         let scan_len = file_len.min(256 * 1024) as usize;
+        let window_start = file_len - scan_len as u64;
         file.seek(SeekFrom::End(-(scan_len as i64)))?;
         let mut window = vec![0u8; scan_len];
         file.read_exact(&mut window)?;
-        find_footer_in_window(&window)
+        find_footer_in_window(&window).map(|(f, rel_pos)| (f, window_start + rel_pos as u64))
     };
 
-    let Some(footer) = footer else {
+    let Some((footer, footer_offset)) = footer_and_pos else {
         return Ok(None);
     };
 
-    if footer.archive_len as usize > MAX_ARCHIVE_BYTES {
+    let archive_len = usize::try_from(footer.archive_len)
+        .map_err(|_| anyhow::anyhow!("Solid package archive length exceeds usize::MAX"))?;
+    if archive_len > MAX_ARCHIVE_BYTES {
         bail!(
             "Solid package archive length {} exceeds maximum {} bytes",
             footer.archive_len,
             MAX_ARCHIVE_BYTES
         );
     }
-    if footer.archive_offset.saturating_add(footer.archive_len) > file_len {
-        bail!("corrupt Solid package footer: archive bounds exceed file length");
+    let archive_end = footer
+        .archive_offset
+        .checked_add(footer.archive_len)
+        .ok_or_else(|| anyhow::anyhow!("corrupt Solid package footer: offset overflow"))?;
+    if archive_end != footer_offset {
+        bail!("corrupt Solid package footer: archive bounds are not contiguous with footer");
     }
 
     file.seek(SeekFrom::Start(footer.archive_offset))?;
-    let mut archive_bytes = vec![0u8; footer.archive_len as usize];
+    let mut archive_bytes = vec![0u8; archive_len];
     file.read_exact(&mut archive_bytes)?;
 
     let actual_sha: [u8; 32] = Sha256::digest(&archive_bytes).into();
@@ -756,15 +841,17 @@ pub fn load_embedded_bundle(exe_path: impl AsRef<Path>) -> Result<Option<PackedB
 fn strip_existing_trailer_len(raw: &[u8]) -> usize {
     if raw.len() >= FOOTER_SIZE {
         if let Some(f) = PackageFooter::from_bytes(&raw[raw.len() - FOOTER_SIZE..]) {
-            if (f.archive_offset as usize) < raw.len() {
-                return f.archive_offset as usize;
+            if let Ok(off) = usize::try_from(f.archive_offset) {
+                if off < raw.len() {
+                    return off;
+                }
             }
         }
     }
     raw.len()
 }
 
-fn find_footer_in_window(window: &[u8]) -> Option<PackageFooter> {
+fn find_footer_in_window(window: &[u8]) -> Option<(PackageFooter, usize)> {
     if window.len() < FOOTER_SIZE {
         return None;
     }
@@ -772,7 +859,7 @@ fn find_footer_in_window(window: &[u8]) -> Option<PackageFooter> {
     for pos in (0..=window.len() - FOOTER_SIZE).rev() {
         if &window[pos..pos + 8] == FOOTER_MAGIC {
             if let Some(f) = PackageFooter::from_bytes(&window[pos..pos + FOOTER_SIZE]) {
-                return Some(f);
+                return Some((f, pos));
             }
         }
     }
@@ -802,7 +889,7 @@ fn split_single_file_mount(target: &str, src: &Path) -> (String, String) {
 
 /// Resolves `rel` strictly inside `base_dir`, rejecting absolute paths, `..` traversal,
 /// and any symlink along the path.
-pub(crate) fn resolve_confined_path(base_dir: &Path, rel: &str) -> Result<PathBuf> {
+pub fn resolve_confined_path(base_dir: &Path, rel: &str) -> Result<PathBuf> {
     let rel_path = Path::new(rel);
     if rel_path.is_absolute() {
         bail!("absolute path '{}' is forbidden in manifest/loader", rel);
@@ -988,7 +1075,8 @@ fn decode_archive(
     };
     let mut cur = 8usize;
 
-    let mlen = read_u64(bytes, &mut cur)? as usize;
+    let mlen = usize::try_from(read_u64(bytes, &mut cur)?)
+        .map_err(|_| anyhow::anyhow!("manifest length exceeds usize::MAX"))?;
     let manifest_raw = String::from_utf8(read_slice(bytes, &mut cur, mlen)?.to_vec())
         .context("solid.toml in archive is not valid UTF-8")?;
 
@@ -1000,7 +1088,8 @@ fn decode_archive(
     for _ in 0..mod_count {
         let nlen = read_u32(bytes, &mut cur)? as usize;
         let name = String::from_utf8(read_slice(bytes, &mut cur, nlen)?.to_vec())?;
-        let dlen = read_u64(bytes, &mut cur)? as usize;
+        let dlen = usize::try_from(read_u64(bytes, &mut cur)?)
+            .map_err(|_| anyhow::anyhow!("module length exceeds usize::MAX"))?;
         let data = read_slice(bytes, &mut cur, dlen)?.to_vec();
         modules.insert(name, data);
     }
@@ -1024,7 +1113,8 @@ fn decode_archive(
         for _ in 0..fcount {
             let rlen = read_u32(bytes, &mut cur)? as usize;
             let rel = String::from_utf8(read_slice(bytes, &mut cur, rlen)?.to_vec())?;
-            let dlen = read_u64(bytes, &mut cur)? as usize;
+            let dlen = usize::try_from(read_u64(bytes, &mut cur)?)
+                .map_err(|_| anyhow::anyhow!("mount file length exceeds usize::MAX"))?;
             let data = Bytes::copy_from_slice(read_slice(bytes, &mut cur, dlen)?);
             files.insert(rel, data);
         }
@@ -1044,7 +1134,8 @@ fn decode_archive(
         for _ in 0..rt_count {
             let klen = read_u32(bytes, &mut cur)? as usize;
             let key = String::from_utf8(read_slice(bytes, &mut cur, klen)?.to_vec())?;
-            let dlen = read_u64(bytes, &mut cur)? as usize;
+            let dlen = usize::try_from(read_u64(bytes, &mut cur)?)
+                .map_err(|_| anyhow::anyhow!("runtime length exceeds usize::MAX"))?;
             let data = read_slice(bytes, &mut cur, dlen)?.to_vec();
             runtimes.insert(key, data);
         }
@@ -1154,5 +1245,112 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sign_key_auto_embeds_public_key_and_rejects_mismatch() {
+        let tmp = std::env::temp_dir().join(format!("solid-pkg-autosign-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let art = SolidArtifact::build_from_bytes(
+            b"(module (func (export \"run\") (nop)))",
+            "entry",
+            None,
+            None,
+        )
+        .unwrap();
+        fs::write(tmp.join("entry.solid"), art.to_bytes().unwrap()).unwrap();
+
+        let sk = SigningKey::from_bytes(&[42u8; 32]);
+        let manifest_path = tmp.join("solid.toml");
+        fs::write(
+            &manifest_path,
+            "[app]\nname = \"auto-signed\"\nentry = \"entry.solid\"\n",
+        )
+        .unwrap();
+
+        let out_path = tmp.join("auto-signed.solid");
+        package_bundle(&manifest_path, &out_path, Some(&sk)).unwrap();
+
+        let bytes = fs::read(&out_path).unwrap();
+        let bundle = load_solid_bundle_bytes(&bytes).unwrap().unwrap();
+        assert_eq!(bundle.footer.sig_flags, 1);
+        assert!(bundle.manifest.verifying_key().unwrap().is_some());
+        bundle.verify_self_signed().unwrap();
+        bundle.verify(Some(&sk.verifying_key())).unwrap();
+        assert!(bundle.verify(None).is_err());
+
+        // Mismatched [signing].public_key must be rejected at package time.
+        let other_sk = SigningKey::from_bytes(&[99u8; 32]);
+        let wrong_pk = crate::manifest::format_ed25519_public_key(&other_sk.verifying_key());
+        fs::write(
+            &manifest_path,
+            format!(
+                "[app]\nname = \"mismatch\"\nentry = \"entry.solid\"\n[signing]\npublic_key = \"{wrong_pk}\"\n"
+            ),
+        )
+        .unwrap();
+        assert!(package_bundle(&manifest_path, &out_path, Some(&sk)).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn module_artifact_verifies_deduped_runtime_stub_and_bundle_rejects_footer_overlap() {
+        let art = SolidArtifact::build_from_bytes(
+            b"(module (func (export \"run\") (nop)))",
+            "stubbed",
+            None,
+            None,
+        )
+        .unwrap()
+        .with_runtime_stub("rust", "1.0", b"valid-stub-bytes".to_vec(), None)
+        .unwrap();
+        let mut stripped = art.clone();
+        let (stub_ref, _) = stripped.strip_runtime_stub_bytes().unwrap();
+
+        let mut modules = BTreeMap::new();
+        modules.insert("stubbed.solid".to_string(), stripped.to_bytes().unwrap());
+        let mut runtimes = BTreeMap::new();
+        // Tampered stub with wrong content!
+        runtimes.insert(stub_ref.dedupe_key(), b"EVIL!!stub-bytes".to_vec());
+
+        let manifest = SolidManifest::from_toml_str(
+            "[app]\nname = \"stubbed\"\nentry = \"stubbed.solid\"\n",
+        )
+        .unwrap();
+        let bundle = PackedBundle {
+            manifest,
+            manifest_raw: String::new(),
+            modules,
+            mounts: Vec::new(),
+            runtimes,
+            footer: PackageFooter {
+                version: FOOTER_VERSION,
+                archive_offset: 0,
+                archive_len: 0,
+                archive_sha256: [0u8; 32],
+                sig_flags: 0,
+                signature: [0u8; 64],
+            },
+        };
+        assert!(
+            bundle.entry_artifact().is_err(),
+            "tampered deduplicated runtime stub must be rejected"
+        );
+
+        // Footer whose archive_offset + archive_len overlaps the footer itself must be rejected!
+        let mut fake = vec![0u8; 32 + FOOTER_SIZE];
+        let bad_footer = PackageFooter {
+            version: FOOTER_VERSION,
+            archive_offset: 0,
+            archive_len: (32 + 16) as u64, // overlaps into footer!
+            archive_sha256: Sha256::digest(&fake[..48]).into(),
+            sig_flags: 0,
+            signature: [0u8; 64],
+        };
+        fake[32..].copy_from_slice(&bad_footer.to_bytes());
+        assert!(load_solid_bundle_bytes(&fake).is_err());
     }
 }

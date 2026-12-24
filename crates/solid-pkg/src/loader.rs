@@ -16,14 +16,23 @@ use crate::packer::{
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::VerifyingKey;
 use solid_core::{
-    ExecutionReport, FsPolicy, HostExtension, MountEntry, MountTable, NetPolicy, OpenFlags,
-    Supervisor, WorkerHandle, WorkerSpec, WorkerState,
+    consume_host_fuel, ExecutionReport, FsPolicy, HostExtension, MountEntry, MountTable, NetPolicy,
+    OpenFlags, Supervisor, WorkerHandle, WorkerSpec, WorkerState,
 };
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use wasmparser::{Parser, Payload};
 use wasmtime::component::{ComponentType, Lift, Linker, Lower};
+
+/// Maximum single `.solid` artifact/bundle size allowed when loading via `LoadedSolid`.
+pub const MAX_SOLID_FILE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of `.solid` handles retained concurrently per worker in `WorkerLoadedRegistry`.
+pub const MAX_WORKER_LOADED_HANDLES: usize = 16;
+/// Maximum cumulative bytes retained across all handles in `WorkerLoadedRegistry` (64 MiB).
+pub const MAX_WORKER_LOADED_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 /// Metadata describing an embedded virtual filesystem mount inside a `.solid` bundle.
 #[derive(Debug, Clone, ComponentType, Lift, Lower)]
@@ -112,11 +121,55 @@ pub enum LoadedSolid {
 }
 
 impl LoadedSolid {
-    /// Loads a `.solid` file from the host filesystem.
+    /// Loads a `.solid` file from the host filesystem (strictly capped at 64 MiB).
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self> {
-        let bytes = std::fs::read(path.as_ref())
-            .with_context(|| format!("failed to read '{}'", path.as_ref().display()))?;
+        let p = path.as_ref();
+        let file = std::fs::File::open(p)
+            .with_context(|| format!("failed to open '{}'", p.display()))?;
+        let mut bytes = Vec::new();
+        file.take((MAX_SOLID_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("failed to read '{}'", p.display()))?;
+        if bytes.len() > MAX_SOLID_FILE_BYTES {
+            bail!(
+                "solid artifact '{}' exceeds maximum load size ({MAX_SOLID_FILE_BYTES} bytes)",
+                p.display()
+            );
+        }
         Self::from_bytes(&bytes)
+    }
+
+    /// Approximate in-memory size of this loaded `.solid` artifact or bundle.
+    pub fn estimated_bytes(&self) -> usize {
+        match self {
+            Self::Single(art) => {
+                art.component_bytes.len()
+                    + art.cwasm_bytes.as_ref().map(|b| b.len()).unwrap_or(0)
+                    + art.runtime_stub_bytes.as_ref().map(|b| b.len()).unwrap_or(0)
+            }
+            Self::Bundle(b) => {
+                let mods: usize = b.modules.values().map(|v| v.len()).sum();
+                let mounts: usize = b
+                    .mounts
+                    .iter()
+                    .flat_map(|m| m.files.values())
+                    .map(|v| v.len())
+                    .sum();
+                let rts: usize = b.runtimes.values().map(|v| v.len()).sum();
+                b.manifest_raw.len()
+                    .saturating_add(mods)
+                    .saturating_add(mounts)
+                    .saturating_add(rts)
+            }
+        }
+    }
+
+    /// Number of WebAssembly modules contained in this artifact/bundle.
+    pub fn module_count(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Bundle(b) => b.modules.len().max(1),
+        }
     }
 
     /// Loads a `.solid` file from a supervisor's virtual `MountTable` filesystem.
@@ -281,6 +334,18 @@ impl LoadedSolid {
         supervisor: &Supervisor,
         opts: ExecuteSolidOptions,
     ) -> Result<WorkerHandle> {
+        self.spawn_on_with_state_init(supervisor, opts, None)
+    }
+
+    /// Same as [`Self::spawn_on`], with an optional state initializer (used by
+    /// `SolidLoaderExtension` to propagate parent `WorkerCryptoPolicy` and other inheritable
+    /// policies into the spawned child worker).
+    pub fn spawn_on_with_state_init(
+        &self,
+        supervisor: &Supervisor,
+        opts: ExecuteSolidOptions,
+        state_init: Option<Arc<dyn Fn(&mut WorkerState) + Send + Sync>>,
+    ) -> Result<WorkerHandle> {
         self.verify_with_options(opts.trusted_verifying_key.as_ref(), opts.allow_self_signed)?;
 
         // Always spawn on an isolated child supervisor so bundled sub-modules cannot pollute
@@ -358,6 +423,9 @@ impl LoadedSolid {
         if let Some(m) = opts.max_memory_bytes {
             spec = spec.with_max_memory_bytes(m);
         }
+        if let Some(init) = state_init {
+            spec.init_state = Some(init);
+        }
 
         Ok(child_sup.spawn(spec)?)
     }
@@ -404,19 +472,34 @@ pub struct WitExecuteSolidOptions {
 }
 
 /// Per-worker handle registry stored inside `WorkerState` so workers can NEVER access or
-/// execute `.solid` handles loaded by another sibling/parent worker.
+/// execute `.solid` handles loaded by another sibling/parent worker, strictly bounded in both
+/// handle count and cumulative byte footprint.
 #[derive(Default)]
 struct WorkerLoadedRegistry {
     next_id: u64,
+    total_bytes: usize,
     items: HashMap<u64, LoadedSolid>,
 }
 
 impl WorkerLoadedRegistry {
-    fn insert(&mut self, solid: LoadedSolid) -> u64 {
+    fn insert(&mut self, solid: LoadedSolid) -> Result<u64> {
+        if self.items.len() >= MAX_WORKER_LOADED_HANDLES {
+            bail!(
+                "loaded solid handle limit ({MAX_WORKER_LOADED_HANDLES}) reached for this worker"
+            );
+        }
+        let sz = solid.estimated_bytes();
+        let new_total = self.total_bytes.saturating_add(sz);
+        if new_total > MAX_WORKER_LOADED_TOTAL_BYTES {
+            bail!(
+                "loaded solid cumulative byte limit ({MAX_WORKER_LOADED_TOTAL_BYTES} bytes) exceeded"
+            );
+        }
         self.next_id += 1;
         let id = self.next_id;
+        self.total_bytes = new_total;
         self.items.insert(id, solid);
-        id
+        Ok(id)
     }
 
     fn get(&self, id: u64) -> Option<&LoadedSolid> {
@@ -444,6 +527,7 @@ impl HostExtension for SolidLoaderExtension {
         // load-solid(path: string) -> result<u64, string>
         inst.func_wrap_async("load-solid", move |mut store, (path,): (String,)| {
             Box::new(async move {
+                consume_host_fuel(&mut store, 5_000)?;
                 let loaded = if let Some(mt) = store.data().mount_table.clone() {
                     LoadedSolid::from_vfs(&mt, &path).await
                 } else {
@@ -470,15 +554,20 @@ impl HostExtension for SolidLoaderExtension {
 
                 match loaded {
                     Ok(solid) => {
+                        let kib = solid.estimated_bytes().div_ceil(1024) as u64;
+                        consume_host_fuel(&mut store, kib.saturating_mul(50))?;
                         let state = store.data_mut();
                         if state.get_extension::<WorkerLoadedRegistry>().is_none() {
                             state.insert_extension(WorkerLoadedRegistry::default());
                         }
-                        let id = state
+                        match state
                             .get_extension_mut::<WorkerLoadedRegistry>()
                             .unwrap()
-                            .insert(solid);
-                        Ok((Ok(id),))
+                            .insert(solid)
+                        {
+                            Ok(id) => Ok((Ok(id),)),
+                            Err(e) => Ok((Err(e.to_string()),)),
+                        }
                     }
                     Err(e) => Ok((Err(e.to_string()),)),
                 }
@@ -488,7 +577,8 @@ impl HostExtension for SolidLoaderExtension {
         // inspect-solid(solid-id: u64) -> result<solid-inspection, string>
         inst.func_wrap(
             "inspect-solid",
-            move |store, (solid_id,): (u64,)| -> wasmtime::Result<(Result<SolidInspection, String>,)> {
+            move |mut store, (solid_id,): (u64,)| -> wasmtime::Result<(Result<SolidInspection, String>,)> {
+                consume_host_fuel(&mut store, 2_000)?;
                 let Some(reg) = store.data().get_extension::<WorkerLoadedRegistry>() else {
                     return Ok((Err(format!("loaded solid handle {solid_id} not found")),));
                 };
@@ -500,59 +590,87 @@ impl HostExtension for SolidLoaderExtension {
         )?;
 
         // execute-solid(solid-id: u64, opts: execute-solid-options) -> result<u64, string>
-        inst.func_wrap(
+        inst.func_wrap_async(
             "execute-solid",
-            move |store,
-                  (solid_id, wit_opts): (u64, WitExecuteSolidOptions)|
-                  -> wasmtime::Result<(Result<u64, String>,)> {
-                let Some(sup) = store.data().supervisor.clone() else {
-                    return Ok((Err("supervisor context unavailable".to_string()),));
-                };
-                if let Err(e) = sup.check_spawn_limits() {
-                    return Ok((Err(e.to_string()),));
-                }
-                let Some(solid) = store
-                    .data()
-                    .get_extension::<WorkerLoadedRegistry>()
-                    .and_then(|r| r.get(solid_id))
-                    .cloned()
-                else {
-                    return Ok((Err(format!("loaded solid handle {solid_id} not found")),));
-                };
+            move |mut store, (solid_id, wit_opts): (u64, WitExecuteSolidOptions)| {
+                Box::new(async move {
+                    let Some(sup) = store.data().supervisor.clone() else {
+                        return Ok((Err("supervisor context unavailable".to_string()),));
+                    };
+                    if let Err(e) = sup.check_spawn_limits() {
+                        return Ok((Err(e.to_string()),));
+                    }
+                    let Some(solid) = store
+                        .data()
+                        .get_extension::<WorkerLoadedRegistry>()
+                        .and_then(|r| r.get(solid_id))
+                        .cloned()
+                    else {
+                        return Ok((Err(format!("loaded solid handle {solid_id} not found")),));
+                    };
 
-                let expose_embedded_vfs = if let Some(targets) = wit_opts.expose_vfs_targets {
-                    EmbeddedVfsExposure::OnlyTargets(targets)
-                } else if wit_opts.expose_embedded_vfs {
-                    EmbeddedVfsExposure::All
-                } else {
-                    EmbeddedVfsExposure::None
-                };
+                    // Charge host fuel proportional to module count and total bytes BEFORE compiling.
+                    let mod_count = solid.module_count() as u64;
+                    let kib = solid.estimated_bytes().div_ceil(1024) as u64;
+                    let compile_fuel = 10_000u64
+                        .saturating_add(mod_count.saturating_mul(5_000))
+                        .saturating_add(kib.saturating_mul(200));
+                    consume_host_fuel(&mut store, compile_fuel)?;
 
-                let net_policy = if wit_opts.allow_network {
-                    NetPolicy::InheritRaw
-                } else {
-                    NetPolicy::Deny
-                };
+                    // Capture inheritable parent extension policies (e.g. WorkerCryptoPolicy).
+                    let probe_spec =
+                        sup.propagate_parent_state(store.data(), WorkerSpec::from_bytes(vec![]));
+                    let parent_state_init = probe_spec.init_state;
 
-                let opts = ExecuteSolidOptions {
-                    args: wit_opts.args,
-                    env: Vec::new(),
-                    net_policy,
-                    expose_embedded_vfs,
-                    extra_mounts: Vec::new(),
-                    expose_child_modules: true,
-                    fuel: wit_opts.fuel,
-                    timeout: wit_opts.timeout_ms.map(Duration::from_millis),
-                    max_memory_bytes: wit_opts.max_memory_bytes.map(|b| b as usize),
-                    capture_stdio: false,
-                    trusted_verifying_key: None,
-                    allow_self_signed: false,
-                };
+                    let expose_embedded_vfs = if let Some(targets) = wit_opts.expose_vfs_targets {
+                        EmbeddedVfsExposure::OnlyTargets(targets)
+                    } else if wit_opts.expose_embedded_vfs {
+                        EmbeddedVfsExposure::All
+                    } else {
+                        EmbeddedVfsExposure::None
+                    };
 
-                match solid.spawn_on(&sup, opts) {
-                    Ok(handle) => Ok((Ok(handle.id()),)),
-                    Err(e) => Ok((Err(e.to_string()),)),
-                }
+                    let net_policy = if wit_opts.allow_network {
+                        NetPolicy::InheritRaw
+                    } else {
+                        NetPolicy::Deny
+                    };
+
+                    let opts = ExecuteSolidOptions {
+                        args: wit_opts.args,
+                        env: Vec::new(),
+                        net_policy,
+                        expose_embedded_vfs,
+                        extra_mounts: Vec::new(),
+                        expose_child_modules: true,
+                        fuel: wit_opts.fuel,
+                        timeout: wit_opts.timeout_ms.map(Duration::from_millis),
+                        max_memory_bytes: wit_opts
+                            .max_memory_bytes
+                            .map(|b| usize::try_from(b).unwrap_or(usize::MAX)),
+                        capture_stdio: false,
+                        trusted_verifying_key: None,
+                        allow_self_signed: false,
+                    };
+
+                    // Offload potentially expensive Wasmtime component compilation to spawn_blocking.
+                    let sup_for_spawn = sup.clone();
+                    let spawn_res = tokio::task::spawn_blocking(move || {
+                        solid.spawn_on_with_state_init(&sup_for_spawn, opts, parent_state_init)
+                    })
+                    .await;
+
+                    match spawn_res {
+                        Ok(Ok(handle)) => {
+                            // Register the spawned child in `sup.registry` with a unique ID from
+                            // `sup.registry.next_id` so status/cancel/IPC/limits work seamlessly!
+                            let id = sup.register_child_worker(handle);
+                            Ok((Ok(id),))
+                        }
+                        Ok(Err(e)) => Ok((Err(e.to_string()),)),
+                        Err(e) => Ok((Err(format!("execute-solid compilation task failed: {e}")),)),
+                    }
+                })
             },
         )?;
 

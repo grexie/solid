@@ -115,6 +115,18 @@ fn is_blocked_ipv6(v6: Ipv6Addr) -> bool {
             return true;
         }
     }
+    // RFC 8215 NAT64 local-use translation prefix 64:ff9b:1::/48
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        return true;
+    }
+    // 6to4 IPv4 tunneling prefix 2002::/16 (embeds arbitrary IPv4 in bits 16..48)
+    if segs[0] == 0x2002 {
+        return true;
+    }
+    // Teredo tunneling prefix 2001::/32 (can encapsulate internal IPv4 targets)
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        return true;
+    }
     // Deprecated IPv4-compatible IPv6 ::a.b.c.d (first 96 bits zero)
     if segs[0..6] == [0, 0, 0, 0, 0, 0] {
         return true;
@@ -288,6 +300,9 @@ mod tests {
             "fd12:3456::1",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
+            "64:ff9b:1::127.0.0.1",
+            "2002:7f00:0001::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
         ] {
             let ip: IpAddr = blocked.parse().unwrap();
             assert!(is_blocked_ssrf_ip(ip), "expected {blocked} to be blocked");

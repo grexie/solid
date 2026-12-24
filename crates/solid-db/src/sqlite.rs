@@ -65,7 +65,12 @@ pub const MAX_PAGE_BYTES: u64 = 1024 * 1024;
 fn prefix_upper_bound(prefix: &str) -> Option<String> {
     let mut chars: Vec<char> = prefix.chars().collect();
     while let Some(c) = chars.pop() {
-        if let Some(next) = char::from_u32(c as u32 + 1) {
+        let next_code = if c as u32 == 0xD7FF {
+            0xE000
+        } else {
+            (c as u32).saturating_add(1)
+        };
+        if let Some(next) = char::from_u32(next_code) {
             chars.push(next);
             return Some(chars.into_iter().collect());
         }
@@ -99,7 +104,7 @@ impl DbProvider for SqliteDbProvider {
         let sk = sk_or_empty(&key.sk).to_string();
 
         tokio::task::spawn_blocking(move || {
-            let guard = conn.lock().unwrap();
+            let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
             let row: Option<(String, String, String)> = guard
                 .query_row(
                     "SELECT pk, sk, attrs_json FROM solid_kv_items WHERE scoped_table = ?1 AND pk = ?2 AND sk = ?3",
@@ -126,7 +131,7 @@ impl DbProvider for SqliteDbProvider {
         let size = item.byte_size() as i64;
 
         tokio::task::spawn_blocking(move || {
-            let guard = conn.lock().unwrap();
+            let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .execute(
                     "INSERT INTO solid_kv_items (scoped_table, pk, sk, attrs_json, size_bytes)
@@ -156,7 +161,7 @@ impl DbProvider for SqliteDbProvider {
         let sk = sk_or_empty(&key.sk).to_string();
 
         tokio::task::spawn_blocking(move || {
-            let guard = conn.lock().unwrap();
+            let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .execute(
                     "DELETE FROM solid_kv_items WHERE scoped_table = ?1 AND pk = ?2 AND sk = ?3",
@@ -175,31 +180,53 @@ impl DbProvider for SqliteDbProvider {
         key: &KeyValue,
         patch_json: &str,
     ) -> DbResult<Item> {
+        self.update_item_checked(scoped_table, key, patch_json, usize::MAX, "", u64::MAX)
+            .await
+    }
+
+    async fn update_item_checked(
+        &self,
+        scoped_table: &str,
+        key: &KeyValue,
+        patch_json: &str,
+        max_item_bytes: usize,
+        table_prefix: &str,
+        max_storage_bytes: u64,
+    ) -> DbResult<Item> {
         let conn = self.conn.clone();
         let table = scoped_table.to_string();
         let pk = key.pk.clone();
         let sk = sk_or_empty(&key.sk).to_string();
         let patch_str = patch_json.to_string();
+        let prefix = table_prefix.to_string();
+        let upper = if prefix.is_empty() {
+            None
+        } else {
+            prefix_upper_bound(&prefix)
+        };
 
         tokio::task::spawn_blocking(move || {
-            let mut guard = conn.lock().unwrap();
+            let mut guard = conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = guard
-                .transaction()
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| DbError::Backend(e.to_string()))?;
 
-            let existing: Option<String> = tx
+            let existing: Option<(String, i64)> = tx
                 .query_row(
-                    "SELECT attrs_json FROM solid_kv_items WHERE scoped_table = ?1 AND pk = ?2 AND sk = ?3",
+                    "SELECT attrs_json, size_bytes FROM solid_kv_items WHERE scoped_table = ?1 AND pk = ?2 AND sk = ?3",
                     params![&table, &pk, &sk],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
                 .map_err(|e| DbError::Backend(e.to_string()))?;
 
-            let mut base_map = match existing {
-                Some(raw) => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw)
-                    .unwrap_or_default(),
-                None => serde_json::Map::new(),
+            let (old_size, mut base_map) = match existing {
+                Some((raw, sz)) => (
+                    sz.max(0) as u64,
+                    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw)
+                        .unwrap_or_default(),
+                ),
+                None => (0u64, serde_json::Map::new()),
             };
             let patch_map =
                 serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&patch_str)
@@ -219,8 +246,51 @@ impl DbProvider for SqliteDbProvider {
                 sk: empty_to_none(sk.clone()),
                 attributes_json: merged_json.clone(),
             };
-            let size = item.byte_size() as i64;
+            let new_size_usize = item.byte_size();
+            if new_size_usize > max_item_bytes {
+                return Err(DbError::ItemTooLarge {
+                    size: new_size_usize,
+                    limit: max_item_bytes,
+                });
+            }
+            let new_size = new_size_usize as u64;
+            let storage_delta = new_size.saturating_sub(old_size);
+            if storage_delta > 0 && max_storage_bytes < u64::MAX {
+                let current_total: i64 = if prefix.is_empty() {
+                    tx.query_row(
+                        "SELECT COALESCE(SUM(size_bytes), 0) FROM solid_kv_items",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| DbError::Backend(e.to_string()))?
+                } else if let Some(hi) = upper {
+                    tx.query_row(
+                        "SELECT COALESCE(SUM(size_bytes), 0) FROM solid_kv_items
+                         WHERE scoped_table >= ?1 AND scoped_table < ?2",
+                        params![&prefix, &hi],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| DbError::Backend(e.to_string()))?
+                } else {
+                    tx.query_row(
+                        "SELECT COALESCE(SUM(size_bytes), 0) FROM solid_kv_items
+                         WHERE substr(scoped_table, 1, length(?1)) = ?1",
+                        params![&prefix],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| DbError::Backend(e.to_string()))?
+                };
+                let current = current_total.max(0) as u64;
+                if current.saturating_add(storage_delta) > max_storage_bytes {
+                    return Err(DbError::StorageQuotaExceeded {
+                        current,
+                        delta: storage_delta,
+                        limit: max_storage_bytes,
+                    });
+                }
+            }
 
+            let size = new_size as i64;
             tx.execute(
                 "INSERT INTO solid_kv_items (scoped_table, pk, sk, attrs_json, size_bytes)
                  VALUES (?1, ?2, ?3, ?4, ?5)
@@ -274,47 +344,116 @@ impl DbProvider for SqliteDbProvider {
         let fetch_limit = (limit + 1) as i64;
 
         tokio::task::spawn_blocking(move || {
-            let guard = conn.lock().unwrap();
+            let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
             let mut items = Vec::new();
             let mut scanned_bytes = 0u64;
+            let mut has_more = false;
 
-            let rows_vec: Vec<(String, String, String, i64)> = match (sk_prefix, after_sk) {
+            let mut consume_row = |row: rusqlite::Result<(String, String, String, i64)>| -> DbResult<bool> {
+                let (r_pk, r_sk, r_attrs, sz) =
+                    row.map_err(|e| DbError::Backend(e.to_string()))?;
+                if items.len() >= limit {
+                    has_more = true;
+                    return Ok(false);
+                }
+                let row_bytes = sz.max(0) as u64;
+                if !items.is_empty() && scanned_bytes.saturating_add(row_bytes) > MAX_PAGE_BYTES {
+                    has_more = true;
+                    return Ok(false);
+                }
+                scanned_bytes = scanned_bytes.saturating_add(row_bytes);
+                items.push(Item {
+                    pk: r_pk,
+                    sk: empty_to_none(r_sk),
+                    attributes_json: r_attrs,
+                });
+                Ok(true)
+            };
+
+            match (sk_prefix, after_sk) {
                 (Some(prefix), Some(after)) => {
-                    let mut stmt = guard
-                        .prepare(
-                            "SELECT pk, sk, attrs_json, size_bytes FROM solid_kv_items
-                             WHERE scoped_table = ?1 AND pk = ?2
-                               AND substr(sk, 1, length(?3)) = ?3
-                               AND sk > ?4
-                             ORDER BY sk ASC LIMIT ?5",
-                        )
-                        .map_err(|e| DbError::Backend(e.to_string()))?;
-                    let mapped = stmt
-                        .query_map(params![table, pk, prefix, after, fetch_limit], |r| {
-                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                        })
-                        .map_err(|e| DbError::Backend(e.to_string()))?;
-                    mapped
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|e| DbError::Backend(e.to_string()))?
+                    if let Some(upper) = prefix_upper_bound(&prefix) {
+                        let mut stmt = guard
+                            .prepare(
+                                "SELECT pk, sk, attrs_json, size_bytes FROM solid_kv_items
+                                 WHERE scoped_table = ?1 AND pk = ?2
+                                   AND sk >= ?3 AND sk < ?4
+                                   AND sk > ?5
+                                 ORDER BY sk ASC LIMIT ?6",
+                            )
+                            .map_err(|e| DbError::Backend(e.to_string()))?;
+                        let mapped = stmt
+                            .query_map(params![table, pk, prefix, upper, after, fetch_limit], |r| {
+                                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                            })
+                            .map_err(|e| DbError::Backend(e.to_string()))?;
+                        for row in mapped {
+                            if !consume_row(row)? {
+                                break;
+                            }
+                        }
+                    } else {
+                        let mut stmt = guard
+                            .prepare(
+                                "SELECT pk, sk, attrs_json, size_bytes FROM solid_kv_items
+                                 WHERE scoped_table = ?1 AND pk = ?2
+                                   AND sk >= ?3
+                                   AND sk > ?4
+                                 ORDER BY sk ASC LIMIT ?5",
+                            )
+                            .map_err(|e| DbError::Backend(e.to_string()))?;
+                        let mapped = stmt
+                            .query_map(params![table, pk, prefix, after, fetch_limit], |r| {
+                                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                            })
+                            .map_err(|e| DbError::Backend(e.to_string()))?;
+                        for row in mapped {
+                            if !consume_row(row)? {
+                                break;
+                            }
+                        }
+                    }
                 }
                 (Some(prefix), None) => {
-                    let mut stmt = guard
-                        .prepare(
-                            "SELECT pk, sk, attrs_json, size_bytes FROM solid_kv_items
-                             WHERE scoped_table = ?1 AND pk = ?2
-                               AND substr(sk, 1, length(?3)) = ?3
-                             ORDER BY sk ASC LIMIT ?4",
-                        )
-                        .map_err(|e| DbError::Backend(e.to_string()))?;
-                    let mapped = stmt
-                        .query_map(params![table, pk, prefix, fetch_limit], |r| {
-                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                        })
-                        .map_err(|e| DbError::Backend(e.to_string()))?;
-                    mapped
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|e| DbError::Backend(e.to_string()))?
+                    if let Some(upper) = prefix_upper_bound(&prefix) {
+                        let mut stmt = guard
+                            .prepare(
+                                "SELECT pk, sk, attrs_json, size_bytes FROM solid_kv_items
+                                 WHERE scoped_table = ?1 AND pk = ?2
+                                   AND sk >= ?3 AND sk < ?4
+                                 ORDER BY sk ASC LIMIT ?5",
+                            )
+                            .map_err(|e| DbError::Backend(e.to_string()))?;
+                        let mapped = stmt
+                            .query_map(params![table, pk, prefix, upper, fetch_limit], |r| {
+                                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                            })
+                            .map_err(|e| DbError::Backend(e.to_string()))?;
+                        for row in mapped {
+                            if !consume_row(row)? {
+                                break;
+                            }
+                        }
+                    } else {
+                        let mut stmt = guard
+                            .prepare(
+                                "SELECT pk, sk, attrs_json, size_bytes FROM solid_kv_items
+                                 WHERE scoped_table = ?1 AND pk = ?2
+                                   AND sk >= ?3
+                                 ORDER BY sk ASC LIMIT ?4",
+                            )
+                            .map_err(|e| DbError::Backend(e.to_string()))?;
+                        let mapped = stmt
+                            .query_map(params![table, pk, prefix, fetch_limit], |r| {
+                                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                            })
+                            .map_err(|e| DbError::Backend(e.to_string()))?;
+                        for row in mapped {
+                            if !consume_row(row)? {
+                                break;
+                            }
+                        }
+                    }
                 }
                 (None, Some(after)) => {
                     let mut stmt = guard
@@ -329,9 +468,11 @@ impl DbProvider for SqliteDbProvider {
                             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                         })
                         .map_err(|e| DbError::Backend(e.to_string()))?;
-                    mapped
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|e| DbError::Backend(e.to_string()))?
+                    for row in mapped {
+                        if !consume_row(row)? {
+                            break;
+                        }
+                    }
                 }
                 (None, None) => {
                     let mut stmt = guard
@@ -346,26 +487,14 @@ impl DbProvider for SqliteDbProvider {
                             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                         })
                         .map_err(|e| DbError::Backend(e.to_string()))?;
-                    mapped
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|e| DbError::Backend(e.to_string()))?
+                    for row in mapped {
+                        if !consume_row(row)? {
+                            break;
+                        }
+                    }
                 }
             };
 
-            let mut has_more = rows_vec.len() > limit;
-            for (pk, sk, attributes_json, sz) in rows_vec.into_iter().take(limit) {
-                let row_bytes = sz.max(0) as u64;
-                if !items.is_empty() && scanned_bytes.saturating_add(row_bytes) > MAX_PAGE_BYTES {
-                    has_more = true;
-                    break;
-                }
-                scanned_bytes = scanned_bytes.saturating_add(row_bytes);
-                items.push(Item {
-                    pk,
-                    sk: empty_to_none(sk),
-                    attributes_json,
-                });
-            }
             let next_sk = if has_more {
                 items.last().map(|it| it.sk.clone().unwrap_or_default())
             } else {
@@ -388,7 +517,7 @@ impl DbProvider for SqliteDbProvider {
         let limit = limit.unwrap_or(100).min(1000) as i64;
 
         tokio::task::spawn_blocking(move || {
-            let guard = conn.lock().unwrap();
+            let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
             let mut stmt = guard
                 .prepare(
                     "SELECT pk, sk, attrs_json, size_bytes FROM solid_kv_items
@@ -436,9 +565,9 @@ impl DbProvider for SqliteDbProvider {
         let ops = scoped_ops.to_vec();
 
         tokio::task::spawn_blocking(move || {
-            let mut guard = conn.lock().unwrap();
+            let mut guard = conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = guard
-                .transaction()
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| DbError::Backend(e.to_string()))?;
             for (table, op) in ops {
                 match op {
@@ -482,7 +611,7 @@ impl DbProvider for SqliteDbProvider {
         let upper = prefix_upper_bound(&prefix);
 
         tokio::task::spawn_blocking(move || {
-            let guard = conn.lock().unwrap();
+            let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
             let total: i64 = if let Some(hi) = upper {
                 guard
                     .query_row(
@@ -713,5 +842,13 @@ mod tests {
         assert!(capped.scanned_bytes <= MAX_PAGE_BYTES);
         assert_eq!(capped.items.len(), 2);
         assert!(capped.next_sk.is_some());
+    }
+
+    #[test]
+    fn prefix_upper_bound_jumps_over_surrogate_gap() {
+        let p = format!("a{}", '\u{D7FF}');
+        let expected = format!("a{}", '\u{E000}');
+        assert_eq!(prefix_upper_bound(&p), Some(expected));
+        assert_eq!(prefix_upper_bound("\u{10FFFF}"), None);
     }
 }

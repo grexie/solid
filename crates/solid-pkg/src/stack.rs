@@ -925,14 +925,19 @@ impl SolidStackManifest {
 
         let mut env_from_files: BTreeMap<String, String> = BTreeMap::new();
 
-        // 1 & 2. Load env_files in order (first has least precedence).
+        // 1 & 2. Load env_files in order (first has least precedence), strictly confined to base_dir.
         for rel in self
             .env_files
             .as_slice()
             .iter()
             .chain(svc.env_files.as_slice().iter())
         {
-            let full = base_dir.join(rel);
+            let full = crate::packer::resolve_confined_path(base_dir, rel).with_context(|| {
+                format!(
+                    "env_file '{rel}' for service '{service_name}' escapes stack directory '{}'",
+                    base_dir.display()
+                )
+            })?;
             let raw = std::fs::read_to_string(&full).with_context(|| {
                 format!(
                     "failed to read env_file '{}' for service '{service_name}'",

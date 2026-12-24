@@ -22,8 +22,9 @@ pub use manifest::{
 };
 pub use packer::{
     bundle_solids, is_solid_bundle, load_embedded_bundle, load_solid_bundle_bytes, package_bundle,
-    package_bundle_in_memory, package_bundle_with_mounts, package_executable, PackageFooter,
-    PackedBundle, PackedMount, ARCHIVE_MAGIC, FOOTER_MAGIC, FOOTER_SIZE,
+    package_bundle_in_memory, package_bundle_with_mounts, package_executable,
+    resolve_confined_path, PackageFooter, PackedBundle, PackedMount, ARCHIVE_MAGIC, FOOTER_MAGIC,
+    FOOTER_SIZE,
 };
 pub use stack::{
     expand_env_value, parse_bind_spec, parse_dotenv_into, parse_dotenv_str,

@@ -208,10 +208,13 @@ impl PlaygroundHost {
         {
             let keystore = solid_crypto::KeyStore::new();
             keystore.insert_ed25519("demo-validator", demo_sk);
-            supervisor.add_extension(Arc::new(solid_crypto::CryptoExtension::new(
-                solid_crypto::CryptoFuelCosts::default(),
-                keystore,
-            )));
+            supervisor.add_extension(Arc::new(
+                solid_crypto::CryptoExtension::new(
+                    solid_crypto::CryptoFuelCosts::default(),
+                    keystore,
+                )
+                .with_allowed_keys(["demo-validator"]),
+            ));
         }
 
         // Attach ML extension with SHA-256-verified demo model `risk-scorer-v1` under AllowModels.
@@ -577,7 +580,7 @@ impl PlaygroundHost {
             (
                 400,
                 format!(
-                    "unsupported language '{}'; expected one of: typescript, rust, go, c, cpp, swift, java, python, cs, vb, ruby",
+                    "unsupported language '{}'; expected one of: typescript, rust, go, c, cpp, swift, java, python, cs, vb, ruby, fortran, haskell, apl",
                     req.language
                 ),
             )
@@ -614,17 +617,39 @@ impl PlaygroundHost {
         };
 
         let compile_started = Instant::now();
+        let compile_timeout = Duration::from_secs(3);
+        let compile_fuel = 25_000_000u64;
+        let compile_max_mem = 64 * 1024 * 1024;
         let compiled_res = if let Some(ph) = self
             .plugin_host
             .as_ref()
             .filter(|ph| ph.has_language_host(lang))
         {
-            ph.compile_snippet_to_component(lang, &req.code, "snippet")
-                .await
-                .map_err(|e| e.to_string())
+            ph.compile_snippet_to_component_metered(
+                lang,
+                &req.code,
+                "snippet",
+                compile_fuel,
+                compile_timeout,
+                compile_max_mem,
+            )
+            .await
+            .map_err(|e| e.to_string())
         } else {
-            solid_compiler::compile_snippet_to_component(lang, &req.code, "snippet")
-                .map_err(|e| e.to_string())
+            let code_owned = req.code.clone();
+            match tokio::time::timeout(
+                compile_timeout,
+                tokio::task::spawn_blocking(move || {
+                    solid_compiler::compile_snippet_to_component(lang, &code_owned, "snippet")
+                        .map_err(|e| e.to_string())
+                }),
+            )
+            .await
+            {
+                Ok(Ok(res)) => res,
+                Ok(Err(e)) => Err(format!("snippet compiler task panicked: {e}")),
+                Err(_) => Err("snippet compilation timed out".to_string()),
+            }
         };
         let component_bytes = match compiled_res {
             Ok(bytes) => bytes,
@@ -648,11 +673,16 @@ impl PlaygroundHost {
         let wasm_bytes = component_bytes.len();
         let compile_ms = compile_started.elapsed().as_secs_f64() * 1000.0;
 
-        let component = self
-            .supervisor
-            .engine()
-            .compile_component(&component_bytes)
-            .map_err(|e| (500, format!("component compilation failed: {e}")))?;
+        let engine = self.supervisor.engine().clone();
+        let compile_timeout = Duration::from_secs(10);
+        let component = tokio::time::timeout(
+            compile_timeout,
+            tokio::task::spawn_blocking(move || engine.compile_component(&component_bytes)),
+        )
+        .await
+        .map_err(|_| (504, "component compilation timed out".to_string()))?
+        .map_err(|e| (500, format!("component compilation task panicked: {e}")))?
+        .map_err(|e| (500, format!("component compilation failed: {e}")))?;
 
         let spec = WorkerSpec::from_component(component)
             .with_args(vec![format!("snippet.{}", lang.display_name())])
@@ -942,7 +972,7 @@ async fn handle_gateway_request(
             "rate_limit_per_minute": RATE_LIMIT_MAX_REQ,
             "host_fs": false,
             "raw_network": false,
-            "languages": ["typescript", "rust", "go", "c", "cpp", "swift", "java", "python", "cs", "vb", "ruby"]
+            "languages": ["typescript", "rust", "go", "c", "cpp", "swift", "java", "python", "cs", "vb", "ruby", "fortran", "haskell", "apl"]
         });
         return Ok(json_response(200, &info.to_string()));
     }

@@ -179,6 +179,21 @@ pub trait DbProvider: Send + Sync + 'static {
         patch_json: &str,
     ) -> DbResult<Item>;
 
+    /// Atomically merges `patch_json` and enforces `max_item_bytes` and `max_storage_bytes`
+    /// under the backend's write transaction to prevent concurrent quota TOCTOU races.
+    async fn update_item_checked(
+        &self,
+        scoped_table: &str,
+        key: &KeyValue,
+        patch_json: &str,
+        max_item_bytes: usize,
+        table_prefix: &str,
+        max_storage_bytes: u64,
+    ) -> DbResult<Item> {
+        let _ = (max_item_bytes, table_prefix, max_storage_bytes);
+        self.update_item(scoped_table, key, patch_json).await
+    }
+
     async fn query(&self, scoped_table: &str, req: &QueryRequest) -> DbResult<QueryResult>;
 
     async fn query_page(
@@ -388,9 +403,7 @@ impl GuardedDb {
         self.estimate_wcu_fuel(total_tx_wcu_bytes.max(1))
     }
 
-    fn charge_rcu(&self, bytes: u64, consistent: bool) -> DbResult<(f64, u64)> {
-        let units_4k = bytes.max(1).div_ceil(4096) as f64;
-        let rcu = if consistent { units_4k } else { units_4k * 0.5 };
+    fn try_consume_rcu(&self, rcu: f64) -> DbResult<u64> {
         let mut st = self.metering.lock().unwrap();
         if let Some(bucket) = &mut st.rcu_bucket {
             if !bucket.try_consume(rcu) {
@@ -400,7 +413,30 @@ impl GuardedDb {
         st.rcu_consumed += rcu;
         st.pending_rcu += rcu;
         let fuel = (rcu * self.policy.fuel_per_rcu as f64).ceil() as u64;
-        Ok((rcu, fuel))
+        Ok(fuel)
+    }
+
+    fn precharge_min_rcu(&self, consistent: bool) -> DbResult<(f64, u64)> {
+        let min_rcu = if consistent { 1.0 } else { 0.5 };
+        let fuel = self.try_consume_rcu(min_rcu)?;
+        Ok((min_rcu, fuel))
+    }
+
+    fn settle_rcu_after_query(
+        &self,
+        bytes: u64,
+        consistent: bool,
+        precharged_rcu: f64,
+        precharged_fuel: u64,
+    ) -> DbResult<(f64, u64)> {
+        let units_4k = bytes.max(1).div_ceil(4096) as f64;
+        let total_rcu = if consistent { units_4k } else { units_4k * 0.5 };
+        let extra_rcu = (total_rcu - precharged_rcu).max(0.0);
+        if extra_rcu > 0.0 {
+            let _ = self.try_consume_rcu(extra_rcu)?;
+        }
+        let total_fuel = (total_rcu * self.policy.fuel_per_rcu as f64).ceil() as u64;
+        Ok((total_rcu, total_fuel.max(precharged_fuel)))
     }
 
     fn charge_wcu(&self, bytes: u64) -> DbResult<(f64, u64)> {
@@ -457,12 +493,13 @@ impl GuardedDb {
         consistent_read: bool,
     ) -> DbResult<(Option<Item>, u64)> {
         let scoped = self.policy.scope_table(table)?;
+        let (pre_rcu, pre_fuel) = self.precharge_min_rcu(consistent_read)?;
         let item = self
             .provider
             .get_item(&scoped, key, consistent_read)
             .await?;
         let bytes = item.as_ref().map(|i| i.byte_size() as u64).unwrap_or(1);
-        let (_rcu, fuel) = self.charge_rcu(bytes, consistent_read)?;
+        let (_rcu, fuel) = self.settle_rcu_after_query(bytes, consistent_read, pre_rcu, pre_fuel)?;
         Ok((item, fuel))
     }
 
@@ -511,6 +548,12 @@ impl GuardedDb {
         patch_json: &str,
     ) -> DbResult<(Item, u64)> {
         let scoped = self.policy.scope_table(table)?;
+        if patch_json.len() > self.policy.max_item_bytes {
+            return Err(DbError::ItemTooLarge {
+                size: patch_json.len(),
+                limit: self.policy.max_item_bytes,
+            });
+        }
         let patch_val: serde_json::Value =
             serde_json::from_str(patch_json).map_err(|e| DbError::InvalidJson(e.to_string()))?;
         let patch_map = match patch_val {
@@ -521,12 +564,6 @@ impl GuardedDb {
                 ));
             }
         };
-        if patch_json.len() > self.policy.max_item_bytes {
-            return Err(DbError::ItemTooLarge {
-                size: patch_json.len(),
-                limit: self.policy.max_item_bytes,
-            });
-        }
 
         // Pre-merge and validate max_item_bytes, storage quota, and WCU rate limit BEFORE committing!
         let existing = self.provider.get_item(&scoped, key, true).await?;
@@ -559,21 +596,43 @@ impl GuardedDb {
             self.check_storage_quota(storage_delta).await?;
         }
         let (_wcu, fuel) = self.charge_wcu(new_size)?;
-        self.provider.put_item(&scoped, &merged_item).await?;
-        Ok((merged_item, fuel))
+        let updated = self
+            .provider
+            .update_item_checked(
+                &scoped,
+                key,
+                patch_json,
+                self.policy.max_item_bytes,
+                &self.policy.prefix_filter(),
+                self.policy.max_storage_bytes,
+            )
+            .await?;
+        Ok((updated, fuel))
     }
 
     pub async fn query(&self, req: &QueryRequest) -> DbResult<(QueryResult, u64)> {
         let scoped = self.policy.scope_table(&req.table)?;
+        let (pre_rcu, pre_fuel) = self.precharge_min_rcu(req.consistent_read)?;
         let result = self.provider.query(&scoped, req).await?;
-        let (_rcu, fuel) = self.charge_rcu(result.scanned_bytes.max(1), req.consistent_read)?;
+        let (_rcu, fuel) = self.settle_rcu_after_query(
+            result.scanned_bytes.max(1),
+            req.consistent_read,
+            pre_rcu,
+            pre_fuel,
+        )?;
         Ok((result, fuel))
     }
 
     pub async fn query_page(&self, req: &QueryPageRequest) -> DbResult<(QueryPageResult, u64)> {
         let scoped = self.policy.scope_table(&req.table)?;
+        let (pre_rcu, pre_fuel) = self.precharge_min_rcu(req.consistent_read)?;
         let result = self.provider.query_page(&scoped, req).await?;
-        let (_rcu, fuel) = self.charge_rcu(result.scanned_bytes.max(1), req.consistent_read)?;
+        let (_rcu, fuel) = self.settle_rcu_after_query(
+            result.scanned_bytes.max(1),
+            req.consistent_read,
+            pre_rcu,
+            pre_fuel,
+        )?;
         Ok((result, fuel))
     }
 
@@ -582,8 +641,10 @@ impl GuardedDb {
             return Err(DbError::ScanDisabled);
         }
         let scoped = self.policy.scope_table(table)?;
+        let (pre_rcu, pre_fuel) = self.precharge_min_rcu(false)?;
         let result = self.provider.scan(&scoped, limit).await?;
-        let (_rcu, fuel) = self.charge_rcu(result.scanned_bytes.max(1), false)?;
+        let (_rcu, fuel) =
+            self.settle_rcu_after_query(result.scanned_bytes.max(1), false, pre_rcu, pre_fuel)?;
         Ok((result, fuel))
     }
 
@@ -919,19 +980,36 @@ impl HostExtension for DbExtension {
             },
         )?;
 
-        // usage
+        // usage (charges RCU + fuel before running storage_bytes aggregation)
         let ext = self.clone();
-        inst.func_wrap_async("usage", move |store, ()| {
+        inst.func_wrap_async("usage", move |mut store, ()| {
             let db_res = ext.resolve_db(store.data());
             Box::new(async move {
                 match db_res {
-                    Ok(db) => Ok((db.usage().await,)),
+                    Ok(db) => {
+                        let fuel = db.estimate_rcu_fuel(1, true);
+                        consume_host_fuel(&mut store, fuel)?;
+                        if db.precharge_min_rcu(true).is_err() {
+                            return Ok((DbUsage::default(),));
+                        }
+                        Ok((db.usage().await,))
+                    }
                     Err(_) => Ok((DbUsage::default(),)),
                 }
             })
         })?;
 
         Ok(())
+    }
+
+    fn capture_child_init(
+        &self,
+        parent: &WorkerState,
+    ) -> Option<Arc<dyn Fn(&mut WorkerState) + Send + Sync>> {
+        let db = parent.get_extension::<WorkerDbState>()?.db.clone();
+        Some(Arc::new(move |child: &mut WorkerState| {
+            child.insert_extension(WorkerDbState::new(db.clone()));
+        }))
     }
 }
 

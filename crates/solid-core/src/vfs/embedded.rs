@@ -96,7 +96,7 @@ impl VirtualFs for EmbeddedFs {
             .ok_or(FsError::InvalidHandle(handle))?;
 
         if let Some(data) = self.files.get(&key) {
-            let start = (offset as usize).min(data.len());
+            let start = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
             let end = start.saturating_add(len).min(data.len());
             Ok(data[start..end].to_vec())
         } else if self.dirs.contains(&key) {

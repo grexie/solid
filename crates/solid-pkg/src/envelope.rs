@@ -344,10 +344,12 @@ impl SolidArtifact {
             bail!("unsupported .solid envelope version: {}", metadata.version);
         }
 
-        let comp_len = read_u64(bytes, &mut cursor)? as usize;
+        let comp_len = usize::try_from(read_u64(bytes, &mut cursor)?)
+            .map_err(|_| anyhow::anyhow!("component length exceeds usize::MAX"))?;
         let component_bytes = read_slice(bytes, &mut cursor, comp_len)?.to_vec();
 
-        let cwasm_len = read_u64(bytes, &mut cursor)? as usize;
+        let cwasm_len = usize::try_from(read_u64(bytes, &mut cursor)?)
+            .map_err(|_| anyhow::anyhow!("cwasm length exceeds usize::MAX"))?;
         let cwasm_bytes = if cwasm_len > 0 {
             Some(read_slice(bytes, &mut cursor, cwasm_len)?.to_vec())
         } else {
@@ -374,7 +376,8 @@ impl SolidArtifact {
             if metadata.runtime_stub.is_none() {
                 bail!("inline SRT1 runtime stub bytes present without metadata.runtime_stub");
             }
-            let slen = read_u64(bytes, &mut cursor)? as usize;
+            let slen = usize::try_from(read_u64(bytes, &mut cursor)?)
+                .map_err(|_| anyhow::anyhow!("runtime stub length exceeds usize::MAX"))?;
             let stub = read_slice(bytes, &mut cursor, slen)?.to_vec();
             Some(stub)
         } else {

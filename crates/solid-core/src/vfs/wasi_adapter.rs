@@ -99,12 +99,31 @@ pub fn add_mount_table_to_linker<T: Send + 'static>(
     Ok(())
 }
 
+/// Runs an async VFS future synchronously from WASI stream traits without panicking on
+/// single-threaded (`current_thread`) Tokio runtimes.
+fn run_sync_vfs<F, T>(fut: F) -> T
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let handle = tokio::runtime::Handle::current();
+    match handle.runtime_flavor() {
+        tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(fut))
+        }
+        _ => std::thread::spawn(move || handle.block_on(fut))
+            .join()
+            .expect("vfs sync bridge thread panicked"),
+    }
+}
+
 /// Buffered `wasi:io/streams.input-stream` reading from a `VirtualFs` file handle.
 struct VirtualFileInputStream {
     fs: Arc<dyn VirtualFs>,
     handle: VfsHandle,
     offset: u64,
     eof: bool,
+    control: Arc<WorkerControl>,
 }
 
 #[async_trait::async_trait]
@@ -117,13 +136,15 @@ impl InputStream for VirtualFileInputStream {
         if self.eof {
             return Err(StreamError::Closed);
         }
+        let capped = size.min(16 * 1024 * 1024);
+        if let Err(trap) = self.control.charge_vfs_read_fuel(capped) {
+            return Err(StreamError::Trap(wasmtime::Error::from(trap)));
+        }
         let fs = self.fs.clone();
         let handle = self.handle;
         let offset = self.offset;
-        let data = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(fs.read(handle, offset, size))
-        })
-        .map_err(|e| StreamError::LastOperationFailed(wasmtime::Error::msg(e.to_string())))?;
+        let data = run_sync_vfs(async move { fs.read(handle, offset, capped).await })
+            .map_err(|e| StreamError::LastOperationFailed(wasmtime::Error::msg(e.to_string())))?;
 
         if data.is_empty() {
             self.eof = true;
@@ -158,14 +179,12 @@ impl OutputStream for VirtualFileOutputStream {
         let handle = self.handle;
         let offset = self.offset;
         let is_append = self.append;
-        let n = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                if is_append {
-                    fs.append(handle, &bytes).await
-                } else {
-                    fs.write(handle, offset, &bytes).await
-                }
-            })
+        let n = run_sync_vfs(async move {
+            if is_append {
+                fs.append(handle, &bytes).await
+            } else {
+                fs.write(handle, offset, &bytes).await
+            }
         })
         .map_err(|e| StreamError::LastOperationFailed(wasmtime::Error::msg(e.to_string())))?;
         if !self.append {
@@ -258,6 +277,7 @@ impl types::HostDescriptor for MountTableView<'_> {
             handle: *handle,
             offset,
             eof: false,
+            control: self.control.clone(),
         });
         let res = self.table.push(stream).map_err(WasiFsError::trap)?;
         Ok(res)
@@ -375,7 +395,7 @@ impl types::HostDescriptor for MountTableView<'_> {
         };
         if let Err(trap) = self
             .control
-            .charge_vfs_write_fuel((size as usize).min(16 * 1024 * 1024))
+            .charge_vfs_write_fuel(usize::try_from(size).unwrap_or(usize::MAX).min(16 * 1024 * 1024))
         {
             *self.out_of_fuel = true;
             return Err(WasiFsError::trap(wasmtime::Error::from(trap)));
@@ -414,8 +434,13 @@ impl types::HostDescriptor for MountTableView<'_> {
                 .ok_or_else(|| WasiFsError::from(types::ErrorCode::BadDescriptor))?;
             (fs.clone(), *h)
         };
+        let read_len = usize::try_from(len).unwrap_or(usize::MAX).min(16 * 1024 * 1024);
+        if let Err(trap) = self.control.charge_vfs_read_fuel(read_len) {
+            *self.out_of_fuel = true;
+            return Err(WasiFsError::trap(wasmtime::Error::from(trap)));
+        }
         let buf = fs
-            .read(handle, offset, (len as usize).min(16 * 1024 * 1024))
+            .read(handle, offset, read_len)
             .await
             .map_err(map_err)?;
         let eof = buf.is_empty();
@@ -490,6 +515,10 @@ impl types::HostDescriptor for MountTableView<'_> {
             }
             desc.abs_path.clone()
         };
+        if let Err(trap) = self.control.charge_vfs_op_fuel() {
+            *self.out_of_fuel = true;
+            return Err(WasiFsError::trap(wasmtime::Error::from(trap)));
+        }
         let full = join_virtual_path(&base, &path).map_err(map_err)?;
         self.mount_table.create_dir(&full).await.map_err(map_err)?;
         Ok(())
@@ -593,6 +622,10 @@ impl types::HostDescriptor for MountTableView<'_> {
             }
             (desc.abs_path.clone(), desc.readonly)
         };
+        if let Err(trap) = self.control.charge_vfs_op_fuel() {
+            *self.out_of_fuel = true;
+            return Err(WasiFsError::trap(wasmtime::Error::from(trap)));
+        }
         let full = join_virtual_path(&base, &path).map_err(map_err)?;
         let norm = normalize_virtual_path(&full).map_err(map_err)?;
 
@@ -643,7 +676,13 @@ impl types::HostDescriptor for MountTableView<'_> {
         };
 
         let handle = entry.fs.open(&rel, vflags).await.map_err(map_err)?;
-        let st = entry.fs.stat(&rel).await.map_err(map_err)?;
+        let st = match entry.fs.stat(&rel).await {
+            Ok(st) => st,
+            Err(e) => {
+                let _ = entry.fs.close(handle).await;
+                return Err(map_err(e));
+            }
+        };
         let is_dir = st.file_type == FileType::Directory;
         if want_dir && !is_dir {
             let _ = entry.fs.close(handle).await;
@@ -655,16 +694,33 @@ impl types::HostDescriptor for MountTableView<'_> {
             readonly: parent_readonly || entry.readonly || !want_write,
             backend: Some((entry.fs.clone(), handle)),
         };
-        let res = self.table.push(desc).map_err(WasiFsError::trap)?;
-        Ok(res)
+        match self.table.push(desc) {
+            Ok(res) => Ok(res),
+            Err(e) => {
+                let _ = entry.fs.close(handle).await;
+                Err(WasiFsError::trap(e))
+            }
+        }
     }
 
     async fn readlink_at(
         &mut self,
-        _fd: Resource<VirtualDescriptor>,
-        _path: String,
+        fd: Resource<VirtualDescriptor>,
+        path: String,
     ) -> WasiFsResult<String> {
-        Err(types::ErrorCode::Unsupported.into())
+        let base = {
+            let desc = self.table.get(&fd).map_err(WasiFsError::trap)?;
+            if !desc.is_dir {
+                return Err(types::ErrorCode::NotDirectory.into());
+            }
+            desc.abs_path.clone()
+        };
+        let full = join_virtual_path(&base, &path).map_err(map_err)?;
+        // Verify path exists (`NoEntry` if missing); MountTable forbids symlinks, so POSIX/WASI
+        // `readlink` on an existing non-symlink returns `Invalid` (`EINVAL`), allowing guest
+        // `std::fs::canonicalize` to succeed cleanly!
+        let _ = self.mount_table.stat(&full).await.map_err(map_err)?;
+        Err(types::ErrorCode::Invalid.into())
     }
 
     async fn remove_directory_at(
