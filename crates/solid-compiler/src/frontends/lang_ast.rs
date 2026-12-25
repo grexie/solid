@@ -116,6 +116,8 @@ pub enum LangStmt {
         iter: LangExpr,
         body: Vec<LangStmt>,
     },
+    Seq(Vec<LangStmt>),
+    Scoped(Vec<LangStmt>),
     Break,
     Continue,
 }
@@ -813,6 +815,22 @@ fn lower_stmt(
                 body: bd,
             }])
         }
+        LangStmt::Seq(stmts) => {
+            let mut out = Vec::new();
+            for s in stmts {
+                out.extend(lower_stmt(b, s, structs)?);
+            }
+            Ok(out)
+        }
+        LangStmt::Scoped(stmts) => {
+            b.push_scope();
+            let mut out = Vec::new();
+            for s in stmts {
+                out.extend(lower_stmt(b, s, structs)?);
+            }
+            b.pop_scope();
+            Ok(vec![IrStmt::Block(out)])
+        }
         LangStmt::Break => Ok(vec![IrStmt::Break(None)]),
         LangStmt::Continue => Ok(vec![IrStmt::Continue(None)]),
     }
@@ -1079,6 +1097,173 @@ fn lower_expr(
                                 s: Box::new(obj),
                                 op: StringTransformOp::Trim,
                             },
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            // Numeric methods across languages (Rust `.sqrt()`, `.abs()`, `.floor()`, `.powi()`, `.min()`, `.max()`, `.to_string()`, etc.)
+            if obj.ty.is_number_like() {
+                let num_obj = b.coerce_numeric(obj.clone(), &IrType::Number);
+                match method.as_str() {
+                    "sqrt" => {
+                        return Ok(IrExpr::new(
+                            IrType::Number,
+                            IrExprKind::MathUnary(MathUnaryOp::Sqrt, Box::new(num_obj)),
+                        ));
+                    }
+                    "isqrt" => {
+                        let sq = IrExpr::new(
+                            IrType::Number,
+                            IrExprKind::MathUnary(MathUnaryOp::Sqrt, Box::new(num_obj)),
+                        );
+                        let fl = IrExpr::new(
+                            IrType::Number,
+                            IrExprKind::MathUnary(MathUnaryOp::Floor, Box::new(sq)),
+                        );
+                        return Ok(b.coerce_numeric(fl, &obj.ty));
+                    }
+                    "abs" | "wrapping_abs" | "saturating_abs" => {
+                        let res = IrExpr::new(
+                            IrType::Number,
+                            IrExprKind::MathUnary(MathUnaryOp::Abs, Box::new(num_obj)),
+                        );
+                        return Ok(b.coerce_numeric(res, &obj.ty));
+                    }
+                    "floor" => {
+                        return Ok(IrExpr::new(
+                            IrType::Number,
+                            IrExprKind::MathUnary(MathUnaryOp::Floor, Box::new(num_obj)),
+                        ));
+                    }
+                    "ceil" => {
+                        return Ok(IrExpr::new(
+                            IrType::Number,
+                            IrExprKind::MathUnary(MathUnaryOp::Ceil, Box::new(num_obj)),
+                        ));
+                    }
+                    "round" => {
+                        return Ok(IrExpr::new(
+                            IrType::Number,
+                            IrExprKind::MathUnary(MathUnaryOp::Round, Box::new(num_obj)),
+                        ));
+                    }
+                    "trunc" => {
+                        return Ok(IrExpr::new(
+                            IrType::Number,
+                            IrExprKind::MathUnary(MathUnaryOp::Trunc, Box::new(num_obj)),
+                        ));
+                    }
+                    "signum" => {
+                        let res = IrExpr::new(
+                            IrType::Number,
+                            IrExprKind::MathUnary(MathUnaryOp::Sign, Box::new(num_obj)),
+                        );
+                        return Ok(b.coerce_numeric(res, &obj.ty));
+                    }
+                    "sin" => {
+                        return Ok(IrExpr::new(
+                            IrType::Number,
+                            IrExprKind::MathUnary(MathUnaryOp::Sin, Box::new(num_obj)),
+                        ));
+                    }
+                    "cos" => {
+                        return Ok(IrExpr::new(
+                            IrType::Number,
+                            IrExprKind::MathUnary(MathUnaryOp::Cos, Box::new(num_obj)),
+                        ));
+                    }
+                    "tan" => {
+                        return Ok(IrExpr::new(
+                            IrType::Number,
+                            IrExprKind::MathUnary(MathUnaryOp::Tan, Box::new(num_obj)),
+                        ));
+                    }
+                    "exp" => {
+                        return Ok(IrExpr::new(
+                            IrType::Number,
+                            IrExprKind::MathUnary(MathUnaryOp::Exp, Box::new(num_obj)),
+                        ));
+                    }
+                    "ln" | "log" => {
+                        return Ok(IrExpr::new(
+                            IrType::Number,
+                            IrExprKind::MathUnary(MathUnaryOp::Log, Box::new(num_obj)),
+                        ));
+                    }
+                    "leading_zeros" => {
+                        return Ok(IrExpr::new(
+                            IrType::Number,
+                            IrExprKind::MathUnary(MathUnaryOp::Clz32, Box::new(num_obj)),
+                        ));
+                    }
+                    "pow" | "powi" | "powf" | "wrapping_pow" | "saturating_pow" => {
+                        if let Some(a) = args.first() {
+                            let rhs = lower_expr(b, a, structs)?;
+                            let rhs_num = b.coerce_numeric(rhs, &IrType::Number);
+                            let res = IrExpr::new(
+                                IrType::Number,
+                                IrExprKind::MathBinary(MathBinaryOp::Pow, Box::new(num_obj), Box::new(rhs_num)),
+                            );
+                            return Ok(b.coerce_numeric(res, &obj.ty));
+                        }
+                    }
+                    "min" => {
+                        if let Some(a) = args.first() {
+                            let rhs = lower_expr(b, a, structs)?;
+                            let rhs_num = b.coerce_numeric(rhs, &IrType::Number);
+                            let res = IrExpr::new(
+                                IrType::Number,
+                                IrExprKind::MathBinary(MathBinaryOp::Min, Box::new(num_obj), Box::new(rhs_num)),
+                            );
+                            return Ok(b.coerce_numeric(res, &obj.ty));
+                        }
+                    }
+                    "max" => {
+                        if let Some(a) = args.first() {
+                            let rhs = lower_expr(b, a, structs)?;
+                            let rhs_num = b.coerce_numeric(rhs, &IrType::Number);
+                            let res = IrExpr::new(
+                                IrType::Number,
+                                IrExprKind::MathBinary(MathBinaryOp::Max, Box::new(num_obj), Box::new(rhs_num)),
+                            );
+                            return Ok(b.coerce_numeric(res, &obj.ty));
+                        }
+                    }
+                    "hypot" => {
+                        if let Some(a) = args.first() {
+                            let rhs = lower_expr(b, a, structs)?;
+                            let rhs_num = b.coerce_numeric(rhs, &IrType::Number);
+                            return Ok(IrExpr::new(
+                                IrType::Number,
+                                IrExprKind::MathBinary(MathBinaryOp::Hypot, Box::new(num_obj), Box::new(rhs_num)),
+                            ));
+                        }
+                    }
+                    "clamp" => {
+                        if args.len() >= 2 {
+                            let lo_raw = lower_expr(b, &args[0], structs)?;
+                            let hi_raw = lower_expr(b, &args[1], structs)?;
+                            let lo = b.coerce_numeric(lo_raw, &IrType::Number);
+                            let hi = b.coerce_numeric(hi_raw, &IrType::Number);
+                            let clamped_lo = IrExpr::new(
+                                IrType::Number,
+                                IrExprKind::MathBinary(MathBinaryOp::Max, Box::new(num_obj), Box::new(lo)),
+                            );
+                            let res = IrExpr::new(
+                                IrType::Number,
+                                IrExprKind::MathBinary(MathBinaryOp::Min, Box::new(clamped_lo), Box::new(hi)),
+                            );
+                            return Ok(b.coerce_numeric(res, &obj.ty));
+                        }
+                    }
+                    "clone" | "to_owned" => {
+                        return Ok(obj);
+                    }
+                    "to_string" | "toString" | "ToString" => {
+                        return Ok(IrExpr::new(
+                            IrType::String,
+                            IrExprKind::ToString(Box::new(obj)),
                         ));
                     }
                     _ => {}
@@ -1830,13 +2015,17 @@ fn parse_primary(
                             Box::new(it.next().unwrap_or(LangExpr::Num(1.0))),
                         ))
                     }
-                    "float64" | "Double" => Ok(LangExpr::Cast(
+                    "float64" | "float32" | "Double" | "Float" => Ok(LangExpr::Cast(
                         Box::new(args.into_iter().next().unwrap_or(LangExpr::Num(0.0))),
                         LangType::F64,
                     )),
-                    "int" | "int64" | "Int" => Ok(LangExpr::Cast(
+                    "int" | "int64" | "uint" | "uint64" | "Int" => Ok(LangExpr::Cast(
                         Box::new(args.into_iter().next().unwrap_or(LangExpr::Num(0.0))),
-                        LangType::F64,
+                        LangType::I64,
+                    )),
+                    "int32" | "uint32" | "Int32" => Ok(LangExpr::Cast(
+                        Box::new(args.into_iter().next().unwrap_or(LangExpr::Num(0.0))),
+                        LangType::I32,
                     )),
                     "append" if args.len() >= 2 => {
                         let mut it = args.into_iter();

@@ -291,10 +291,152 @@ fn parse_go_block(cur: &mut TokenCursor) -> CompilerResult<Vec<LangStmt>> {
         if matches!(cur.peek(), TokKind::RBrace | TokKind::Eof) {
             break;
         }
-        stmts.push(parse_go_stmt(cur)?);
+        stmts.extend(parse_go_stmts(cur)?);
     }
     cur.expect(&TokKind::RBrace)?;
     Ok(stmts)
+}
+
+fn parse_go_stmts(cur: &mut TokenCursor) -> CompilerResult<Vec<LangStmt>> {
+    let loc = cur.loc();
+    // Multi-variable `var a, b = 0, 1` or `var a, b int = 0, 1` or `var a, b int`
+    {
+        let save = cur.pos;
+        if cur.eat_kw("var") {
+            let mut names = Vec::new();
+            while let TokKind::Ident(_) = cur.peek() {
+                names.push(cur.expect_ident()?);
+                if !cur.eat(&TokKind::Comma) {
+                    break;
+                }
+            }
+            if names.len() >= 2 {
+                let ty = if !matches!(cur.peek(), TokKind::Eq | TokKind::Newline | TokKind::Semi | TokKind::RBrace) {
+                    Some(parse_simple_type_name(cur)?)
+                } else {
+                    None
+                };
+                let mut rhs = Vec::new();
+                if cur.eat(&TokKind::Eq) {
+                    rhs.push(parse_go_expr(cur, true)?);
+                    while cur.eat(&TokKind::Comma) {
+                        rhs.push(parse_go_expr(cur, true)?);
+                    }
+                }
+                cur.eat(&TokKind::Semi);
+                let mut out = Vec::with_capacity(names.len() * 2);
+                if rhs.is_empty() {
+                    for name in names {
+                        if name == "_" {
+                            continue;
+                        }
+                        out.push(LangStmt::Var {
+                            name,
+                            ty: ty.clone(),
+                            init: LangExpr::Num(0.0),
+                            loc: loc.clone(),
+                        });
+                    }
+                } else {
+                    let uid = save;
+                    for (i, expr) in rhs.into_iter().enumerate() {
+                        out.push(LangStmt::Var {
+                            name: format!("__go_v_{uid}_{i}"),
+                            ty: None,
+                            init: expr,
+                            loc: loc.clone(),
+                        });
+                    }
+                    for (i, name) in names.into_iter().enumerate() {
+                        if name == "_" {
+                            continue;
+                        }
+                        out.push(LangStmt::Var {
+                            name,
+                            ty: ty.clone(),
+                            init: LangExpr::Ident(format!("__go_v_{uid}_{i}"), loc.clone()),
+                            loc: loc.clone(),
+                        });
+                    }
+                }
+                return Ok(out);
+            }
+            cur.pos = save;
+        }
+    }
+    // Multi-variable short declaration `a, b := expr1, expr2`
+    if matches!(cur.peek(), TokKind::Ident(_)) && matches!(cur.peek_n(1), TokKind::Comma) {
+        let save = cur.pos;
+        let mut lhs_names = Vec::new();
+        while let TokKind::Ident(_) = cur.peek() {
+            lhs_names.push(cur.expect_ident()?);
+            if !cur.eat(&TokKind::Comma) {
+                break;
+            }
+        }
+        if lhs_names.len() >= 2 && cur.eat(&TokKind::ColonEq) {
+            let mut rhs = vec![parse_go_expr(cur, true)?];
+            while cur.eat(&TokKind::Comma) {
+                rhs.push(parse_go_expr(cur, true)?);
+            }
+            cur.eat(&TokKind::Semi);
+            let mut out = Vec::with_capacity(lhs_names.len() * 2);
+            let uid = save;
+            // Evaluate all RHS expressions into temporaries first (exact Go parallel semantics)
+            for (i, expr) in rhs.into_iter().enumerate() {
+                out.push(LangStmt::Var {
+                    name: format!("__go_d_{uid}_{i}"),
+                    ty: None,
+                    init: expr,
+                    loc: loc.clone(),
+                });
+            }
+            for (i, name) in lhs_names.into_iter().enumerate() {
+                if name == "_" {
+                    continue;
+                }
+                out.push(LangStmt::Var {
+                    name,
+                    ty: None,
+                    init: LangExpr::Ident(format!("__go_d_{uid}_{i}"), loc.clone()),
+                    loc: loc.clone(),
+                });
+            }
+            return Ok(out);
+        }
+        // Multi-variable parallel assignment `a, b = b, a + b`
+        if lhs_names.len() >= 2 && cur.eat(&TokKind::Eq) {
+            let mut rhs = vec![parse_go_expr(cur, true)?];
+            while cur.eat(&TokKind::Comma) {
+                rhs.push(parse_go_expr(cur, true)?);
+            }
+            cur.eat(&TokKind::Semi);
+            let mut out = Vec::with_capacity(lhs_names.len() * 2);
+            let uid = save;
+            for (i, expr) in rhs.into_iter().enumerate() {
+                out.push(LangStmt::Var {
+                    name: format!("__go_p_{uid}_{i}"),
+                    ty: None,
+                    init: expr,
+                    loc: loc.clone(),
+                });
+            }
+            for (i, name) in lhs_names.into_iter().enumerate() {
+                if name == "_" {
+                    continue;
+                }
+                out.push(LangStmt::Assign {
+                    target: LangAssignTarget::Var(name),
+                    op: None,
+                    value: LangExpr::Ident(format!("__go_p_{uid}_{i}"), loc.clone()),
+                    loc: loc.clone(),
+                });
+            }
+            return Ok(out);
+        }
+        cur.pos = save;
+    }
+    Ok(vec![parse_go_stmt(cur)?])
 }
 
 fn parse_go_stmt(cur: &mut TokenCursor) -> CompilerResult<LangStmt> {
@@ -338,6 +480,18 @@ fn parse_go_stmt(cur: &mut TokenCursor) -> CompilerResult<LangStmt> {
         return Ok(LangStmt::Return(Some(first)));
     }
     if cur.eat_kw("if") {
+        // Support Go `if initStmt; cond { ... }` (including multi-var `if a, b := ...; cond`)
+        let save = cur.pos;
+        let mut init_stmts: Option<Vec<LangStmt>> = None;
+        if let Ok(inits) = parse_go_simple_stmts(cur, false) {
+            if cur.eat(&TokKind::Semi) {
+                init_stmts = Some(inits);
+            } else {
+                cur.pos = save;
+            }
+        } else {
+            cur.pos = save;
+        }
         let cond = parse_go_expr(cur, false)?;
         let then_body = parse_go_block(cur)?;
         let else_body = if cur.eat_kw("else") {
@@ -349,11 +503,16 @@ fn parse_go_stmt(cur: &mut TokenCursor) -> CompilerResult<LangStmt> {
         } else {
             vec![]
         };
-        return Ok(LangStmt::If {
+        let if_stmt = LangStmt::If {
             cond,
             then_body,
             else_body,
-        });
+        };
+        if let Some(mut stmts) = init_stmts {
+            stmts.push(if_stmt);
+            return Ok(LangStmt::Scoped(stmts));
+        }
+        return Ok(if_stmt);
     }
     if cur.eat_kw("for") {
         if matches!(cur.peek(), TokKind::LBrace) {
@@ -368,6 +527,7 @@ fn parse_go_stmt(cur: &mut TokenCursor) -> CompilerResult<LangStmt> {
             && matches!(cur.peek_n(1), TokKind::Comma)
             && matches!(cur.peek_n(2), TokKind::Ident(_))
             && matches!(cur.peek_n(3), TokKind::ColonEq)
+            && matches!(cur.peek_n(4), TokKind::Ident(s) if s == "range")
         {
             let _idx = cur.expect_ident()?;
             cur.bump();
@@ -382,29 +542,47 @@ fn parse_go_stmt(cur: &mut TokenCursor) -> CompilerResult<LangStmt> {
                 body,
             });
         }
-        // C-style `for i := 0; i < n; i++ { ... }` vs while-style `for cond { ... }`
+        // C-style `for init; cond; post { ... }` (supports multi-var `a, b := 0, 1` & `a, b = b, a+b` & omitted init)
         let save = cur.pos;
-        if let Ok(init) = parse_go_simple_stmt(cur, false) {
+        let parsed_init = if cur.eat(&TokKind::Semi) {
+            Some(None)
+        } else if let Ok(inits) = parse_go_simple_stmts(cur, false) {
             if cur.eat(&TokKind::Semi) {
-                let cond = if !matches!(cur.peek(), TokKind::Semi) {
-                    Some(parse_go_expr(cur, false)?)
+                Some(Some(Box::new(if inits.len() == 1 {
+                    inits.into_iter().next().unwrap()
                 } else {
-                    None
-                };
-                cur.expect(&TokKind::Semi)?;
-                let update = if !matches!(cur.peek(), TokKind::LBrace) {
-                    Some(Box::new(parse_go_simple_stmt(cur, false)?))
-                } else {
-                    None
-                };
-                let body = parse_go_block(cur)?;
-                return Ok(LangStmt::ForC {
-                    init: Some(Box::new(init)),
-                    cond,
-                    update,
-                    body,
-                });
+                    LangStmt::Seq(inits)
+                })))
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some(init) = parsed_init {
+            let cond = if !matches!(cur.peek(), TokKind::Semi) {
+                Some(parse_go_expr(cur, false)?)
+            } else {
+                None
+            };
+            cur.expect(&TokKind::Semi)?;
+            let update = if !matches!(cur.peek(), TokKind::LBrace) {
+                let ups = parse_go_simple_stmts(cur, false)?;
+                Some(Box::new(if ups.len() == 1 {
+                    ups.into_iter().next().unwrap()
+                } else {
+                    LangStmt::Seq(ups)
+                }))
+            } else {
+                None
+            };
+            let body = parse_go_block(cur)?;
+            return Ok(LangStmt::ForC {
+                init,
+                cond,
+                update,
+                body,
+            });
         }
         cur.pos = save;
         let cond = parse_go_expr(cur, false)?;
@@ -423,6 +601,74 @@ fn parse_go_stmt(cur: &mut TokenCursor) -> CompilerResult<LangStmt> {
     let stmt = parse_go_simple_stmt(cur, true)?;
     cur.eat(&TokKind::Semi);
     Ok(stmt)
+}
+
+fn parse_go_simple_stmts(cur: &mut TokenCursor, allow_struct: bool) -> CompilerResult<Vec<LangStmt>> {
+    let loc = cur.loc();
+    if matches!(cur.peek(), TokKind::Ident(_)) && matches!(cur.peek_n(1), TokKind::Comma) {
+        let save = cur.pos;
+        let mut lhs_names = Vec::new();
+        while let TokKind::Ident(_) = cur.peek() {
+            lhs_names.push(cur.expect_ident()?);
+            if !cur.eat(&TokKind::Comma) {
+                break;
+            }
+        }
+        if lhs_names.len() >= 2 && cur.eat(&TokKind::ColonEq) {
+            let mut rhs = vec![parse_go_expr(cur, allow_struct)?];
+            while cur.eat(&TokKind::Comma) {
+                rhs.push(parse_go_expr(cur, allow_struct)?);
+            }
+            let mut out = Vec::with_capacity(lhs_names.len() * 2);
+            let uid = save;
+            for (i, expr) in rhs.into_iter().enumerate() {
+                out.push(LangStmt::Var {
+                    name: format!("__go_sd_{uid}_{i}"),
+                    ty: None,
+                    init: expr,
+                    loc: loc.clone(),
+                });
+            }
+            for (i, name) in lhs_names.into_iter().enumerate() {
+                if name == "_" { continue; }
+                out.push(LangStmt::Var {
+                    name,
+                    ty: None,
+                    init: LangExpr::Ident(format!("__go_sd_{uid}_{i}"), loc.clone()),
+                    loc: loc.clone(),
+                });
+            }
+            return Ok(out);
+        }
+        if lhs_names.len() >= 2 && cur.eat(&TokKind::Eq) {
+            let mut rhs = vec![parse_go_expr(cur, allow_struct)?];
+            while cur.eat(&TokKind::Comma) {
+                rhs.push(parse_go_expr(cur, allow_struct)?);
+            }
+            let mut out = Vec::with_capacity(lhs_names.len() * 2);
+            let uid = save;
+            for (i, expr) in rhs.into_iter().enumerate() {
+                out.push(LangStmt::Var {
+                    name: format!("__go_sp_{uid}_{i}"),
+                    ty: None,
+                    init: expr,
+                    loc: loc.clone(),
+                });
+            }
+            for (i, name) in lhs_names.into_iter().enumerate() {
+                if name == "_" { continue; }
+                out.push(LangStmt::Assign {
+                    target: LangAssignTarget::Var(name),
+                    op: None,
+                    value: LangExpr::Ident(format!("__go_sp_{uid}_{i}"), loc.clone()),
+                    loc: loc.clone(),
+                });
+            }
+            return Ok(out);
+        }
+        cur.pos = save;
+    }
+    Ok(vec![parse_go_simple_stmt(cur, allow_struct)?])
 }
 
 fn parse_go_simple_stmt(cur: &mut TokenCursor, allow_struct: bool) -> CompilerResult<LangStmt> {
