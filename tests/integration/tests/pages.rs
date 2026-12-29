@@ -432,7 +432,26 @@ async fn grexie_pages_end_to_end_bundle_and_runtime() {
         assert_eq!(st, 400, "POST /_pages/api/save must reject bad path '{bad_path}'");
     }
 
-    let save_payload = r#"{"path":"/folder2/","markdown":"---\ntitle: Live Edited Folder Two\ndate: 2026-12-24\nauthor: tim-grexie\n---\n\nEdited via **WordPress-style** admin bar!"}"#;
+    // Plain viewer MUST receive 403 Forbidden on POST /_pages/api/save (SOLID-020).
+    let (st_viewer_save, _, _) = http_request(
+        addr,
+        "POST",
+        "/_pages/api/save",
+        &[
+            ("x-pages-user", "bob"),
+            ("x-pages-groups", "viewers"),
+            ("x-pages-auth-sig", &bob_sig),
+            ("content-type", "application/json"),
+        ],
+        Some(br#"{"path":"/folder2/","markdown":"unauthorized edit"}"#),
+    )
+    .await;
+    assert_eq!(
+        st_viewer_save, 403,
+        "plain viewer must get 403 Forbidden on POST /_pages/api/save (SOLID-020)"
+    );
+
+    let save_payload = r#"{"path":"/folder2/","markdown":"---\ntitle: Live Edited Folder Two\ndate: 2026-12-24\nauthor: tim-grexie\n---\n\nEdited via **WordPress-style** admin bar! <script>alert(1)</script> [import /.categories.yml] [import /secret.md]"}"#;
     let (st, _, save_resp) = http_request(
         addr,
         "POST",
@@ -453,6 +472,18 @@ async fn grexie_pages_end_to_end_bundle_and_runtime() {
     assert_eq!(st, 200);
     assert!(updated_body.contains("Live Edited Folder Two"), "live edit not reflected: {updated_body}");
     assert!(updated_body.contains("Edited via <strong>WordPress-style</strong> admin bar!"));
+    assert!(
+        !updated_body.contains("<script>alert(1)</script>"),
+        "stored XSS <script> must be sanitized (SOLID-020): {updated_body}"
+    );
+    assert!(
+        !updated_body.contains("Top secret content."),
+        "[import /secret.md] must enforce can_view_page ACL for public viewer (SOLID-020)"
+    );
+    assert!(
+        !updated_body.contains("Solid Runtime"),
+        "[import /.categories.yml] dotfile import must be blocked (SOLID-020)"
+    );
 
     // 11. Arbitrary static asset `/my-page.png` and sandboxed `/diagram.svg` streamed from S3 mount
     let (st, png_hdrs, png_body) = http_request(addr, "GET", "/my-page.png", &[], None).await;

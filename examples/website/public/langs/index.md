@@ -1,14 +1,14 @@
 # Solid Multi-Language Compilers & Bindings
 
 - **Architecture:** Shared `LanguageFrontend` trait + Canonical `IrType` / `IrProgram` + Compact WASI Preview 2 Backend
-- **Languages:** 11 embedded pure-Rust frontends (TypeScript, Rust, Go, C, C++, Swift, Java, Python, C#, Visual Basic, Ruby)
-- **Toolchain:** Zero LLVM, zero JVM, zero CLR, zero external runtimes embedded in `solid`
+- **Languages:** 22 pure-Rust frontends (TypeScript, Rust, Go, C, C++, Swift, Java, Python, C#, Visual Basic, Ruby, Fortran, Haskell, APL, COBOL, Kotlin, Zig, Erlang, Lua, Pascal, Ada, Prolog) + Grexie Pages
+- **Toolchain:** Zero LLVM, zero JVM, zero CLR, zero external runtimes; includes zero-LLVM native platform assembler plugins (`pkg-<platform>.solid-plugin`)
 - **Packaging:** Modern per-language packaging standards + deduplicated per-language runtime stubs in `solid pkg`
 - **Interactive Playground:** Lazy-loaded per-language browser Wasm compilers (`/compilers/solid-<lang>.wasm`) + metered backend sandbox (`/api/playground/compile`)
 
 ## Overview
 
-Solid embeds a unified, pure-Rust multi-language compiler infrastructure directly inside the `solid` CLI. Rather than maintaining eleven separate compilers or bundling heavy external toolchains like LLVM, V8, or a JVM, every language frontend parses its native project tree and idioms into **one canonical type system (`IrType`)** and **one canonical intermediate representation (`IrProgram`)**.
+Solid embeds a unified, pure-Rust multi-language compiler infrastructure directly inside the `solid` CLI. Rather than maintaining twenty-two separate compilers or bundling heavy external toolchains like LLVM, V8, or a JVM, every language frontend parses its native project tree and idioms into **one canonical type system (`IrType`)** and **one canonical intermediate representation (`IrProgram`)**.
 
 A single compact WebAssembly backend compiles canonical IR directly into validated WASI Preview 2 (`wasip2`) components with deterministic memory layout, minimal binary size, and zero ambient host authority.
 

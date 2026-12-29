@@ -4,6 +4,8 @@
 //! supervisor-registered SHA-256-verified models), bounded inference concurrency,
 //! maximum tensor byte limits, execution timeouts, and fuel charges per `compute()`.
 
+pub mod native_plugin;
+
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use solid_core::{consume_host_fuel, HostExtension, WorkerState};
@@ -113,6 +115,15 @@ pub struct RegisteredModel {
     pub sha256_hex: String,
     pub bytes: Arc<[u8]>,
 }
+
+/// Default maximum concurrent open ML inference contexts per worker (`SOLID-018`).
+pub const DEFAULT_MAX_CONTEXTS_PER_WORKER: usize = 16;
+/// Default maximum cumulative tensor bytes across all contexts of a worker (64 MiB).
+pub const DEFAULT_MAX_TOTAL_TENSOR_BYTES_PER_WORKER: usize = 64 * 1024 * 1024;
+/// Default fuel charged on `load-model` (`SOLID-018`).
+pub const DEFAULT_FUEL_PER_LOAD_MODEL: u64 = 5_000;
+/// Default fuel charged per KiB of tensor uploaded/downloaded via `set-input`/`get-output`.
+pub const DEFAULT_FUEL_PER_KIB_TENSOR: u64 = 50;
 
 /// Bounds and metering limits for ML inference.
 #[derive(Debug, Clone)]
@@ -324,6 +335,14 @@ struct InferenceContext {
     outputs: HashMap<String, Tensor>,
 }
 
+impl InferenceContext {
+    fn total_tensor_bytes(&self) -> usize {
+        let in_bytes: usize = self.inputs.values().map(|t| t.data.len()).sum();
+        let out_bytes: usize = self.outputs.values().map(|t| t.data.len()).sum();
+        in_bytes.saturating_add(out_bytes)
+    }
+}
+
 /// Per-worker ML state stored in `WorkerState::insert_extension`.
 pub struct WorkerMlState {
     pub policy: MlPolicy,
@@ -348,6 +367,10 @@ pub struct MlExtension {
     pub bounds: MlBounds,
     pub backend: Arc<dyn MlBackend>,
     pub default_policy: MlPolicy,
+    pub max_contexts_per_worker: usize,
+    pub max_total_tensor_bytes_per_worker: usize,
+    pub fuel_per_load_model: u64,
+    pub fuel_per_kib_tensor: u64,
     semaphore: Arc<Semaphore>,
 }
 
@@ -359,13 +382,42 @@ impl MlExtension {
         default_policy: MlPolicy,
     ) -> Self {
         let permits = bounds.max_concurrent_inferences.max(1);
+        let default_total_bytes = bounds
+            .max_tensor_bytes
+            .saturating_mul(4)
+            .min(DEFAULT_MAX_TOTAL_TENSOR_BYTES_PER_WORKER)
+            .max(bounds.max_tensor_bytes);
         Self {
             registry,
             bounds,
             backend,
             default_policy,
+            max_contexts_per_worker: DEFAULT_MAX_CONTEXTS_PER_WORKER,
+            max_total_tensor_bytes_per_worker: default_total_bytes,
+            fuel_per_load_model: DEFAULT_FUEL_PER_LOAD_MODEL,
+            fuel_per_kib_tensor: DEFAULT_FUEL_PER_KIB_TENSOR,
             semaphore: Arc::new(Semaphore::new(permits)),
         }
+    }
+
+    pub fn with_max_contexts_per_worker(mut self, max: usize) -> Self {
+        self.max_contexts_per_worker = max.max(1);
+        self
+    }
+
+    pub fn with_max_total_tensor_bytes_per_worker(mut self, max_bytes: usize) -> Self {
+        self.max_total_tensor_bytes_per_worker = max_bytes;
+        self
+    }
+
+    pub fn with_fuel_per_load_model(mut self, fuel: u64) -> Self {
+        self.fuel_per_load_model = fuel;
+        self
+    }
+
+    pub fn with_fuel_per_kib_tensor(mut self, fuel: u64) -> Self {
+        self.fuel_per_kib_tensor = fuel;
+        self
     }
 
     pub fn with_mock_backend(registry: ModelRegistry, default_policy: MlPolicy) -> Self {
@@ -429,6 +481,7 @@ impl HostExtension for MlExtension {
         inst.func_wrap(
             "load-model",
             move |mut store, (model_id,): (String,)| -> wasmtime::Result<(Result<u64, String>,)> {
+                consume_host_fuel(&mut store, ext.fuel_per_load_model)?;
                 let allowed = ext.effective_policy(store.data()).is_allowed(&model_id);
                 if !allowed {
                     return Ok((Err(format!(
@@ -451,8 +504,15 @@ impl HostExtension for MlExtension {
                     .data_mut()
                     .get_extension_mut::<WorkerMlState>()
                     .unwrap();
+                let mut contexts = ml_state.contexts.lock().unwrap();
+                if contexts.len() >= ext.max_contexts_per_worker {
+                    return Ok((Err(format!(
+                        "worker ML context limit ({}) exceeded",
+                        ext.max_contexts_per_worker
+                    )),));
+                }
                 let ctx_id = ml_state.next_ctx_id.fetch_add(1, Ordering::Relaxed);
-                ml_state.contexts.lock().unwrap().insert(
+                contexts.insert(
                     ctx_id,
                     InferenceContext {
                         model,
@@ -466,11 +526,15 @@ impl HostExtension for MlExtension {
 
         // set-input
         let max_bytes = self.bounds.max_tensor_bytes;
+        let max_total_bytes = self.max_total_tensor_bytes_per_worker;
+        let fuel_per_kib = self.fuel_per_kib_tensor;
         inst.func_wrap(
             "set-input",
             move |mut store,
                   (ctx_id, name, tensor): (u64, String, Tensor)|
                   -> wasmtime::Result<(Result<(), String>,)> {
+                let kib = (tensor.data.len() as u64).div_ceil(1024).max(1);
+                consume_host_fuel(&mut store, kib.saturating_mul(fuel_per_kib))?;
                 if tensor.data.len() > max_bytes {
                     return Ok((Err(format!(
                         "tensor '{}' size {} exceeds max_tensor_bytes {}",
@@ -483,16 +547,30 @@ impl HostExtension for MlExtension {
                     return Ok((Err("no ML contexts loaded".to_string()),));
                 };
                 let mut map = ml_state.contexts.lock().unwrap();
-                let Some(ctx) = map.get_mut(&ctx_id) else {
+                let Some(existing_entry_len) = map
+                    .get(&ctx_id)
+                    .map(|ctx| ctx.inputs.get(&name).map(|t| t.data.len()).unwrap_or(0))
+                else {
                     return Ok((Err(format!("invalid ML context handle {ctx_id}")),));
                 };
-                let current_total: usize = ctx
+                let worker_total_other: usize = map
+                    .values()
+                    .map(|c| c.total_tensor_bytes())
+                    .sum::<usize>()
+                    .saturating_sub(existing_entry_len);
+                if worker_total_other.saturating_add(tensor.data.len()) > max_total_bytes {
+                    return Ok((Err(format!(
+                        "cumulative worker tensor bytes exceed limit {max_total_bytes}"
+                    )),));
+                }
+                let ctx = map.get_mut(&ctx_id).unwrap();
+                let current_ctx_total: usize = ctx
                     .inputs
                     .iter()
                     .filter(|(k, _)| k.as_str() != name.as_str())
                     .map(|(_, t)| t.data.len())
                     .sum();
-                if current_total + tensor.data.len() > max_bytes {
+                if current_ctx_total.saturating_add(tensor.data.len()) > max_bytes {
                     return Ok((Err(format!(
                         "total input tensor bytes exceed limit {max_bytes}"
                     )),));
@@ -539,8 +617,27 @@ impl HostExtension for MlExtension {
                         Err(_) => return Ok((Err("inference timed out".to_string()),)),
                     };
 
+                    let out_bytes: usize = outputs.values().map(|t| t.data.len()).sum();
                     if let Some(ml_state) = store.data_mut().get_extension_mut::<WorkerMlState>() {
-                        if let Some(ctx) = ml_state.contexts.lock().unwrap().get_mut(&ctx_id) {
+                        let mut map = ml_state.contexts.lock().unwrap();
+                        let prev_out: usize = map
+                            .get(&ctx_id)
+                            .map(|c| c.outputs.values().map(|t| t.data.len()).sum())
+                            .unwrap_or(0);
+                        let worker_other: usize = map
+                            .values()
+                            .map(|c| c.total_tensor_bytes())
+                            .sum::<usize>()
+                            .saturating_sub(prev_out);
+                        if worker_other.saturating_add(out_bytes)
+                            > ext.max_total_tensor_bytes_per_worker
+                        {
+                            return Ok((Err(format!(
+                                "output tensor bytes exceed cumulative worker limit {}",
+                                ext.max_total_tensor_bytes_per_worker
+                            )),));
+                        }
+                        if let Some(ctx) = map.get_mut(&ctx_id) {
                             ctx.outputs = outputs;
                         }
                     }
@@ -550,19 +647,33 @@ impl HostExtension for MlExtension {
         )?;
 
         // get-output
+        let fuel_per_kib_out = self.fuel_per_kib_tensor;
         inst.func_wrap(
             "get-output",
-            move |store, (ctx_id, name): (u64, String)| -> wasmtime::Result<(Result<Tensor, String>,)> {
-                let Some(ml_state) = store.data().get_extension::<WorkerMlState>() else {
-                    return Ok((Err("no ML contexts loaded".to_string()),));
+            move |mut store, (ctx_id, name): (u64, String)| -> wasmtime::Result<(Result<Tensor, String>,)> {
+                let maybe_tensor = {
+                    let Some(ml_state) = store.data().get_extension::<WorkerMlState>() else {
+                        consume_host_fuel(&mut store, fuel_per_kib_out)?;
+                        return Ok((Err("no ML contexts loaded".to_string()),));
+                    };
+                    let map = ml_state.contexts.lock().unwrap();
+                    let Some(ctx) = map.get(&ctx_id) else {
+                        drop(map);
+                        consume_host_fuel(&mut store, fuel_per_kib_out)?;
+                        return Ok((Err(format!("invalid ML context handle {ctx_id}")),));
+                    };
+                    ctx.outputs.get(&name).cloned()
                 };
-                let map = ml_state.contexts.lock().unwrap();
-                let Some(ctx) = map.get(&ctx_id) else {
-                    return Ok((Err(format!("invalid ML context handle {ctx_id}")),));
-                };
-                match ctx.outputs.get(&name) {
-                    Some(t) => Ok((Ok(t.clone()),)),
-                    None => Ok((Err(format!("output tensor '{name}' not found")),)),
+                match maybe_tensor {
+                    Some(t) => {
+                        let kib = (t.data.len() as u64).div_ceil(1024).max(1);
+                        consume_host_fuel(&mut store, kib.saturating_mul(fuel_per_kib_out))?;
+                        Ok((Ok(t),))
+                    }
+                    None => {
+                        consume_host_fuel(&mut store, fuel_per_kib_out)?;
+                        Ok((Err(format!("output tensor '{name}' not found")),))
+                    }
                 }
             },
         )?;

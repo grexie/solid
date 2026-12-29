@@ -69,6 +69,113 @@ interface widgets {
     render-dom: func(window-id: u64) -> result<string, string>;
 }
 
+/// Low-level pixel/compositor surface, rich pointer/keyboard/wheel input, cursor, and clipboard
+/// interface extending `solid-ui` for custom-rendered applications such as the Honeycomb browser.
+interface surface {
+    record rect {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    }
+
+    record surface-info {
+        window-id: u64,
+        width: u32,
+        height: u32,
+        scale-factor: f32,
+        pixel-format: string,
+    }
+
+    enum cursor-icon {
+        default,
+        pointer,
+        text,
+        wait,
+        crosshair,
+        move,
+        not-allowed,
+        grab,
+        grabbing,
+        col-resize,
+        row-resize,
+    }
+
+    enum mouse-button {
+        left,
+        middle,
+        right,
+        back,
+        forward,
+    }
+
+    enum input-kind {
+        pointer-move,
+        pointer-down,
+        pointer-up,
+        wheel,
+        key-down,
+        key-up,
+        text-input,
+        resize,
+        focus,
+        blur,
+        close,
+    }
+
+    record input-event {
+        window-id: u64,
+        kind: input-kind,
+        x: f32,
+        y: f32,
+        delta-x: f32,
+        delta-y: f32,
+        button: option<mouse-button>,
+        key: string,
+        code: string,
+        text: string,
+        modifiers: u32,
+        width: u32,
+        height: u32,
+        scale-factor: f32,
+    }
+
+    /// Create a native OS or headless RGBA8888 surface window.
+    create-surface: func(title: string, width: u32, height: u32, headless: bool) -> result<u64, string>;
+
+    /// Destroy a surface window and release its framebuffer.
+    destroy-surface: func(window-id: u64) -> result<_, string>;
+
+    /// Query current surface dimensions and HiDPI scale factor.
+    get-surface-info: func(window-id: u64) -> result<surface-info, string>;
+
+    /// Present an RGBA8888 pixel buffer (optionally clipped to a dirty rect) to the surface.
+    present-rgba: func(window-id: u64, width: u32, height: u32, rgba: list<u8>, dirty: option<rect>) -> result<_, string>;
+
+    /// Read back the current RGBA8888 framebuffer pixels (supported in headless and native surfaces).
+    read-rgba: func(window-id: u64) -> result<list<u8>, string>;
+
+    /// Poll the next rich input event without blocking.
+    poll-input: func(window-id: u64) -> result<option<input-event>, string>;
+
+    /// Update the OS window title.
+    set-title: func(window-id: u64, title: string) -> result<_, string>;
+
+    /// Update the mouse cursor shape.
+    set-cursor: func(window-id: u64, cursor: cursor-icon) -> result<_, string>;
+
+    /// Read UTF-8 text from the OS/headless clipboard.
+    get-clipboard: func() -> result<string, string>;
+
+    /// Write UTF-8 text to the OS/headless clipboard.
+    set-clipboard: func(text: string) -> result<_, string>;
+}
+
 world ui-host {
     import widgets;
+}
+
+world ui-surface-host {
+    import widgets;
+    import surface;
 }

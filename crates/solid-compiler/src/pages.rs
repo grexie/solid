@@ -390,7 +390,8 @@ fn parent_dir_of(rel_path: &str) -> &str {
     }
 }
 
-/// Resolves a relative or root-anchored `[import ...]` path safely within the site tree.
+/// Resolves a relative or root-anchored `[import ...]` path safely within the site tree,
+/// blocking traversal above root and any dotfile segment (`SOLID-020`).
 pub fn resolve_import_rel_path(base_dir: &str, raw_target: &str) -> Option<String> {
     let target = raw_target
         .trim()
@@ -401,6 +402,9 @@ pub fn resolve_import_rel_path(base_dir: &str, raw_target: &str) -> Option<Strin
     let mut stack: Vec<&str> = Vec::new();
     if !target.starts_with('/') {
         for seg in base_dir.split('/').filter(|s| !s.is_empty()) {
+            if seg.starts_with('.') {
+                return None;
+            }
             stack.push(seg);
         }
     }
@@ -409,6 +413,9 @@ pub fn resolve_import_rel_path(base_dir: &str, raw_target: &str) -> Option<Strin
             "" | "." => continue,
             ".." => {
                 stack.pop()?;
+            }
+            s if s.starts_with('.') => {
+                return None;
             }
             s => stack.push(s),
         }
@@ -512,8 +519,17 @@ fn expand_markdown_imports_inner(
                             {
                                 if let Some(raw_bytes) = vfs_files.get(&resolved) {
                                     if let Ok(imported_raw) = std::str::from_utf8(raw_bytes) {
-                                        let imported_body = if resolved.ends_with(".md") {
-                                            parse_frontmatter(imported_raw).1
+                                        let lower = resolved.to_ascii_lowercase();
+                                        let imported_body = if lower.ends_with(".md")
+                                            || lower.ends_with(".markdown")
+                                        {
+                                            let (fm, body) = parse_frontmatter(imported_raw);
+                                            // Never inline draft or group-restricted pages into static HTML (`SOLID-020`).
+                                            if fm.draft || !fm.groups.is_empty() {
+                                                i += 8 + close_rel + 1;
+                                                continue;
+                                            }
+                                            body
                                         } else {
                                             imported_raw
                                         };
@@ -554,6 +570,31 @@ fn expand_markdown_imports_inner(
         }
     }
     out
+}
+
+/// Returns true only for safe hyperlink / image URLs (`SOLID-020`).
+fn is_safe_markdown_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with('/')
+        || lower.starts_with("./")
+        || lower.starts_with("../")
+        || lower.starts_with('#')
+        || lower.starts_with('?')
+    {
+        return !lower.starts_with("//");
+    }
+    let first_sep = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+    !trimmed[..first_sep].contains(':')
 }
 
 /// Maps a relative Markdown path to `(route_dir, output_html_rel)`.
@@ -677,6 +718,10 @@ pub fn render_gfm_fragment(markdown: &str, route_dir: &str) -> (String, Option<S
         }
 
         match event {
+            // Escape untrusted raw HTML from Markdown to prevent stored XSS (`SOLID-020`).
+            Event::Html(raw) | Event::InlineHtml(raw) => {
+                events.push(Event::Text(raw));
+            }
             Event::Start(Tag::CodeBlock(_)) => {
                 in_code_block = true;
                 events.push(event);
@@ -686,11 +731,25 @@ pub fn render_gfm_fragment(markdown: &str, route_dir: &str) -> (String, Option<S
                 events.push(event);
             }
             Event::Start(Tag::Image {
+                link_type,
                 dest_url,
-                ..
-            }) if detect_social_embed(&dest_url).is_some() => {
+                title,
+                id,
+            }) => {
                 if let Some(embed) = detect_social_embed(&dest_url) {
                     active_embed = Some((embed, String::new()));
+                } else {
+                    let safe_url = if is_safe_markdown_url(&dest_url) {
+                        dest_url
+                    } else {
+                        "".into()
+                    };
+                    events.push(Event::Start(Tag::Image {
+                        link_type,
+                        dest_url: safe_url,
+                        title,
+                        id,
+                    }));
                 }
             }
             Event::Start(Tag::Heading {
@@ -701,11 +760,21 @@ pub fn render_gfm_fragment(markdown: &str, route_dir: &str) -> (String, Option<S
             }) => {
                 heading_start = Some(events.len());
                 heading_text.clear();
+                let safe_attrs = attrs
+                    .into_iter()
+                    .filter(|(k, _)| {
+                        let kl = k.to_ascii_lowercase();
+                        !kl.starts_with("on")
+                            && kl != "style"
+                            && kl != "srcdoc"
+                            && kl != "formaction"
+                    })
+                    .collect();
                 events.push(Event::Start(Tag::Heading {
                     level,
                     id,
                     classes,
-                    attrs,
+                    attrs: safe_attrs,
                 }));
             }
             Event::Text(ref t) if heading_start.is_some() => {
@@ -771,7 +840,11 @@ pub fn render_gfm_fragment(markdown: &str, route_dir: &str) -> (String, Option<S
                 id,
             }) => {
                 in_link = true;
-                let rewritten = rewrite_markdown_link(&dest_url, route_dir);
+                let rewritten = if is_safe_markdown_url(&dest_url) {
+                    rewrite_markdown_link(&dest_url, route_dir)
+                } else {
+                    "#".to_string()
+                };
                 events.push(Event::Start(Tag::Link {
                     link_type,
                     dest_url: rewritten.into(),

@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-wasmtime.workspace = true
+wasmtime = { workspace = true, features = ["call-hook"] }
 wasmtime-wasi.workspace = true
 wasmtime-wasi-http.workspace = true
 tokio.workspace = true
@@ -22,6 +22,7 @@ anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 wasmparser.workspace = true
+wasm-encoder = { workspace = true, features = ["wasmparser"] }
 getrandom = "0.2"
 subtle = "2.6"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

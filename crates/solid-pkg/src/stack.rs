@@ -1096,44 +1096,81 @@ fn strip_inline_comment(s: &str) -> &str {
     s
 }
 
+/// Hard upper bound on expanded environment variable string size (64 KiB, `SOLID-017`).
+pub const MAX_ENV_EXPANSION_BYTES: usize = 64 * 1024;
+
 /// Expands `$VAR`, `${VAR}`, `${VAR:-default}`, `${VAR-default}`, `${VAR:+alt}`, `${VAR:?err}`,
-/// and `$$` / `\$` escapes using `lookup`.
+/// and `$$` / `\$` escapes using `lookup`, strictly bounded to `MAX_ENV_EXPANSION_BYTES`.
 pub fn expand_env_value<F>(input: &str, lookup: F) -> Result<String>
 where
     F: Fn(&str) -> Option<String>,
 {
-    expand_env_value_inner(input, &lookup, 0)
+    let mut remaining = MAX_ENV_EXPANSION_BYTES;
+    expand_env_value_inner(input, &lookup, 0, &mut remaining)
 }
 
-fn expand_env_value_inner<F>(input: &str, lookup: &F, depth: usize) -> Result<String>
+fn push_bounded(out: &mut String, s: &str, remaining: &mut usize) -> Result<()> {
+    if s.len() > *remaining || out.len().saturating_add(s.len()) > MAX_ENV_EXPANSION_BYTES {
+        bail!(
+            "environment variable expansion exceeded maximum output size ({MAX_ENV_EXPANSION_BYTES} bytes)"
+        );
+    }
+    *remaining -= s.len();
+    out.push_str(s);
+    Ok(())
+}
+
+fn push_char_bounded(out: &mut String, c: char, remaining: &mut usize) -> Result<()> {
+    let n = c.len_utf8();
+    if n > *remaining || out.len().saturating_add(n) > MAX_ENV_EXPANSION_BYTES {
+        bail!(
+            "environment variable expansion exceeded maximum output size ({MAX_ENV_EXPANSION_BYTES} bytes)"
+        );
+    }
+    *remaining -= n;
+    out.push(c);
+    Ok(())
+}
+
+fn expand_env_value_inner<F>(
+    input: &str,
+    lookup: &F,
+    depth: usize,
+    remaining: &mut usize,
+) -> Result<String>
 where
     F: Fn(&str) -> Option<String>,
 {
     if depth > 16 {
         bail!("environment variable expansion exceeded maximum nesting depth");
     }
-    let mut out = String::with_capacity(input.len());
+    if input.len() > MAX_ENV_EXPANSION_BYTES {
+        bail!(
+            "environment variable input exceeded maximum expansion size ({MAX_ENV_EXPANSION_BYTES} bytes)"
+        );
+    }
+    let mut out = String::with_capacity(input.len().min(MAX_ENV_EXPANSION_BYTES));
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
 
     while i < chars.len() {
         if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == '$' {
-            out.push('$');
+            push_char_bounded(&mut out, '$', remaining)?;
             i += 2;
             continue;
         }
         if chars[i] != '$' {
-            out.push(chars[i]);
+            push_char_bounded(&mut out, chars[i], remaining)?;
             i += 1;
             continue;
         }
         if i + 1 >= chars.len() {
-            out.push('$');
+            push_char_bounded(&mut out, '$', remaining)?;
             break;
         }
         match chars[i + 1] {
             '$' => {
-                out.push('$');
+                push_char_bounded(&mut out, '$', remaining)?;
                 i += 2;
             }
             '{' => {
@@ -1159,7 +1196,12 @@ where
                     bail!("unterminated '${{' expression in '{input}'");
                 }
                 let expr: String = chars[start..pos].iter().collect();
-                let resolved = eval_braced_expr(&expr, lookup, depth + 1)?;
+                let resolved = eval_braced_expr(&expr, lookup, depth + 1, remaining)?;
+                if out.len().saturating_add(resolved.len()) > MAX_ENV_EXPANSION_BYTES {
+                    bail!(
+                        "environment variable expansion exceeded maximum output size ({MAX_ENV_EXPANSION_BYTES} bytes)"
+                    );
+                }
                 out.push_str(&resolved);
                 i = pos + 1;
             }
@@ -1172,12 +1214,12 @@ where
                 }
                 let var_name: String = chars[start..end].iter().collect();
                 if let Some(val) = lookup(&var_name) {
-                    out.push_str(&val);
+                    push_bounded(&mut out, &val, remaining)?;
                 }
                 i = end;
             }
             _ => {
-                out.push('$');
+                push_char_bounded(&mut out, '$', remaining)?;
                 i += 1;
             }
         }
@@ -1186,7 +1228,12 @@ where
     Ok(out)
 }
 
-fn eval_braced_expr<F>(expr: &str, lookup: &F, depth: usize) -> Result<String>
+fn eval_braced_expr<F>(
+    expr: &str,
+    lookup: &F,
+    depth: usize,
+    remaining: &mut usize,
+) -> Result<String>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -1201,36 +1248,46 @@ where
     let rest = &expr[name_end..];
     let val = lookup(name);
 
+    let charge_direct = |s: String, rem: &mut usize| -> Result<String> {
+        if s.len() > *rem {
+            bail!(
+                "environment variable expansion exceeded maximum output size ({MAX_ENV_EXPANSION_BYTES} bytes)"
+            );
+        }
+        *rem -= s.len();
+        Ok(s)
+    };
+
     if rest.is_empty() {
-        return Ok(val.unwrap_or_default());
+        return charge_direct(val.unwrap_or_default(), remaining);
     }
     if let Some(arg) = rest.strip_prefix(":-") {
         return match val {
-            Some(v) if !v.is_empty() => Ok(v),
-            _ => expand_env_value_inner(arg, lookup, depth),
+            Some(v) if !v.is_empty() => charge_direct(v, remaining),
+            _ => expand_env_value_inner(arg, lookup, depth, remaining),
         };
     }
     if let Some(arg) = rest.strip_prefix('-') {
         return match val {
-            Some(v) => Ok(v),
-            None => expand_env_value_inner(arg, lookup, depth),
+            Some(v) => charge_direct(v, remaining),
+            None => expand_env_value_inner(arg, lookup, depth, remaining),
         };
     }
     if let Some(arg) = rest.strip_prefix(":+") {
         return match val {
-            Some(v) if !v.is_empty() => expand_env_value_inner(arg, lookup, depth),
+            Some(v) if !v.is_empty() => expand_env_value_inner(arg, lookup, depth, remaining),
             _ => Ok(String::new()),
         };
     }
     if let Some(arg) = rest.strip_prefix('+') {
         return match val {
-            Some(_) => expand_env_value_inner(arg, lookup, depth),
+            Some(_) => expand_env_value_inner(arg, lookup, depth, remaining),
             None => Ok(String::new()),
         };
     }
     if let Some(arg) = rest.strip_prefix(":?") {
         return match val {
-            Some(v) if !v.is_empty() => Ok(v),
+            Some(v) if !v.is_empty() => charge_direct(v, remaining),
             _ => {
                 let msg = if arg.is_empty() {
                     format!("required env var '{name}' is unset or empty")
@@ -1243,7 +1300,7 @@ where
     }
     if let Some(arg) = rest.strip_prefix('?') {
         return match val {
-            Some(v) => Ok(v),
+            Some(v) => charge_direct(v, remaining),
             None => {
                 let msg = if arg.is_empty() {
                     format!("required env var '{name}' is unset")
@@ -1530,5 +1587,30 @@ services:
     bind: "0.0.0.0:80"
 "#;
         assert!(SolidStackManifest::from_yaml_str(good_yaml).is_ok());
+    }
+
+    #[test]
+    fn solid_017_expand_env_value_rejects_expansion_over_64kib() {
+        // 1. Direct repeated expansion exceeding 64 KiB must fail cleanly.
+        let chunk = "A".repeat(8 * 1024);
+        let bomb = "$X$X$X$X$X$X$X$X$X"; // 9 * 8 KiB = 72 KiB > 64 KiB
+        assert!(
+            expand_env_value(bomb, |k| (k == "X").then(|| chunk.clone())).is_err(),
+            "env expansion exceeding 64 KiB must be rejected"
+        );
+
+        // 2. Exponential chain inside .env file (L0 -> L1 -> ... -> L12) must fail before OOM!
+        let mut dotenv = String::from("L0=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n");
+        for i in 1..=12 {
+            dotenv.push_str(&format!("L{i}=${{L{prev}}}${{L{prev}}}\n", prev = i - 1));
+        }
+        assert!(
+            parse_dotenv_str(&dotenv, |_| None).is_err(),
+            "exponential .env expansion bomb must be rejected at 64 KiB cap"
+        );
+
+        // 3. Valid <= 64 KiB expansion still succeeds.
+        let ok = expand_env_value("$X$X", |k| (k == "X").then(|| "hello".to_string())).unwrap();
+        assert_eq!(ok, "hellohello");
     }
 }

@@ -21,6 +21,17 @@ pub enum Language {
     CSharp,
     VisualBasic,
     Ruby,
+    Fortran,
+    Haskell,
+    Apl,
+    Cobol,
+    Kotlin,
+    Zig,
+    Erlang,
+    Lua,
+    Pascal,
+    Ada,
+    Prolog,
 }
 
 impl Language {
@@ -37,6 +48,17 @@ impl Language {
             Language::CSharp => "cs",
             Language::VisualBasic => "vb",
             Language::Ruby => "ruby",
+            Language::Fortran => "fortran",
+            Language::Haskell => "haskell",
+            Language::Apl => "apl",
+            Language::Cobol => "cobol",
+            Language::Kotlin => "kotlin",
+            Language::Zig => "zig",
+            Language::Erlang => "erlang",
+            Language::Lua => "lua",
+            Language::Pascal => "pascal",
+            Language::Ada => "ada",
+            Language::Prolog => "prolog",
         }
     }
 
@@ -53,6 +75,17 @@ impl Language {
             Language::CSharp => &["cs"],
             Language::VisualBasic => &["vb"],
             Language::Ruby => &["rb"],
+            Language::Fortran => &["f90", "f95", "f03", "f08", "f", "for"],
+            Language::Haskell => &["hs"],
+            Language::Apl => &["apl", "aplf", "apln", "dyalog"],
+            Language::Cobol => &["cob", "cbl", "cpy"],
+            Language::Kotlin => &["kt", "kts"],
+            Language::Zig => &["zig"],
+            Language::Erlang => &["erl", "escript"],
+            Language::Lua => &["lua"],
+            Language::Pascal => &["pas", "pp", "dpr"],
+            Language::Ada => &["adb", "ads", "ada"],
+            Language::Prolog => &["pl", "pro", "prolog"],
         }
     }
 
@@ -69,6 +102,17 @@ impl Language {
             "cs" => Some(Language::CSharp),
             "vb" => Some(Language::VisualBasic),
             "rb" => Some(Language::Ruby),
+            "f90" | "f95" | "f03" | "f08" | "f" | "for" => Some(Language::Fortran),
+            "hs" => Some(Language::Haskell),
+            "apl" | "aplf" | "apln" | "dyalog" => Some(Language::Apl),
+            "cob" | "cbl" | "cpy" => Some(Language::Cobol),
+            "kt" | "kts" => Some(Language::Kotlin),
+            "zig" => Some(Language::Zig),
+            "erl" | "escript" => Some(Language::Erlang),
+            "lua" => Some(Language::Lua),
+            "pas" | "pp" | "dpr" => Some(Language::Pascal),
+            "adb" | "ads" | "ada" => Some(Language::Ada),
+            "pl" | "pro" | "prolog" => Some(Language::Prolog),
             _ => None,
         }
     }
@@ -86,6 +130,17 @@ impl Language {
             "cs" | "csharp" | "c#" => Some(Language::CSharp),
             "vb" | "visualbasic" | "visual-basic" | "vb.net" => Some(Language::VisualBasic),
             "ruby" | "rb" => Some(Language::Ruby),
+            "fortran" | "f90" | "f95" | "f03" | "f08" => Some(Language::Fortran),
+            "haskell" | "hs" => Some(Language::Haskell),
+            "apl" | "dyalog" => Some(Language::Apl),
+            "cobol" | "cob" | "cbl" => Some(Language::Cobol),
+            "kotlin" | "kt" => Some(Language::Kotlin),
+            "zig" => Some(Language::Zig),
+            "erlang" | "erl" => Some(Language::Erlang),
+            "lua" => Some(Language::Lua),
+            "pascal" | "pas" | "fpc" => Some(Language::Pascal),
+            "ada" | "adb" | "gnat" => Some(Language::Ada),
+            "prolog" | "pl" | "pro" => Some(Language::Prolog),
             _ => None,
         }
     }

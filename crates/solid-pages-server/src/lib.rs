@@ -116,14 +116,15 @@ impl wasi::exports::http::incoming_handler::Guest for PagesServer {
             return;
         }
         if path == "/logout" {
+            let logout_cookie = format!(
+                "pages_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax{}",
+                cookie_secure_attr()
+            );
             send_redirect_with_headers(
                 response_out,
                 302,
                 "/",
-                &[(
-                    "set-cookie",
-                    "pages_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
-                )],
+                &[("set-cookie", logout_cookie.as_str())],
             );
             return;
         }
@@ -210,7 +211,7 @@ impl wasi::exports::http::incoming_handler::Guest for PagesServer {
                 );
                 return;
             }
-            let writable = is_storage_writable();
+            let writable = is_storage_writable() && can_edit_page(Some(&fm), user);
             let avail_cats: Vec<String> = load_categories_tree()
                 .into_iter()
                 .map(|c| c.path_slug)
@@ -560,7 +561,7 @@ fn resolve_markdown_page(page_dir: &str, auth_user: Option<&AuthUser>) -> PageRe
             || !fm.tags.is_empty()
             || fm.author.is_some()
         {
-            render_dynamic_page(page_dir, &source_rel, &fm, body_md)
+            render_dynamic_page(page_dir, &source_rel, &fm, body_md, auth_user)
         } else {
             let html_path = if page_dir.is_empty() {
                 "/public/index.html".to_string()
@@ -569,7 +570,7 @@ fn resolve_markdown_page(page_dir: &str, auth_user: Option<&AuthUser>) -> PageRe
             };
             match fs::read_to_string(&html_path) {
                 Ok(s) => s,
-                Err(_) => render_dynamic_page(page_dir, &source_rel, &fm, body_md),
+                Err(_) => render_dynamic_page(page_dir, &source_rel, &fm, body_md, auth_user),
             }
         };
 
@@ -628,6 +629,51 @@ fn check_access_status(fm: &Frontmatter, auth_user: Option<&AuthUser>) -> Option
 
 fn can_view_page(fm: &Frontmatter, auth_user: Option<&AuthUser>) -> bool {
     check_access_status(fm, auth_user).is_none()
+}
+
+/// Returns the configured list of groups permitted to edit/save pages via `POST /_pages/api/save`.
+/// Reads comma-separated `PAGES_EDITOR_GROUPS`, defaulting to `["admin", "admins", "editor", "editors"]` (`SOLID-020`).
+fn allowed_editor_groups() -> Vec<String> {
+    if let Ok(raw) = std::env::var("PAGES_EDITOR_GROUPS") {
+        let parsed: Vec<String> = raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    vec![
+        "admin".to_string(),
+        "admins".to_string(),
+        "editor".to_string(),
+        "editors".to_string(),
+    ]
+}
+
+/// Enforces explicit editor-group authorization for saving pages (`SOLID-020`).
+/// Plain authenticated viewers (without an editor/admin group) are denied with 403.
+fn can_edit_page(existing_fm: Option<&Frontmatter>, user: &AuthUser) -> bool {
+    let editor_groups = allowed_editor_groups();
+    let is_editor = user.groups.iter().any(|ug| {
+        editor_groups
+            .iter()
+            .any(|eg| ug.eq_ignore_ascii_case(eg))
+    });
+    if !is_editor {
+        return false;
+    }
+    let is_admin = user
+        .groups
+        .iter()
+        .any(|ug| ug.eq_ignore_ascii_case("admin") || ug.eq_ignore_ascii_case("admins"));
+    if let Some(fm) = existing_fm {
+        if !is_admin && !can_view_page(fm, Some(user)) {
+            return false;
+        }
+    }
+    true
 }
 
 fn send_access_denied(response_out: ResponseOutparam, status: u16, route: &str) {
@@ -856,19 +902,17 @@ fn handle_save_page(body: &[u8], user: &AuthUser, response_out: ResponseOutparam
             }
         });
 
-    // Verify existing page permissions before allowing overwrite
-    if let Some((_, existing)) = load_page_markdown(&clean_dir) {
-        let (fm, _) = parse_frontmatter(&existing);
-        if !can_view_page(&fm, Some(user)) {
-            send_response(
-                response_out,
-                403,
-                "application/json; charset=utf-8",
-                br#"{"error":"forbidden: missing required group to edit this page"}"#,
-                &[],
-            );
-            return;
-        }
+    // Require explicit editor/admin group authorization on POST /_pages/api/save (`SOLID-020`).
+    let existing_fm = load_page_markdown(&clean_dir).map(|(_, existing)| parse_frontmatter(&existing).0);
+    if !can_edit_page(existing_fm.as_ref(), user) {
+        send_response(
+            response_out,
+            403,
+            "application/json; charset=utf-8",
+            br#"{"error":"forbidden: editor group required to save pages"}"#,
+            &[],
+        );
+        return;
     }
 
     match write_markdown_to_writable_vfs(&source_rel, &markdown) {
@@ -1399,7 +1443,7 @@ fn render_category_tree_page(
         let custom_html = format!(
             "{}{}",
             render_frontmatter_header(&fm),
-            render_gfm_in_dir(body_md, parent_dir_of(&src_rel))
+            render_gfm_in_dir(body_md, parent_dir_of(&src_rel), auth_user)
         );
         h.push_str(&format!(
             "<section class=\"pages-taxonomy-header\" data-taxonomy-header=\"{}\">\n{custom_html}\n</section>\n",
@@ -1522,7 +1566,7 @@ fn render_tag_route(norm_trim: &str, auth_user: Option<&AuthUser>) -> PageResult
             if let Some(t) = fm.title.clone().or_else(|| first_h1(body_md)) {
                 page_title = t;
             }
-            let custom_html = render_gfm_simple(body_md);
+            let custom_html = render_gfm_in_dir(body_md, parent_dir_of(&src_rel), auth_user);
             h.push_str(&format!(
                 "<section class=\"pages-taxonomy-header\" data-taxonomy-header=\"{}\">\n{custom_html}\n</section>\n",
                 html_escape(&src_rel)
@@ -1603,7 +1647,7 @@ fn render_tag_route(norm_trim: &str, auth_user: Option<&AuthUser>) -> PageResult
         let custom_html = format!(
             "{}{}",
             render_frontmatter_header(&fm),
-            render_gfm_in_dir(body_md, parent_dir_of(&src_rel))
+            render_gfm_in_dir(body_md, parent_dir_of(&src_rel), auth_user)
         );
         h.push_str(&format!(
             "<section class=\"pages-taxonomy-header\" data-taxonomy-header=\"{}\">\n{custom_html}\n</section>\n",
@@ -1671,17 +1715,17 @@ fn wrap_taxonomy_page(
         .map(|(fdir, md)| {
             format!(
                 "\n  <header class=\"pages-header\">\n{}\n  </header>",
-                render_gfm_in_dir(&md, &fdir)
+                render_gfm_in_dir(&md, &fdir, auth_user)
             )
         })
         .unwrap_or_default();
-    let sidebar_html =
-        find_nearest_vfs_md(dir_rel, "sidebar.md").map(|(fdir, md)| render_gfm_in_dir(&md, &fdir));
+    let sidebar_html = find_nearest_vfs_md(dir_rel, "sidebar.md")
+        .map(|(fdir, md)| render_gfm_in_dir(&md, &fdir, auth_user));
     let footer_block = find_nearest_vfs_md(dir_rel, "footer.md")
         .map(|(fdir, md)| {
             format!(
                 "\n  <footer class=\"pages-footer\">\n{}\n  </footer>",
-                render_gfm_in_dir(&md, &fdir)
+                render_gfm_in_dir(&md, &fdir, auth_user)
             )
         })
         .unwrap_or_else(|| {
@@ -1715,24 +1759,40 @@ struct AuthorProfile {
     socials: Vec<(String, String)>,
 }
 
-fn normalize_social_url(platform: &str, raw: &str) -> String {
+fn normalize_social_url(platform: &str, raw: &str) -> Option<String> {
     let val = raw.trim();
-    if val.starts_with("https://") || val.starts_with("http://") || val.starts_with("mailto:") {
-        return val.to_string();
+    if val.is_empty() || val.chars().any(|c| c.is_control()) {
+        return None;
     }
-    let handle = val.trim_start_matches('@');
-    match platform {
-        "github" => format!("https://github.com/{handle}"),
-        "x" | "twitter" => format!("https://x.com/{handle}"),
-        "youtube" => format!("https://youtube.com/@{handle}"),
-        "instagram" => format!("https://instagram.com/{handle}"),
-        "tiktok" => format!("https://tiktok.com/@{handle}"),
-        "linkedin" => format!("https://linkedin.com/in/{handle}"),
-        "bluesky" | "bsky" => format!("https://bsky.app/profile/{handle}"),
-        "threads" => format!("https://www.threads.net/@{handle}"),
-        "twitch" => format!("https://twitch.tv/{handle}"),
-        "email" => format!("mailto:{val}"),
-        _ => format!("https://{val}"),
+    let lower = val.to_ascii_lowercase();
+    let candidate = if lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("mailto:")
+    {
+        val.to_string()
+    } else if val.contains(':') {
+        // Reject explicit non-http(s)/mailto schemes like `javascript:` or `data:` (`SOLID-020`).
+        return None;
+    } else {
+        let handle = val.trim_start_matches('@');
+        match platform {
+            "github" => format!("https://github.com/{handle}"),
+            "x" | "twitter" => format!("https://x.com/{handle}"),
+            "youtube" => format!("https://youtube.com/@{handle}"),
+            "instagram" => format!("https://instagram.com/{handle}"),
+            "tiktok" => format!("https://tiktok.com/@{handle}"),
+            "linkedin" => format!("https://linkedin.com/in/{handle}"),
+            "bluesky" | "bsky" => format!("https://bsky.app/profile/{handle}"),
+            "threads" => format!("https://www.threads.net/@{handle}"),
+            "twitch" => format!("https://twitch.tv/{handle}"),
+            "email" => format!("mailto:{val}"),
+            _ => format!("https://{val}"),
+        }
+    };
+    if is_safe_markdown_url(&candidate) {
+        Some(candidate)
+    } else {
+        None
     }
 }
 
@@ -1768,6 +1828,10 @@ fn load_authors() -> Vec<AuthorProfile> {
     let Some(raw) = read_vfs_text(".authors.yml") else {
         return Vec::new();
     };
+    parse_authors_yaml(&raw)
+}
+
+fn parse_authors_yaml(raw: &str) -> Vec<AuthorProfile> {
     let mut authors: Vec<AuthorProfile> = Vec::new();
     let mut current: Option<usize> = None;
     let mut in_socials_indent: Option<usize> = None;
@@ -1828,8 +1892,9 @@ fn load_authors() -> Vec<AuthorProfile> {
 
                 if in_socials_indent.is_some() {
                     if !key.is_empty() && !val.is_empty() {
-                        let url = normalize_social_url(&key, val);
-                        authors[idx].socials.push((key, url));
+                        if let Some(url) = normalize_social_url(&key, val) {
+                            authors[idx].socials.push((key, url));
+                        }
                     }
                     continue;
                 }
@@ -1846,13 +1911,22 @@ fn load_authors() -> Vec<AuthorProfile> {
                         authors[idx].name = val.to_string();
                     }
                     "bio" | "description" => authors[idx].bio = Some(val.to_string()),
-                    "avatar" | "image" | "photo" => authors[idx].avatar = Some(val.to_string()),
-                    "url" | "website" | "link" => authors[idx].url = Some(val.to_string()),
+                    "avatar" | "image" | "photo" => {
+                        if is_safe_markdown_url(val) {
+                            authors[idx].avatar = Some(val.to_string());
+                        }
+                    }
+                    "url" | "website" | "link" => {
+                        if is_safe_markdown_url(val) {
+                            authors[idx].url = Some(val.to_string());
+                        }
+                    }
                     "github" | "x" | "twitter" | "youtube" | "instagram" | "tiktok"
                     | "linkedin" | "mastodon" | "bluesky" | "bsky" | "threads" | "twitch"
                     | "email" => {
-                        let url = normalize_social_url(&key, val);
-                        authors[idx].socials.push((key, url));
+                        if let Some(url) = normalize_social_url(&key, val) {
+                            authors[idx].socials.push((key, url));
+                        }
                     }
                     _ => {}
                 }
@@ -1863,17 +1937,24 @@ fn load_authors() -> Vec<AuthorProfile> {
 }
 
 fn render_author_socials(profile: &AuthorProfile) -> String {
-    if profile.socials.is_empty() && profile.url.is_none() {
+    let safe_url = profile.url.as_deref().filter(|u| is_safe_markdown_url(u));
+    let safe_socials: Vec<(&str, &str)> = profile
+        .socials
+        .iter()
+        .filter(|(_, href)| is_safe_markdown_url(href))
+        .map(|(p, h)| (p.as_str(), h.as_str()))
+        .collect();
+    if safe_socials.is_empty() && safe_url.is_none() {
         return String::new();
     }
     let mut out = String::from("<div class=\"pages-author-socials\">");
-    if let Some(url) = &profile.url {
+    if let Some(url) = safe_url {
         out.push_str(&format!(
             "<a class=\"pages-social-link\" data-platform=\"website\" href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer me\">Website</a>",
             html_escape(url)
         ));
     }
-    for (platform, href) in &profile.socials {
+    for (platform, href) in safe_socials {
         out.push_str(&format!(
             "<a class=\"pages-social-link\" data-platform=\"{}\" href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer me\">{}</a>",
             html_escape(platform),
@@ -1909,7 +1990,7 @@ fn render_author_route(norm_trim: &str, auth_user: Option<&AuthUser>) -> PageRes
             let custom_html = format!(
                 "{}{}",
                 render_frontmatter_header(&fm),
-                render_gfm_in_dir(body_md, parent_dir_of(&src_rel))
+                render_gfm_in_dir(body_md, parent_dir_of(&src_rel), auth_user)
             );
             h.push_str(&format!(
                 "<section class=\"pages-taxonomy-header\" data-taxonomy-header=\"{}\">\n{custom_html}\n</section>\n",
@@ -1930,6 +2011,7 @@ fn render_author_route(norm_trim: &str, auth_user: Option<&AuthUser>) -> PageRes
                 let av_html = a
                     .avatar
                     .as_deref()
+                    .filter(|av| is_safe_markdown_url(av))
                     .map(|av| {
                         format!(
                             "<img class=\"pages-meta-avatar\" src=\"{}\" alt=\"{}\"> ",
@@ -1997,7 +2079,7 @@ fn render_author_route(norm_trim: &str, auth_user: Option<&AuthUser>) -> PageRes
         let custom_html = format!(
             "{}{}",
             render_frontmatter_header(&fm),
-            render_gfm_in_dir(body_md, parent_dir_of(&src_rel))
+            render_gfm_in_dir(body_md, parent_dir_of(&src_rel), auth_user)
         );
         h.push_str(&format!(
             "<section class=\"pages-taxonomy-header\" data-taxonomy-header=\"{}\">\n{custom_html}\n</section>\n",
@@ -2007,7 +2089,10 @@ fn render_author_route(norm_trim: &str, auth_user: Option<&AuthUser>) -> PageRes
         admin_fm = fm;
     } else {
         h.push_str("<section class=\"pages-author-card\">");
-        if let Some(av) = profile.and_then(|p| p.avatar.as_deref()) {
+        if let Some(av) = profile
+            .and_then(|p| p.avatar.as_deref())
+            .filter(|av| is_safe_markdown_url(av))
+        {
             h.push_str(&format!(
                 "<img class=\"pages-author-avatar\" src=\"{}\" alt=\"{}\">",
                 html_escape(av),
@@ -2068,7 +2153,10 @@ fn render_frontmatter_header(fm: &Frontmatter) -> String {
             let authors = load_authors();
             let profile = find_author(slug, &authors);
             let name = profile.map(|a| a.name.as_str()).unwrap_or(slug.as_str());
-            if let Some(av) = profile.and_then(|a| a.avatar.as_deref()) {
+            if let Some(av) = profile
+                .and_then(|a| a.avatar.as_deref())
+                .filter(|av| is_safe_markdown_url(av))
+            {
                 out.push_str(&format!(
                     "<img class=\"pages-meta-avatar\" src=\"{}\" alt=\"{}\"> ",
                     html_escape(av),
@@ -2082,6 +2170,9 @@ fn render_frontmatter_header(fm: &Frontmatter) -> String {
             ));
             if let Some(p) = profile {
                 for (platform, href) in &p.socials {
+                    if !is_safe_markdown_url(href) {
+                        continue;
+                    }
                     out.push_str(&format!(
                         " <a class=\"pages-social-link pages-meta-social\" data-platform=\"{}\" href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer me\">{}</a>",
                         html_escape(platform),
@@ -2110,9 +2201,10 @@ fn render_dynamic_page(
     source_rel: &str,
     fm: &Frontmatter,
     body_md: &str,
+    auth_user: Option<&AuthUser>,
 ) -> String {
     let mut body_html = render_frontmatter_header(fm);
-    body_html.push_str(&render_gfm_in_dir(body_md, parent_dir_of(source_rel)));
+    body_html.push_str(&render_gfm_in_dir(body_md, parent_dir_of(source_rel), auth_user));
     body_html.push_str(&render_taxonomy_pills(fm));
     let title = fm
         .title
@@ -2157,17 +2249,17 @@ fn render_dynamic_page(
         .map(|(fdir, md)| {
             format!(
                 "\n  <header class=\"pages-header\">\n{}\n  </header>",
-                render_gfm_in_dir(&md, &fdir)
+                render_gfm_in_dir(&md, &fdir, auth_user)
             )
         })
         .unwrap_or_default();
     let sidebar_html = find_nearest_vfs_md(page_dir, "sidebar.md")
-        .map(|(fdir, md)| render_gfm_in_dir(&md, &fdir));
+        .map(|(fdir, md)| render_gfm_in_dir(&md, &fdir, auth_user));
     let footer_block = find_nearest_vfs_md(page_dir, "footer.md")
         .map(|(fdir, md)| {
             format!(
                 "\n  <footer class=\"pages-footer\">\n{}\n  </footer>",
-                render_gfm_in_dir(&md, &fdir)
+                render_gfm_in_dir(&md, &fdir, auth_user)
             )
         })
         .unwrap_or_else(|| {
@@ -2238,7 +2330,8 @@ fn parent_dir_of(rel_path: &str) -> &str {
 }
 
 /// Resolves a relative or root-anchored `[import ...]` path safely within the VFS root.
-/// Returns `None` if traversal escapes above site root or contains invalid characters.
+/// Returns `None` if traversal escapes above site root, touches any dotfile segment (e.g.
+/// `/.env`, `/.git/...`, `/.categories.yml`), or contains invalid characters (`SOLID-020`).
 fn resolve_import_rel_path(base_dir: &str, raw_target: &str) -> Option<String> {
     let target = raw_target
         .trim()
@@ -2249,6 +2342,9 @@ fn resolve_import_rel_path(base_dir: &str, raw_target: &str) -> Option<String> {
     let mut stack: Vec<&str> = Vec::new();
     if !target.starts_with('/') {
         for seg in base_dir.split('/').filter(|s| !s.is_empty()) {
+            if seg.starts_with('.') {
+                return None;
+            }
             stack.push(seg);
         }
     }
@@ -2257,6 +2353,10 @@ fn resolve_import_rel_path(base_dir: &str, raw_target: &str) -> Option<String> {
             "" | "." => continue,
             ".." => {
                 stack.pop()?;
+            }
+            s if s.starts_with('.') => {
+                // Strictly block dotfiles in `[import ...]` (`SOLID-020`).
+                return None;
             }
             s => stack.push(s),
         }
@@ -2273,23 +2373,50 @@ const MAX_IMPORT_EXPANDED_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMPORT_EXPAND_COUNT: usize = 256;
 
 /// Expands `[import <path>]` directives in Markdown at the current position, skipping
-/// fenced code blocks and inline code spans, with recursion depth limit, cycle detection,
-/// and cumulative output byte / expansion count caps (anti-DAG-bomb).
-fn expand_vfs_imports(md: &str, base_dir: &str) -> String {
+/// fenced code blocks and inline code spans, blocking dotfiles, enforcing `can_view_page`
+/// ACLs on imported files, and applying recursion depth, cycle, count, and byte caps (`SOLID-020`).
+fn expand_vfs_imports(md: &str, base_dir: &str, auth_user: Option<&AuthUser>) -> String {
+    expand_vfs_imports_with_reader(md, base_dir, auth_user, &read_vfs_text)
+}
+
+fn expand_vfs_imports_with_reader<R>(
+    md: &str,
+    base_dir: &str,
+    auth_user: Option<&AuthUser>,
+    reader: &R,
+) -> String
+where
+    R: Fn(&str) -> Option<String>,
+{
     let mut visited = HashSet::new();
     let mut expansions = 0usize;
     let mut total_bytes = md.len();
-    expand_vfs_imports_inner(md, base_dir, &mut visited, 0, &mut expansions, &mut total_bytes)
+    expand_vfs_imports_inner(
+        md,
+        base_dir,
+        auth_user,
+        reader,
+        &mut visited,
+        0,
+        &mut expansions,
+        &mut total_bytes,
+    )
 }
 
-fn expand_vfs_imports_inner(
+#[allow(clippy::too_many_arguments)]
+fn expand_vfs_imports_inner<R>(
     md: &str,
     base_dir: &str,
+    auth_user: Option<&AuthUser>,
+    reader: &R,
     visited: &mut HashSet<String>,
     depth: usize,
     expansions: &mut usize,
     total_bytes: &mut usize,
-) -> String {
+) -> String
+where
+    R: Fn(&str) -> Option<String>,
+{
     if depth >= 16
         || *expansions >= MAX_IMPORT_EXPAND_COUNT
         || *total_bytes >= MAX_IMPORT_EXPANDED_BYTES
@@ -2348,12 +2475,36 @@ fn expand_vfs_imports_inner(
                     if !target_raw.contains('\n') && !target_raw.contains('[') {
                         if let Some(resolved) = resolve_import_rel_path(base_dir, target_raw) {
                             if !visited.contains(&resolved) {
-                                if let Some(imported_raw) = read_vfs_text(&resolved) {
-                                    let imported_body = if resolved.ends_with(".md") {
-                                        parse_frontmatter(&imported_raw).1
+                                if let Some(imported_raw) = reader(&resolved) {
+                                    // Enforce `can_view_page` ACL on imported Markdown AND enclosing directory index (`SOLID-020`).
+                                    let lower = resolved.to_ascii_lowercase();
+                                    let (allowed, imported_body) = if lower.ends_with(".md")
+                                        || lower.ends_with(".markdown")
+                                    {
+                                        let (fm, body) = parse_frontmatter(&imported_raw);
+                                        (can_view_page(&fm, auth_user), body)
                                     } else {
-                                        imported_raw.as_str()
+                                        let child_dir = parent_dir_of(&resolved);
+                                        let dir_index = if child_dir.is_empty() {
+                                            "index.md".to_string()
+                                        } else {
+                                            format!("{child_dir}/index.md")
+                                        };
+                                        let dir_allowed = reader(&dir_index)
+                                            .map(|idx_raw| {
+                                                let (fm, _) = parse_frontmatter(&idx_raw);
+                                                can_view_page(&fm, auth_user)
+                                            })
+                                            .unwrap_or(true);
+                                        (dir_allowed, imported_raw.as_str())
                                     };
+
+                                    if !allowed {
+                                        // Silently drop unauthorized import directive without leaking file contents/existence.
+                                        i += 8 + close_rel + 1;
+                                        continue;
+                                    }
+
                                     if total_bytes.saturating_add(imported_body.len())
                                         <= MAX_IMPORT_EXPANDED_BYTES
                                     {
@@ -2364,6 +2515,8 @@ fn expand_vfs_imports_inner(
                                         let expanded = expand_vfs_imports_inner(
                                             imported_body,
                                             child_dir,
+                                            auth_user,
+                                            reader,
                                             visited,
                                             depth + 1,
                                             expansions,
@@ -2381,6 +2534,10 @@ fn expand_vfs_imports_inner(
                                     }
                                 }
                             }
+                        } else {
+                            // Blocked path (e.g. dotfile `/.env` or traversal): strip directive cleanly.
+                            i += 8 + close_rel + 1;
+                            continue;
                         }
                     }
                 }
@@ -2396,9 +2553,37 @@ fn expand_vfs_imports_inner(
     out
 }
 
-fn render_gfm_in_dir(md: &str, source_dir: &str) -> String {
-    let expanded = expand_vfs_imports(md, source_dir);
+fn render_gfm_in_dir(md: &str, source_dir: &str, auth_user: Option<&AuthUser>) -> String {
+    let expanded = expand_vfs_imports(md, source_dir, auth_user);
     render_gfm_simple(&expanded)
+}
+
+/// Returns true only for safe hyperlink / image URLs (blocks `javascript:`, `vbscript:`, `data:`,
+/// and control-character scheme obfuscation, `SOLID-020`).
+fn is_safe_markdown_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    // Reject ASCII control characters / newlines that browsers strip before scheme parsing.
+    if trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with('/')
+        || lower.starts_with("./")
+        || lower.starts_with("../")
+        || lower.starts_with('#')
+        || lower.starts_with('?')
+    {
+        return !lower.starts_with("//");
+    }
+    // Allow plain relative URLs only if no scheme colon appears before the first '/', '?', or '#'.
+    let first_sep = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+    !trimmed[..first_sep].contains(':')
 }
 
 fn render_gfm_simple(md: &str) -> String {
@@ -2448,6 +2633,10 @@ fn render_gfm_simple(md: &str) -> String {
             }
         }
         match ev {
+            // Escape all untrusted raw HTML from Markdown to prevent stored XSS (`SOLID-020`).
+            Event::Html(raw) | Event::InlineHtml(raw) => {
+                events.push(Event::Text(raw));
+            }
             Event::Start(Tag::CodeBlock(_)) => {
                 in_code = true;
                 events.push(ev);
@@ -2456,16 +2645,46 @@ fn render_gfm_simple(md: &str) -> String {
                 in_code = false;
                 events.push(ev);
             }
-            Event::Start(Tag::Image { dest_url, .. })
-                if detect_social_embed(&dest_url).is_some() =>
-            {
+            Event::Start(Tag::Image {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) => {
                 if let Some(embed) = detect_social_embed(&dest_url) {
                     active_embed = Some((embed, String::new()));
+                } else {
+                    let safe_url = if is_safe_markdown_url(&dest_url) {
+                        dest_url
+                    } else {
+                        "".into()
+                    };
+                    events.push(Event::Start(Tag::Image {
+                        link_type,
+                        dest_url: safe_url,
+                        title,
+                        id,
+                    }));
                 }
             }
-            Event::Start(Tag::Link { .. }) => {
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) => {
                 in_link = true;
-                events.push(ev);
+                let safe_url = if is_safe_markdown_url(&dest_url) {
+                    dest_url
+                } else {
+                    "#".into()
+                };
+                events.push(Event::Start(Tag::Link {
+                    link_type,
+                    dest_url: safe_url,
+                    title,
+                    id,
+                }));
             }
             Event::End(TagEnd::Link) => {
                 in_link = false;
@@ -2479,11 +2698,22 @@ fn render_gfm_simple(md: &str) -> String {
             }) => {
                 heading_start = Some(events.len());
                 heading_text.clear();
+                // Strip dangerous heading attributes (`on*`, `style`, `srcdoc`, `formaction`, `SOLID-020`).
+                let safe_attrs = attrs
+                    .into_iter()
+                    .filter(|(k, _)| {
+                        let kl = k.to_ascii_lowercase();
+                        !kl.starts_with("on")
+                            && kl != "style"
+                            && kl != "srcdoc"
+                            && kl != "formaction"
+                    })
+                    .collect();
                 events.push(Event::Start(Tag::Heading {
                     level,
                     id,
                     classes,
-                    attrs,
+                    attrs: safe_attrs,
                 }));
             }
             Event::Text(ref t) | Event::Code(ref t) if heading_start.is_some() => {
@@ -2981,6 +3211,94 @@ fn hmac_sha256_hex(secret: &[u8], msg: &[u8]) -> String {
     hex
 }
 
+const DEFAULT_SESSION_TTL_SECS: u64 = 86_400; // 24 hours
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn session_ttl_secs() -> u64 {
+    std::env::var("PAGES_SESSION_TTL_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(60, 30 * 86_400))
+        .unwrap_or(DEFAULT_SESSION_TTL_SECS)
+}
+
+fn cookie_secure_attr() -> &'static str {
+    // Emit `Secure` by default; allow opting out ONLY explicitly for local plain-HTTP dev (`SOLID-020`).
+    let allow_insecure = std::env::var("PAGES_ALLOW_INSECURE_COOKIE")
+        .ok()
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    if allow_insecure {
+        ""
+    } else {
+        "; Secure"
+    }
+}
+
+fn build_session_cookie(
+    secret: &str,
+    clean_user: &str,
+    clean_groups: &str,
+    now_secs: u64,
+    ttl_secs: u64,
+) -> String {
+    let exp = now_secs.saturating_add(ttl_secs);
+    let sig_input = format!("session_v2:{clean_user}|{clean_groups}|{exp}");
+    let mac = hmac_sha256_hex(secret.as_bytes(), sig_input.as_bytes());
+    format!(
+        "pages_session={clean_user}|{clean_groups}|{exp}|{mac}; Path=/; Max-Age={ttl_secs}; HttpOnly; SameSite=Lax{}",
+        cookie_secure_attr()
+    )
+}
+
+fn verify_session_cookie_value(
+    secret: &str,
+    val: &str,
+    now_secs: u64,
+) -> Option<AuthUser> {
+    let val = val.trim();
+    if val.is_empty() {
+        return None;
+    }
+    let mut segs = val.splitn(4, '|');
+    let (Some(user), Some(grp_str), Some(exp_str), Some(mac_hex)) =
+        (segs.next(), segs.next(), segs.next(), segs.next())
+    else {
+        return None;
+    };
+    let user = user.trim();
+    let grp_str = grp_str.trim();
+    let exp: u64 = exp_str.trim().parse().ok()?;
+    let mac_hex = mac_hex.trim().to_ascii_lowercase();
+    if user.is_empty() || mac_hex.len() != 64 {
+        return None;
+    }
+    // Reject expired sessions (`SOLID-020`).
+    if now_secs > exp {
+        return None;
+    }
+    let msg = format!("session_v2:{user}|{grp_str}|{exp}");
+    let expected = hmac_sha256_hex(secret.as_bytes(), msg.as_bytes());
+    if ct_eq_bytes(mac_hex.as_bytes(), expected.as_bytes()) {
+        let groups = grp_str
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        return Some(AuthUser {
+            username: user.to_string(),
+            groups,
+        });
+    }
+    None
+}
+
 fn handle_login_post(body: &[u8], response_out: ResponseOutparam) {
     let Some(secret) = pages_auth_secret() else {
         send_response(
@@ -3033,10 +3351,12 @@ fn handle_login_post(body: &[u8], response_out: ResponseOutparam) {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(",");
-    let sig_input = format!("session:{clean_user}|{clean_groups}");
-    let mac = hmac_sha256_hex(secret.as_bytes(), sig_input.as_bytes());
-    let cookie = format!(
-        "pages_session={clean_user}|{clean_groups}|{mac}; Path=/; HttpOnly; SameSite=Lax"
+    let cookie = build_session_cookie(
+        &secret,
+        &clean_user,
+        &clean_groups,
+        now_unix_secs(),
+        session_ttl_secs(),
     );
     send_redirect_with_headers(response_out, 302, &next, &[("set-cookie", &cookie)]);
 }
@@ -3091,40 +3411,15 @@ fn extract_auth_user(headers: &[(String, String)]) -> Option<AuthUser> {
         }
     }
 
-    // 2. Signed `pages_session=<user>|<g1>,<g2>|<hmac_hex>` cookie verified under PAGES_AUTH_SECRET.
+    // 2. Signed expiring `pages_session=<user>|<g1>,<g2>|<exp_unix>|<hmac_hex>` cookie (`SOLID-020`).
     if !cookie_headers.is_empty() {
+        let now = now_unix_secs();
         let joined_cookies = cookie_headers.join("; ");
         for part in joined_cookies.split(';') {
             let trimmed = part.trim();
             if let Some(val) = trimmed.strip_prefix("pages_session=") {
-                let val = val.trim();
-                if val.is_empty() {
-                    continue;
-                }
-                let mut segs = val.splitn(3, '|');
-                let (Some(user), Some(grp_str), Some(mac_hex)) =
-                    (segs.next(), segs.next(), segs.next())
-                else {
-                    continue;
-                };
-                let user = user.trim();
-                let grp_str = grp_str.trim();
-                let mac_hex = mac_hex.trim().to_ascii_lowercase();
-                if user.is_empty() || mac_hex.len() != 64 {
-                    continue;
-                }
-                let msg = format!("session:{user}|{grp_str}");
-                let expected = hmac_sha256_hex(secret.as_bytes(), msg.as_bytes());
-                if ct_eq_bytes(mac_hex.as_bytes(), expected.as_bytes()) {
-                    let groups = grp_str
-                        .split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    return Some(AuthUser {
-                        username: user.to_string(),
-                        groups,
-                    });
+                if let Some(user) = verify_session_cookie_value(&secret, val, now) {
+                    return Some(user);
                 }
             }
         }
@@ -3765,3 +4060,176 @@ const ADMIN_BAR_JS: &str = r#"(function () {
   });
 })();
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solid_020_import_blocks_dotfiles_and_enforces_can_view_page_acl() {
+        // 1. Dotfiles and traversal must be rejected by resolve_import_rel_path.
+        assert_eq!(resolve_import_rel_path("", "/.env"), None);
+        assert_eq!(resolve_import_rel_path("", ".env"), None);
+        assert_eq!(resolve_import_rel_path("", "/.git/config"), None);
+        assert_eq!(resolve_import_rel_path("docs", "../.categories.yml"), None);
+        assert_eq!(resolve_import_rel_path("docs", "sub/.secret.md"), None);
+        assert_eq!(resolve_import_rel_path("docs", "../../etc/passwd"), None);
+        assert_eq!(
+            resolve_import_rel_path("docs", "/admin/index.md").as_deref(),
+            Some("admin/index.md")
+        );
+
+        // 2. [import /admin/index.md] enforces can_view_page ACL!
+        let reader = |rel: &str| -> Option<String> {
+            match rel {
+                ".env" => Some("SECRET_KEY=topsecret".to_string()),
+                "admin/index.md" => Some(
+                    "---\ntitle: Admin\ngroups:\n  - admin\n---\nSUPER_SECRET_ADMIN_DATA"
+                        .to_string(),
+                ),
+                "draft/index.md" => {
+                    Some("---\ndraft: true\n---\nUNPUBLISHED_DRAFT_SECRET".to_string())
+                }
+                "public/snippet.md" => Some("PUBLIC_SNIPPET_OK".to_string()),
+                _ => None,
+            }
+        };
+
+        let md = "Before [import /.env] [import /admin/index.md] [import /draft/index.md] [import /public/snippet.md] After";
+        // Anonymous user must NOT see .env, admin/index.md, or draft/index.md — ONLY public snippet!
+        let anon_out = expand_vfs_imports_with_reader(md, "", None, &reader);
+        assert!(!anon_out.contains("topsecret"));
+        assert!(!anon_out.contains("SUPER_SECRET_ADMIN_DATA"));
+        assert!(!anon_out.contains("UNPUBLISHED_DRAFT_SECRET"));
+        assert!(anon_out.contains("PUBLIC_SNIPPET_OK"));
+
+        // Plain viewer user still cannot import admin-only page!
+        let viewer = AuthUser {
+            username: "bob".into(),
+            groups: vec!["viewer".into()],
+        };
+        let viewer_out = expand_vfs_imports_with_reader(md, "", Some(&viewer), &reader);
+        assert!(!viewer_out.contains("SUPER_SECRET_ADMIN_DATA"));
+        assert!(viewer_out.contains("PUBLIC_SNIPPET_OK"));
+
+        // Admin user can import admin/index.md, but STILL cannot import /.env!
+        let admin = AuthUser {
+            username: "alice".into(),
+            groups: vec!["admin".into()],
+        };
+        let admin_out = expand_vfs_imports_with_reader(md, "", Some(&admin), &reader);
+        assert!(!admin_out.contains("topsecret"));
+        assert!(admin_out.contains("SUPER_SECRET_ADMIN_DATA"));
+    }
+
+    #[test]
+    fn solid_020_save_requires_editor_group_and_markdown_sanitizes_xss_and_session_expires() {
+        // 1. Plain viewer MUST NOT pass can_edit_page (returns 403 on save); editor/admin MUST pass!
+        let viewer = AuthUser {
+            username: "bob".into(),
+            groups: vec!["viewer".into()],
+        };
+        let no_groups = AuthUser {
+            username: "guest".into(),
+            groups: vec![],
+        };
+        let editor = AuthUser {
+            username: "carol".into(),
+            groups: vec!["editor".into()],
+        };
+        let admin = AuthUser {
+            username: "alice".into(),
+            groups: vec!["admin".into()],
+        };
+        assert!(!can_edit_page(None, &viewer));
+        assert!(!can_edit_page(None, &no_groups));
+        assert!(can_edit_page(None, &editor));
+        assert!(can_edit_page(None, &admin));
+
+        // 2. Stored XSS vectors in Markdown must be HTML-escaped / neutralized!
+        let xss_md = r#"
+Hello <script>alert(1)</script>
+<img src=x onerror=alert(2)>
+[click](javascript:alert(3))
+![img](data:text/html,<script>alert(4)</script>)
+# Heading {#h1 onclick=alert(5)}
+"#;
+        let rendered = render_gfm_simple(xss_md);
+        assert!(!rendered.contains("<script>"), "raw <script> must be escaped: {rendered}");
+        assert!(rendered.contains("&lt;script&gt;"), "raw <script> should be HTML-escaped text: {rendered}");
+        assert!(!rendered.contains("<img src=x"), "raw <img onerror=...> must be escaped: {rendered}");
+        assert!(rendered.contains("&lt;img src=x"), "raw <img ...> should be HTML-escaped text: {rendered}");
+        assert!(!rendered.contains("javascript:"), "javascript: URL must be blocked: {rendered}");
+        assert!(!rendered.contains("data:text/html"), "data: URL must be blocked: {rendered}");
+        assert!(!rendered.contains("onclick="), "heading onclick attr must be stripped: {rendered}");
+
+        // 3. Session cookie includes Secure + Max-Age and rejects expired timestamps!
+        let secret = "super-strong-pages-secret";
+        let cookie = build_session_cookie(secret, "alice", "admin", 1_000_000, 3600);
+        assert!(cookie.contains("; Secure"), "cookie must include Secure: {cookie}");
+        assert!(cookie.contains("; Max-Age=3600"), "cookie must include Max-Age: {cookie}");
+        assert!(cookie.contains("; HttpOnly"), "cookie must include HttpOnly: {cookie}");
+
+        let raw_val = cookie
+            .strip_prefix("pages_session=")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        // Valid before expiry.
+        let ok = verify_session_cookie_value(secret, raw_val, 1_001_000)
+            .expect("unexpired session cookie should verify");
+        assert_eq!(ok.username, "alice");
+        assert_eq!(ok.groups, vec!["admin"]);
+        // Expired after 1_000_000 + 3600 -> rejected!
+        assert!(
+            verify_session_cookie_value(secret, raw_val, 1_003_601).is_none(),
+            "expired pages_session cookie must be rejected"
+        );
+        // Legacy immortal 3-part session cookie -> rejected!
+        let legacy_mac = hmac_sha256_hex(secret.as_bytes(), b"session:alice|admin");
+        assert!(
+            verify_session_cookie_value(secret, &format!("alice|admin|{legacy_mac}"), 1_001_000)
+                .is_none(),
+            "legacy non-expiring session cookie must be rejected"
+        );
+    }
+
+    #[test]
+    fn solid_020_authors_yml_sanitizes_unsafe_url_avatar_and_socials() {
+        let yaml = r#"
+evil:
+  name: Evil Author
+  url: javascript:alert(1)
+  avatar: data:text/html,<script>alert(2)</script>
+  socials:
+    website: javascript:alert(3)
+    custom: vbscript:msgbox(4)
+    github: validuser
+good:
+  name: Good Author
+  url: https://example.com
+  avatar: /images/good.png
+  github: gooduser
+"#;
+        let authors = parse_authors_yaml(yaml);
+        assert_eq!(authors.len(), 2);
+
+        let evil = &authors[0];
+        assert!(evil.url.is_none(), "javascript: url must be rejected: {:?}", evil.url);
+        assert!(evil.avatar.is_none(), "data: avatar must be rejected: {:?}", evil.avatar);
+        assert_eq!(evil.socials.len(), 1, "only valid github social should survive: {:?}", evil.socials);
+        assert_eq!(evil.socials[0], ("github".into(), "https://github.com/validuser".into()));
+
+        let evil_html = render_author_socials(evil);
+        assert!(!evil_html.contains("javascript:"));
+        assert!(!evil_html.contains("vbscript:"));
+        assert!(evil_html.contains("https://github.com/validuser"));
+
+        let good = &authors[1];
+        assert_eq!(good.url.as_deref(), Some("https://example.com"));
+        assert_eq!(good.avatar.as_deref(), Some("/images/good.png"));
+        assert_eq!(good.socials.len(), 1);
+        assert_eq!(good.socials[0], ("github".into(), "https://github.com/gooduser".into()));
+    }
+}

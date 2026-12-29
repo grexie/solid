@@ -758,7 +758,30 @@ pub(crate) async fn http_request_raw_pinned(
     parse_raw_http_response(&resp_buf)
 }
 
+/// Validates a browser launch URL to block non-HTTP(S) schemes and OS shell metacharacters (`SOLID-017`).
+pub(crate) fn validate_browser_url(url: &str) -> Result<()> {
+    if url.len() > 2048 {
+        bail!("browser URL exceeds maximum length (2048 bytes)");
+    }
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        bail!("refusing to open non-http(s) browser URL: '{url}'");
+    }
+    for ch in url.chars() {
+        if ch.is_control()
+            || ch.is_whitespace()
+            || matches!(
+                ch,
+                '&' | '|' | ';' | '<' | '>' | '^' | '!' | '"' | '\'' | '`' | '$' | '(' | ')' | '\\'
+            )
+        {
+            bail!("refusing to open browser URL containing unsafe character '{ch}'");
+        }
+    }
+    Ok(())
+}
+
 fn open_browser(url: &str) -> Result<()> {
+    validate_browser_url(url)?;
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open").arg(url).spawn()?;
@@ -769,9 +792,37 @@ fn open_browser(url: &str) -> Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()?;
+        // Invoke Win32 ShellExecuteW directly — NEVER pass URLs through `cmd /C start` (`SOLID-017`).
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let file: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+        const SW_SHOWNORMAL: i32 = 1;
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc <= 32 {
+            bail!("ShellExecuteW failed to launch browser (code={rc})");
+        }
     }
     Ok(())
 }
@@ -826,4 +877,31 @@ fn url_decode(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solid_017_validate_browser_url_blocks_shell_injection_and_non_http_schemes() {
+        assert!(validate_browser_url("https://solid.grexie.com/login?next=/dashboard").is_ok());
+        assert!(validate_browser_url("http://127.0.0.1:8787/callback?code=abc_123").is_ok());
+
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://solid.grexie.com/?a=1&calc.exe",
+            "https://solid.grexie.com/?a=1|whoami",
+            "https://solid.grexie.com/?a=1;id",
+            "https://solid.grexie.com/?a=\"$(id)\"",
+            "https://solid.grexie.com/\nfoo",
+            "https://solid.grexie.com/?a=1^&calc",
+        ] {
+            assert!(
+                validate_browser_url(bad).is_err(),
+                "unsafe browser URL must be rejected: {bad}"
+            );
+        }
+    }
 }

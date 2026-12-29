@@ -1,13 +1,33 @@
+#[cfg(feature = "lang-ada")]
+pub mod ada;
+#[cfg(feature = "lang-apl")]
+pub mod apl;
 #[cfg(any(feature = "lang-c", feature = "lang-cpp"))]
 pub mod c_cpp;
+#[cfg(feature = "lang-cobol")]
+pub mod cobol;
 #[cfg(feature = "lang-cs")]
 pub mod csharp;
+#[cfg(feature = "lang-erlang")]
+pub mod erlang;
+#[cfg(feature = "lang-fortran")]
+pub mod fortran;
 #[cfg(feature = "lang-go")]
 pub mod go;
+#[cfg(feature = "lang-haskell")]
+pub mod haskell;
 pub mod ir_builder;
 #[cfg(feature = "lang-java")]
 pub mod java;
+#[cfg(feature = "lang-kotlin")]
+pub mod kotlin;
 pub mod lang_ast;
+#[cfg(feature = "lang-lua")]
+pub mod lua;
+#[cfg(feature = "lang-pascal")]
+pub mod pascal;
+#[cfg(feature = "lang-prolog")]
+pub mod prolog;
 #[cfg(feature = "lang-python")]
 pub mod python;
 #[cfg(feature = "lang-ruby")]
@@ -20,6 +40,8 @@ pub mod swift;
 pub mod typescript;
 #[cfg(feature = "lang-vb")]
 pub mod vb;
+#[cfg(feature = "lang-zig")]
+pub mod zig;
 
 use crate::error::{CompilerError, CompilerResult};
 use crate::frontend::{Language, LanguageFrontend};
@@ -52,6 +74,28 @@ pub fn get_frontend(language: Language) -> CompilerResult<Box<dyn LanguageFronte
         Language::VisualBasic => Ok(Box::new(vb::VisualBasicFrontend)),
         #[cfg(feature = "lang-ruby")]
         Language::Ruby => Ok(Box::new(ruby::RubyFrontend)),
+        #[cfg(feature = "lang-fortran")]
+        Language::Fortran => Ok(Box::new(fortran::FortranFrontend)),
+        #[cfg(feature = "lang-haskell")]
+        Language::Haskell => Ok(Box::new(haskell::HaskellFrontend)),
+        #[cfg(feature = "lang-apl")]
+        Language::Apl => Ok(Box::new(apl::AplFrontend)),
+        #[cfg(feature = "lang-cobol")]
+        Language::Cobol => Ok(Box::new(cobol::CobolFrontend)),
+        #[cfg(feature = "lang-kotlin")]
+        Language::Kotlin => Ok(Box::new(kotlin::KotlinFrontend)),
+        #[cfg(feature = "lang-zig")]
+        Language::Zig => Ok(Box::new(zig::ZigFrontend)),
+        #[cfg(feature = "lang-erlang")]
+        Language::Erlang => Ok(Box::new(erlang::ErlangFrontend)),
+        #[cfg(feature = "lang-lua")]
+        Language::Lua => Ok(Box::new(lua::LuaFrontend)),
+        #[cfg(feature = "lang-pascal")]
+        Language::Pascal => Ok(Box::new(pascal::PascalFrontend)),
+        #[cfg(feature = "lang-ada")]
+        Language::Ada => Ok(Box::new(ada::AdaFrontend)),
+        #[cfg(feature = "lang-prolog")]
+        Language::Prolog => Ok(Box::new(prolog::PrologFrontend)),
         #[allow(unreachable_patterns)]
         other => Err(CompilerError::Unsupported {
             loc: crate::error::SourceLoc::line_col(std::path::Path::new("<compiler>"), 1, 1),
@@ -108,6 +152,28 @@ pub fn compile_source_snippet_to_ir(
         Language::VisualBasic => vb::compile_vb_source(source, name),
         #[cfg(feature = "lang-ruby")]
         Language::Ruby => ruby::compile_ruby_source(source, name),
+        #[cfg(feature = "lang-fortran")]
+        Language::Fortran => fortran::compile_fortran_source(source, name),
+        #[cfg(feature = "lang-haskell")]
+        Language::Haskell => haskell::compile_haskell_source(source, name),
+        #[cfg(feature = "lang-apl")]
+        Language::Apl => apl::compile_apl_source(source, name),
+        #[cfg(feature = "lang-cobol")]
+        Language::Cobol => cobol::compile_cobol_source(source, name),
+        #[cfg(feature = "lang-kotlin")]
+        Language::Kotlin => kotlin::compile_kotlin_source(source, name),
+        #[cfg(feature = "lang-zig")]
+        Language::Zig => zig::compile_zig_source(source, name),
+        #[cfg(feature = "lang-erlang")]
+        Language::Erlang => erlang::compile_erlang_source(source, name),
+        #[cfg(feature = "lang-lua")]
+        Language::Lua => lua::compile_lua_source(source, name),
+        #[cfg(feature = "lang-pascal")]
+        Language::Pascal => pascal::compile_pascal_source(source, name),
+        #[cfg(feature = "lang-ada")]
+        Language::Ada => ada::compile_ada_source(source, name),
+        #[cfg(feature = "lang-prolog")]
+        Language::Prolog => prolog::compile_prolog_source(source, name),
         #[allow(unreachable_patterns)]
         other => Err(CompilerError::Unsupported {
             loc: crate::error::SourceLoc::line_col(std::path::Path::new("<compiler>"), 1, 1),

@@ -73,6 +73,9 @@ fn default_readonly() -> bool {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SigningSection {
     pub public_key: Option<String>,
+    /// Optional NIST FIPS 204 ML-DSA-65 post-quantum verifying key (`"mldsa65:<base64-or-hex>"`, `PQ-006`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_public_key: Option<String>,
 }
 
 /// Optional zero-trust metered sandbox playground configuration for packaged HTTP apps.
@@ -138,6 +141,132 @@ impl SolidManifest {
         let key = parse_ed25519_public_key(pk_str)?;
         Ok(Some(key))
     }
+
+    /// Parses `[signing].pq_public_key` (`"mldsa65:<base64-or-hex>"`, `PQ-006`) if configured.
+    pub fn pq_verifying_key_bytes(&self) -> Result<Option<Vec<u8>>> {
+        let Some(signing) = &self.signing else {
+            return Ok(None);
+        };
+        let Some(pk_str) = &signing.pq_public_key else {
+            return Ok(None);
+        };
+        Ok(Some(parse_mldsa65_public_key(pk_str)?))
+    }
+}
+
+/// FIPS 204 domain separation context for Solid package ML-DSA-65 signatures (`PQ-006`).
+pub const SOLID_PQ_SIG_CONTEXT: &[u8] = b"solid:pkg:mldsa65:v1";
+
+struct OsGetrandomRng;
+
+#[derive(Debug)]
+struct OsRngErr(getrandom::Error);
+
+impl std::fmt::Display for OsRngErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OS CSPRNG error: {}", self.0)
+    }
+}
+
+impl std::error::Error for OsRngErr {}
+
+impl ml_dsa::signature::rand_core::TryRng for OsGetrandomRng {
+    type Error = OsRngErr;
+
+    fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
+        let mut buf = [0u8; 4];
+        getrandom::getrandom(&mut buf).map_err(OsRngErr)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
+        let mut buf = [0u8; 8];
+        getrandom::getrandom(&mut buf).map_err(OsRngErr)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> std::result::Result<(), Self::Error> {
+        getrandom::getrandom(dst).map_err(OsRngErr)
+    }
+}
+
+impl ml_dsa::signature::rand_core::TryCryptoRng for OsGetrandomRng {}
+
+/// Derives the encoded NIST FIPS 204 ML-DSA-65 verifying key (1952 bytes) from a 32-byte seed.
+pub fn derive_mldsa65_public_key(seed: &[u8; 32]) -> Vec<u8> {
+    use ml_dsa::Keypair;
+    let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&(*seed).into());
+    sk.verifying_key().encode().to_vec()
+}
+
+/// Signs `msg` with NIST FIPS 204 ML-DSA-65 hedged signing under `SOLID_PQ_SIG_CONTEXT` (`PQ-006`).
+pub fn sign_mldsa65(seed: &[u8; 32], msg: &[u8]) -> Result<Vec<u8>> {
+    let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&(*seed).into());
+    let mut rng = OsGetrandomRng;
+    let sig = sk
+        .expanded_key()
+        .sign_randomized(msg, SOLID_PQ_SIG_CONTEXT, &mut rng)
+        .map_err(|e| anyhow::anyhow!("ML-DSA-65 signing failed: {e}"))?;
+    Ok(sig.encode().to_vec())
+}
+
+/// Verifies a NIST FIPS 204 ML-DSA-65 signature over `msg` under `SOLID_PQ_SIG_CONTEXT` (`PQ-006`).
+pub fn verify_mldsa65(public_key: &[u8], msg: &[u8], signature: &[u8]) -> Result<()> {
+    let enc_pk = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa65>::try_from(public_key)
+        .map_err(|_| anyhow::anyhow!("invalid ML-DSA-65 public key length ({})", public_key.len()))?;
+    let enc_sig = ml_dsa::EncodedSignature::<ml_dsa::MlDsa65>::try_from(signature)
+        .map_err(|_| anyhow::anyhow!("invalid ML-DSA-65 signature length ({})", signature.len()))?;
+    let Some(parsed_sig) = ml_dsa::Signature::<ml_dsa::MlDsa65>::decode(&enc_sig) else {
+        bail!("malformed ML-DSA-65 signature encoding");
+    };
+    let vk = ml_dsa::VerifyingKey::<ml_dsa::MlDsa65>::decode(&enc_pk);
+    if !vk.verify_with_context(msg, SOLID_PQ_SIG_CONTEXT, &parsed_sig) {
+        bail!("ML-DSA-65 post-quantum signature verification failed");
+    }
+    Ok(())
+}
+
+/// Parses an `"mldsa65:<base64-or-hex>"` public key string into raw encoded ML-DSA-65 bytes (1952 bytes).
+pub fn parse_mldsa65_public_key(s: &str) -> Result<Vec<u8>> {
+    let raw = s
+        .strip_prefix("mldsa65:")
+        .or_else(|| s.strip_prefix("ml-dsa-65:"))
+        .unwrap_or(s)
+        .trim();
+    let bytes = if raw.len() == 1952 * 2 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
+        hex::decode(raw).context("invalid hex in ML-DSA-65 public key")?
+    } else {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(raw)
+            .context("invalid base64 in ML-DSA-65 public key")?
+    };
+    let _ = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa65>::try_from(bytes.as_slice())
+        .map_err(|_| anyhow::anyhow!("ML-DSA-65 public key must be 1952 bytes, got {}", bytes.len()))?;
+    Ok(bytes)
+}
+
+/// Formats raw encoded ML-DSA-65 verifying key bytes as `"mldsa65:<base64>"` for `solid.toml`.
+pub fn format_mldsa65_public_key(pk_bytes: &[u8]) -> String {
+    use base64::Engine;
+    format!(
+        "mldsa65:{}",
+        base64::engine::general_purpose::STANDARD.encode(pk_bytes)
+    )
+}
+
+/// Parses a 32-byte ML-DSA-65 signing seed from hex (`"mldsa65:<64-hex>"` or raw 64-hex).
+pub fn parse_mldsa65_signing_seed(hex_seed: &str) -> Result<[u8; 32]> {
+    let raw = hex_seed
+        .strip_prefix("mldsa65:")
+        .or_else(|| hex_seed.strip_prefix("ml-dsa-65:"))
+        .unwrap_or(hex_seed)
+        .trim();
+    let bytes = hex::decode(raw).context("invalid hex in ML-DSA-65 signing seed")?;
+    if bytes.len() != 32 {
+        bail!("ML-DSA-65 signing seed must be 32 bytes (64 hex chars)");
+    }
+    Ok(bytes.try_into().unwrap())
 }
 
 /// Parses an `"ed25519:<hex-or-base64>"` public key string into a `VerifyingKey`.

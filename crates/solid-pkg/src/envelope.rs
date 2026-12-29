@@ -68,6 +68,10 @@ pub struct SolidMetadata {
     pub runtime_stub: Option<RuntimeStubRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<PluginManifestMeta>,
+    /// Optional NIST FIPS 204 ML-DSA-65 post-quantum signature (`"mldsa65:<base64>"`, `PQ-006`)
+    /// over the canonical `signing_digest` (computed with `pq_signature = None` for full v1 compat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<String>,
 }
 
 /// Decoded `.solid` artifact containing portable `wasip2` component bytes,
@@ -127,6 +131,7 @@ impl SolidArtifact {
             cwasm_sha256,
             runtime_stub: None,
             plugin: None,
+            pq_signature: None,
         };
 
         let mut artifact = Self {
@@ -221,7 +226,11 @@ impl SolidArtifact {
     }
 
     fn signing_digest(&self) -> Result<[u8; 32]> {
-        let header_json = serde_json::to_vec(&self.metadata)?;
+        // Compute digest with `pq_signature` cleared so dual Ed25519 + ML-DSA-65 signatures
+        // bind the exact same canonical payload without breaking `.solid` v1 Ed25519 signatures.
+        let mut canonical_meta = self.metadata.clone();
+        canonical_meta.pq_signature = None;
+        let header_json = serde_json::to_vec(&canonical_meta)?;
         let mut hasher = Sha256::new();
         hasher.update(SOLID_MAGIC);
         hasher.update((header_json.len() as u32).to_le_bytes());
@@ -232,6 +241,40 @@ impl SolidArtifact {
         hasher.update((cwasm_slice.len() as u64).to_le_bytes());
         hasher.update(cwasm_slice);
         Ok(hasher.finalize().into())
+    }
+
+    /// Attaches a NIST FIPS 204 ML-DSA-65 post-quantum signature (`PQ-006`) to this `.solid`
+    /// artifact without disturbing any existing Ed25519 v1 signature.
+    pub fn sign_mldsa65(&mut self, seed: &[u8; 32]) -> Result<()> {
+        use base64::Engine;
+        let digest = self.signing_digest()?;
+        let sig_bytes = crate::manifest::sign_mldsa65(seed, &digest)?;
+        self.metadata.pq_signature = Some(format!(
+            "mldsa65:{}",
+            base64::engine::general_purpose::STANDARD.encode(sig_bytes)
+        ));
+        Ok(())
+    }
+
+    /// Verifies the artifact's payload hashes and NIST FIPS 204 ML-DSA-65 signature (`PQ-006`).
+    pub fn verify_mldsa65_signature(&self, pq_public_key: &[u8]) -> Result<()> {
+        use base64::Engine;
+        self.verify_payload_hashes()?;
+        let pq_sig_str = self.metadata.pq_signature.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "artifact '{}' has no ML-DSA-65 post-quantum signature",
+                self.metadata.name
+            )
+        })?;
+        let raw_b64 = pq_sig_str
+            .strip_prefix("mldsa65:")
+            .ok_or_else(|| anyhow::anyhow!("unsupported pq_signature scheme in .solid metadata"))?;
+        let sig_bytes = base64::engine::general_purpose::STANDARD
+            .decode(raw_b64.trim())
+            .context("invalid base64 in .solid pq_signature")?;
+        let digest = self.signing_digest()?;
+        crate::manifest::verify_mldsa65(pq_public_key, &digest, &sig_bytes)
+            .context("ML-DSA-65 signature verification failed for .solid artifact")
     }
 
     fn verify_payload_hashes(&self) -> Result<()> {
@@ -592,5 +635,39 @@ mod tests {
         with_orphan_stub.extend_from_slice(&(4u64).to_le_bytes());
         with_orphan_stub.extend_from_slice(b"evil");
         assert!(SolidArtifact::from_bytes(&with_orphan_stub).is_err());
+    }
+
+    #[test]
+    fn pq_006_dual_ed25519_strict_and_mldsa65_artifact_signing_roundtrip_and_tamper_rejection() {
+        let ed_sk = SigningKey::from_bytes(&[77u8; 32]);
+        let ed_vk = ed_sk.verifying_key();
+        let pq_seed = [91u8; 32];
+        let pq_pk = crate::manifest::derive_mldsa65_public_key(&pq_seed);
+
+        let mut art = SolidArtifact::build_from_bytes(
+            b"(module (func (export \"run\") (nop)))",
+            "pq-signed",
+            None,
+            Some(&ed_sk),
+        )
+        .unwrap();
+        // Attach ML-DSA-65 post-quantum signature alongside v1 Ed25519 signature.
+        art.sign_mldsa65(&pq_seed).unwrap();
+
+        let encoded = art.to_bytes().unwrap();
+        let decoded = SolidArtifact::from_bytes(&encoded).unwrap();
+        // Both classical strict Ed25519 AND post-quantum ML-DSA-65 verify cleanly!
+        decoded.verify_signature(&ed_vk).unwrap();
+        decoded.verify_mldsa65_signature(&pq_pk).unwrap();
+
+        // Wrong ML-DSA-65 public key must fail!
+        let wrong_pq_pk = crate::manifest::derive_mldsa65_public_key(&[12u8; 32]);
+        assert!(decoded.verify_mldsa65_signature(&wrong_pq_pk).is_err());
+
+        // Tampered metadata name must break BOTH Ed25519 and ML-DSA-65!
+        let mut tampered = decoded.clone();
+        tampered.metadata.name = "evil".to_string();
+        assert!(tampered.verify_signature(&ed_vk).is_err());
+        assert!(tampered.verify_mldsa65_signature(&pq_pk).is_err());
     }
 }

@@ -4,9 +4,19 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Java (`solid build --java`) · Solid</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Solid Runtime">
+  <meta property="og:title" content="Java (`solid build --java`) · Solid">
+  <meta property="og:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
   <link rel="alternate" type="text/markdown" href="/langs/java.md?raw=1">
-  <link rel="stylesheet" href="/styles.css">
-  <link rel="stylesheet" href="/reader.css">
+  <link rel="stylesheet" href="/styles.css?v=20261224c">
+  <link rel="stylesheet" href="/reader.css?v=20261224d">
   <script defer src="/lang-runner.js"></script>
 </head>
 <body class="reader">
@@ -14,7 +24,7 @@
   <header class="nav">
     <div class="nav-inner">
       <a class="brand" href="/">
-        <span class="brand-mark">S</span>
+        <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24">
         <span>Solid</span>
       </a>
       <a class="catalog" href="/langs/">Language Compilers</a>
@@ -48,7 +58,7 @@
     <div class="measure layout">
       <aside>
         <details open><summary>On this page</summary><nav aria-label="Contents"><a href="#overview">Overview</a><a href="#packaging-standard-modern-gradle">Packaging Standard (Modern Gradle)</a><a href="#type-mapping">Type Mapping</a><a href="#cli-usage">CLI Usage</a><a href="#runnable-examples">Runnable Examples</a><a href="#differences-from-official-java-javac-jvm">Differences from Official Java (javac + JVM)</a></nav></details>
-        <div class="aside-links"><a class="back" href="/langs/">← All 11 Languages</a><a class="back" href="/">← Solid Runtime Home</a></div>
+        <div class="aside-links"><a class="back" href="/langs/">← All 22 Languages</a><a class="back" href="/runtime/">← Solid Runtime Home</a></div>
       </aside>
       <article id="article">
         <dl class="metadata"><dt>CLI Flag</dt><dd><code>--java</code></dd><dt>Packaging Standard</dt><dd>Modern <strong>Gradle</strong> (<code>settings.gradle.kts</code> / <code>settings.gradle</code> multi-project <code>include(...)</code>, <code>build.gradle.kts</code> / <code>build.gradle</code>, <code>src/main/java/**/*.java</code>), with Maven <code>pom.xml</code> fallback</dd><dt>Solid Manifest Integration</dt><dd>Sibling <code>solid.toml</code> in Gradle project root</dd><dt>Compiler Backend</dt><dd>Pure-Rust Solid frontend -&gt; Canonical <code>IrProgram</code> -&gt; Compact WASI P2 (Zero JVM)</dd><dt>Browser Wasm Compiler</dt><dd><code>/compilers/solid-java.wasm</code> (lazy-loaded on demand)</dd></dl>

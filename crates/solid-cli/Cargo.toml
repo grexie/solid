@@ -20,11 +20,12 @@ gui = ["dep:solid-ui", "solid-ui/gui"]
 [dependencies]
 solid-core.workspace = true
 solid-pkg.workspace = true
+solid-native-host.workspace = true
 solid-compiler.workspace = true
 solid-crypto = { workspace = true, optional = true }
-solid-db = { workspace = true, optional = true }
-solid-onnx = { workspace = true, optional = true }
-solid-ui = { workspace = true, optional = true }
+solid-db = { workspace = true, optional = true, default-features = false }
+solid-onnx = { workspace = true, optional = true, default-features = false }
+solid-ui = { workspace = true, optional = true, default-features = false }
 tokio.workspace = true
 clap.workspace = true
 anyhow.workspace = true
@@ -33,6 +34,8 @@ tracing-subscriber.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 sha2.workspace = true
+flate2.workspace = true
+tar.workspace = true
 hmac = "0.12"
 subtle = "2.6"
 zeroize = "1.8"

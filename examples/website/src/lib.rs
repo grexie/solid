@@ -47,10 +47,51 @@ impl wasi::exports::http::incoming_handler::Guest for WebsiteServer {
             return;
         }
 
+        // Canonical clean URLs: strip `.html` extension via 308 Permanent Redirect
+        // (e.g. `/index.html` -> `/`, `/runtime.html` -> `/runtime/`, `/langs/rust.html` -> `/langs/rust/`).
+        if path == "/index.html" {
+            send_redirect(response_out, 308, "/", query);
+            return;
+        }
+        if let Some(dir) = path.strip_suffix("/index.html") {
+            let trimmed_dir = dir.trim_start_matches('/');
+            let candidate = if trimmed_dir.is_empty() {
+                "/public/index.html".to_string()
+            } else {
+                format!("/public/{trimmed_dir}/index.html")
+            };
+            if is_file(&candidate) {
+                let target = if trimmed_dir.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{trimmed_dir}/")
+                };
+                send_redirect(response_out, 308, &target, query);
+                return;
+            }
+        }
+        if let Some(stem_path) = path.strip_suffix(".html") {
+            if !(path.starts_with("/langs/") && wants_raw) {
+                let stem = stem_path.trim_start_matches('/');
+                if !stem.is_empty() && is_file(&format!("/public/{stem}.html")) {
+                    send_redirect(response_out, 308, &format!("/{stem}/"), query);
+                    return;
+                }
+            }
+        }
+
         let clean = match path {
-            "/" | "/index.html" => "/public/index.html".to_string(),
+            "/" => "/public/index.html".to_string(),
             "/skill" | "/skill/" => "/public/skill/SKILL.md".to_string(),
-            "/langs" | "/langs/" => {
+            "/langs" => {
+                if wants_raw {
+                    "/public/langs/index.md".to_string()
+                } else {
+                    send_redirect(response_out, 308, "/langs/", query);
+                    return;
+                }
+            }
+            "/langs/" => {
                 if wants_raw {
                     "/public/langs/index.md".to_string()
                 } else {
@@ -58,6 +99,7 @@ impl wasi::exports::http::incoming_handler::Guest for WebsiteServer {
                 }
             }
             p if p.starts_with("/langs/") => {
+                let has_slash = p.ends_with('/');
                 let rest = p.trim_start_matches("/langs/").trim_end_matches('/');
                 if rest.is_empty() {
                     if wants_raw {
@@ -69,17 +111,22 @@ impl wasi::exports::http::incoming_handler::Guest for WebsiteServer {
                     if wants_raw {
                         format!("/public/langs/{rest}")
                     } else {
-                        format!("/public/langs/{}.html", rest.trim_end_matches(".md"))
+                        let stem = rest.trim_end_matches(".md");
+                        if is_file(&format!("/public/langs/{stem}.html")) {
+                            send_redirect(response_out, 308, &format!("/langs/{stem}/"), query);
+                            return;
+                        }
+                        format!("/public/langs/{stem}.html")
                     }
                 } else if rest.ends_with(".html") {
-                    if wants_raw {
-                        format!("/public/langs/{}.md", rest.trim_end_matches(".html"))
-                    } else {
-                        format!("/public/langs/{rest}")
-                    }
+                    // Only reachable here when `wants_raw` is true (non-raw already redirected above).
+                    format!("/public/langs/{}.md", rest.trim_end_matches(".html"))
                 } else if !rest.contains('.') {
                     if wants_raw {
                         format!("/public/langs/{rest}.md")
+                    } else if !has_slash && is_file(&format!("/public/langs/{rest}.html")) {
+                        send_redirect(response_out, 308, &format!("/langs/{rest}/"), query);
+                        return;
                     } else {
                         format!("/public/langs/{rest}.html")
                     }
@@ -87,7 +134,32 @@ impl wasi::exports::http::incoming_handler::Guest for WebsiteServer {
                     format!("/public/langs/{rest}")
                 }
             }
-            p => format!("/public/{}", p.trim_start_matches('/')),
+            p if p.ends_with('/') => {
+                let stem = p.trim_matches('/');
+                let dir_index = format!("/public/{stem}/index.html");
+                let flat_html = format!("/public/{stem}.html");
+                if is_file(&dir_index) {
+                    dir_index
+                } else if is_file(&flat_html) {
+                    flat_html
+                } else {
+                    dir_index
+                }
+            }
+            p => {
+                let trimmed = p.trim_start_matches('/');
+                let direct = format!("/public/{trimmed}");
+                if is_file(&direct) {
+                    direct
+                } else if is_file(&format!("/public/{trimmed}/index.html"))
+                    || is_file(&format!("/public/{trimmed}.html"))
+                {
+                    send_redirect(response_out, 308, &format!("/{trimmed}/"), query);
+                    return;
+                } else {
+                    direct
+                }
+            }
         };
 
         match (fs::metadata(&clean), File::open(&clean)) {
@@ -107,12 +179,34 @@ impl wasi::exports::http::incoming_handler::Guest for WebsiteServer {
     }
 }
 
+fn is_file(path: &str) -> bool {
+    fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
+}
+
+fn send_redirect(out: ResponseOutparam, status: u16, target: &str, query: &str) {
+    let location = if query.is_empty() {
+        target.to_string()
+    } else {
+        format!("{target}?{query}")
+    };
+    let headers = Fields::new();
+    let _ = headers.set(&"location".to_string(), &[location.into_bytes()]);
+    let _ = headers.set(&"content-length".to_string(), &[b"0".to_vec()]);
+    let _ = headers.set(&"x-powered-by".to_string(), &[b"solid-wasip2".to_vec()]);
+
+    let resp = OutgoingResponse::new(headers);
+    let _ = resp.set_status_code(status);
+    let ob = resp.body().expect("outgoing body");
+    ResponseOutparam::set(out, Ok(resp));
+    let _ = OutgoingBody::finish(ob, None);
+}
+
 fn content_type_for(path: &str) -> &'static str {
     if path.ends_with(".html") {
         "text/html; charset=utf-8"
     } else if path.ends_with(".css") {
         "text/css; charset=utf-8"
-    } else if path.ends_with(".js") {
+    } else if path.ends_with(".js") || path.ends_with(".mjs") {
         "application/javascript; charset=utf-8"
     } else if path.ends_with(".json") {
         "application/json; charset=utf-8"

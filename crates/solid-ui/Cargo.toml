@@ -5,15 +5,36 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+name = "solid_ui"
+crate-type = ["rlib", "cdylib"]
+
 [features]
-default = []
-gui = []
+default = ["wasmtime-host", "native-plugin", "native-os"]
+wasmtime-host = [
+    "dep:solid-core",
+    "dep:wasmtime",
+    "dep:tokio",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:anyhow",
+    "dep:thiserror",
+    "dep:tracing",
+]
+native-plugin = ["wasmtime-host", "dep:solid-native-abi"]
+gui = ["wasmtime-host", "native-os"]
+native-os = []
 
 [dependencies]
-solid-core.workspace = true
-wasmtime.workspace = true
-tokio.workspace = true
-serde.workspace = true
-anyhow.workspace = true
-thiserror.workspace = true
-tracing.workspace = true
+solid-core = { workspace = true, optional = true }
+solid-native-abi = { workspace = true, optional = true }
+wasmtime = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+anyhow = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+wat.workspace = true

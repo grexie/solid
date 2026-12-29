@@ -25,6 +25,17 @@ LANGS=(
   cs
   vb
   ruby
+  fortran
+  haskell
+  apl
+  cobol
+  kotlin
+  zig
+  erlang
+  lua
+  pascal
+  ada
+  prolog
 )
 
 for lang in "${LANGS[@]}"; do

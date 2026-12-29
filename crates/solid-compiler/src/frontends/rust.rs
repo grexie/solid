@@ -433,35 +433,98 @@ fn parse_rust_stmt(cur: &mut TokenCursor) -> CompilerResult<LangStmt> {
     if cur.eat_kw("for") {
         let var = cur.expect_ident()?;
         cur.eat_kw("in");
-        let start = parse_brace_expr(cur, false)?;
-        if cur.eat(&TokKind::DotDotEq) {
-            let end = parse_brace_expr(cur, false)?;
-            let body = parse_rust_block(cur)?;
-            return Ok(LangStmt::ForRange {
-                var,
-                start,
-                end,
-                inclusive: true,
-                step: None,
-                body,
-            });
+        // Support both `for i in a..=b` and parenthesized ranges with iterator adaptors
+        // such as `for i in (3..=((n as f64).sqrt() as u64)).step_by(2)` and `(0..n).rev()`.
+        let mut range_parts: Option<(LangExpr, LangExpr, bool)> = None;
+        if matches!(cur.peek(), TokKind::LParen) {
+            let saved = cur.pos;
+            cur.bump(); // consume '('
+            if let Ok(st) = parse_brace_expr(cur, false) {
+                let inc = if cur.eat(&TokKind::DotDotEq) {
+                    Some(true)
+                } else if cur.eat(&TokKind::DotDot) {
+                    Some(false)
+                } else {
+                    None
+                };
+                if let Some(inclusive) = inc {
+                    let end = parse_brace_expr(cur, false)?;
+                    cur.expect(&TokKind::RParen)?;
+                    range_parts = Some((st, end, inclusive));
+                } else {
+                    cur.pos = saved;
+                }
+            } else {
+                cur.pos = saved;
+            }
         }
-        if cur.eat(&TokKind::DotDot) {
-            let end = parse_brace_expr(cur, false)?;
+        let mut fallback_iter: Option<LangExpr> = None;
+        if range_parts.is_none() {
+            let start = parse_brace_expr(cur, false)?;
+            if cur.eat(&TokKind::DotDotEq) {
+                let end = parse_brace_expr(cur, false)?;
+                range_parts = Some((start, end, true));
+            } else if cur.eat(&TokKind::DotDot) {
+                let end = parse_brace_expr(cur, false)?;
+                range_parts = Some((start, end, false));
+            } else {
+                fallback_iter = Some(start);
+            }
+        }
+        if let Some((mut start, mut end, mut inclusive)) = range_parts {
+            let mut step: Option<LangExpr> = None;
+            let mut reversed = false;
+            while cur.eat(&TokKind::Dot) {
+                let method = cur.expect_ident()?;
+                cur.expect(&TokKind::LParen)?;
+                if method == "step_by" {
+                    let s = parse_brace_expr(cur, true)?;
+                    cur.expect(&TokKind::RParen)?;
+                    step = Some(s);
+                } else if method == "rev" {
+                    cur.expect(&TokKind::RParen)?;
+                    reversed = !reversed;
+                } else {
+                    // Skip any other zero/single-arg no-op range adaptor cleanly
+                    if !matches!(cur.peek(), TokKind::RParen) {
+                        let _ = parse_brace_expr(cur, true)?;
+                    }
+                    cur.expect(&TokKind::RParen)?;
+                }
+            }
+            if reversed {
+                let orig_start = start;
+                let orig_end = end;
+                start = if inclusive {
+                    orig_end
+                } else {
+                    LangExpr::Binary(
+                        crate::ir::BinaryOp::Sub,
+                        Box::new(orig_end),
+                        Box::new(LangExpr::Int64(1)),
+                    )
+                };
+                end = orig_start;
+                inclusive = true;
+                step = Some(match step {
+                    Some(s) => LangExpr::Unary(crate::ir::UnaryOp::Neg, Box::new(s)),
+                    None => LangExpr::Int64(-1),
+                });
+            }
             let body = parse_rust_block(cur)?;
             return Ok(LangStmt::ForRange {
                 var,
                 start,
                 end,
-                inclusive: false,
-                step: None,
+                inclusive,
+                step,
                 body,
             });
         }
         let body = parse_rust_block(cur)?;
         return Ok(LangStmt::ForEach {
             var,
-            iter: start,
+            iter: fallback_iter.unwrap(),
             body,
         });
     }

@@ -577,8 +577,92 @@ pub(crate) fn attach_optional_extensions(supervisor: &Supervisor, ui_mode: UiMod
     {
         supervisor.add_extension(Arc::new(solid_crypto::CryptoExtension::default()));
     }
+
+    let prefer_native = std::env::var("SOLID_PREFER_NATIVE_PLUGINS")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false);
+
+    // Discover & lazily initialize native DLL plugins (.dylib / .so / .dll) alongside static built-ins.
+    let assets = solid_native_host::NativeAssetRegistry::new();
+    if let Ok(raw_assets) = std::env::var("SOLID_NATIVE_ASSETS") {
+        for entry in raw_assets.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((id, path)) = entry.split_once('=') {
+                if let Ok(bytes) = std::fs::read(path.trim()) {
+                    assets.register(id.trim(), bytes);
+                }
+            }
+        }
+    }
+
+    let mut native_configs: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    if let Ok(db_path) = std::env::var("SOLID_DB_PATH") {
+        if !db_path.trim().is_empty() {
+            native_configs.insert(
+                "solid-db".to_string(),
+                serde_json::json!({ "path": db_path }).to_string(),
+            );
+        }
+    }
+    let ui_mode_str = match ui_mode {
+        UiModeArg::Cli => "cli",
+        UiModeArg::Dom => "dom",
+        UiModeArg::Mock => "mock",
+    };
+    native_configs.insert(
+        "solid-ui".to_string(),
+        serde_json::json!({ "mode": ui_mode_str }).to_string(),
+    );
+    if let Ok(gpu_backend) = std::env::var("SOLID_GPU_BACKEND") {
+        if !gpu_backend.trim().is_empty() {
+            native_configs.insert(
+                "solid-gpu".to_string(),
+                serde_json::json!({ "backend": gpu_backend }).to_string(),
+            );
+        }
+    }
+    if let Ok(allow_models) = std::env::var("SOLID_ONNX_ALLOW_MODELS") {
+        let models: Vec<String> = allow_models
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        if !models.is_empty() {
+            native_configs.insert(
+                "solid-onnx".to_string(),
+                serde_json::json!({ "allow_models": models }).to_string(),
+            );
+        }
+    }
+
+    let mut static_interfaces: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let native_host = solid_native_host::NativePluginHost::discover_default(assets).ok();
+
+    if let Some(ref nh) = native_host {
+        if let Ok(explicit) = std::env::var("SOLID_NATIVE_PLUGINS") {
+            for raw_path in explicit.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let p = Path::new(raw_path);
+                let _ = nh.load_library(p, "{}");
+            }
+        }
+    }
+
+    // Track which interfaces native plugins will supply when `prefer_native` is enabled.
+    let mut native_supplied: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if prefer_native {
+        if let Some(ref nh) = native_host {
+            let loaded = nh.load_all_discovered(&native_configs, &std::collections::HashSet::new());
+            for p in &loaded {
+                for iface in &p.descriptor.manifest.interfaces {
+                    native_supplied.insert(iface.clone());
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "db")]
-    {
+    if !native_supplied.contains("solid:db/store@0.1.0") {
         let provider = match std::env::var("SOLID_DB_PATH").ok().filter(|s| !s.is_empty()) {
             Some(path) => solid_db::SqliteDbProvider::open(path)
                 .expect("failed to open SOLID_DB_PATH sqlite database"),
@@ -587,16 +671,18 @@ pub(crate) fn attach_optional_extensions(supervisor: &Supervisor, ui_mode: UiMod
         };
         let guarded = solid_db::GuardedDb::new(Arc::new(provider), solid_db::DbPolicy::default());
         supervisor.add_extension(Arc::new(solid_db::DbExtension::new(guarded)));
+        static_interfaces.insert("solid:db/store@0.1.0".to_string());
     }
     #[cfg(feature = "ml")]
-    {
+    if !native_supplied.contains("solid:ml/inference@0.1.0") {
         supervisor.add_extension(Arc::new(solid_onnx::MlExtension::with_mock_backend(
             solid_onnx::ModelRegistry::new(),
             solid_onnx::MlPolicy::Deny,
         )));
+        static_interfaces.insert("solid:ml/inference@0.1.0".to_string());
     }
     #[cfg(feature = "gui")]
-    {
+    if !native_supplied.contains("solid:ui/widgets@0.1.0") {
         let ext = match ui_mode {
             UiModeArg::Cli => solid_ui::UiExtension::cli_mode(),
             UiModeArg::Dom => {
@@ -611,9 +697,20 @@ pub(crate) fn attach_optional_extensions(supervisor: &Supervisor, ui_mode: UiMod
             }
         };
         supervisor.add_extension(Arc::new(ext));
+        static_interfaces.insert("solid:ui/widgets@0.1.0".to_string());
     }
     #[cfg(not(feature = "gui"))]
     let _ = ui_mode;
+
+    if let Some(nh) = native_host {
+        nh.load_all_discovered(&native_configs, &static_interfaces);
+        if !nh.list_loaded().is_empty() {
+            supervisor.add_extension(Arc::new(nh.extension(
+                solid_native_host::NativePolicy::AllowAll,
+                static_interfaces,
+            )));
+        }
+    }
 }
 
 async fn boot_embedded_bundle(
@@ -622,14 +719,22 @@ async fn boot_embedded_bundle(
     extra_args: Vec<String>,
 ) -> Result<()> {
     if verify_sig {
+        let mut verified_any = false;
         if let Ok(trusted_str) = std::env::var("SOLID_TRUSTED_KEY") {
             if !trusted_str.trim().is_empty() {
                 let vk = solid_pkg::parse_ed25519_public_key(&trusted_str)?;
-                bundle.verify(Some(&vk))?;
-            } else {
-                bundle.verify_self_signed()?;
+                bundle.verify_required(&vk)?;
+                verified_any = true;
             }
-        } else {
+        }
+        if let Ok(trusted_pq_str) = std::env::var("SOLID_TRUSTED_PQ_KEY") {
+            if !trusted_pq_str.trim().is_empty() {
+                let pq_pk = solid_pkg::parse_mldsa65_public_key(&trusted_pq_str)?;
+                bundle.verify_mldsa65(&pq_pk)?;
+                verified_any = true;
+            }
+        }
+        if !verified_any {
             bundle.verify_self_signed()?;
         }
     }
@@ -803,6 +908,7 @@ async fn cmd_run(
                 sig_flags: 0,
                 signature: [0u8; 64],
             },
+            pq_signature: None,
         };
         return boot_embedded_bundle(virtual_bundle, false, args).await;
     }
@@ -856,6 +962,13 @@ async fn cmd_run(
         .with_env(std::env::vars().collect())
         .with_fs_policy(fs_policy)
         .with_net_policy(net_policy);
+    if sandbox {
+        spec = spec.with_state_init(|st| {
+            st.insert_extension(solid_native_host::WorkerNativePolicy::new(
+                solid_native_host::NativePolicy::Deny,
+            ));
+        });
+    }
     if let Some(f) = fuel {
         spec = spec.with_fuel(f);
     }
@@ -1875,6 +1988,200 @@ impl TargetPlatform {
     }
 }
 
+const MAX_STUB_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_STUB_BINARY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Creates an isolated owner-only (`0700` on Unix) temporary directory with a CSPRNG suffix
+/// so predictable `/tmp` paths cannot be pre-created or raced (`SOLID-017`).
+fn create_isolated_temp_dir(prefix: &str) -> Result<PathBuf> {
+    let mut rnd = [0u8; 16];
+    getrandom::getrandom(&mut rnd)
+        .map_err(|e| anyhow::anyhow!("OS CSPRNG unavailable while creating temp dir: {e}"))?;
+    let name = format!("{prefix}-{}-{}", std::process::id(), hex::encode(rnd));
+    let dir = std::env::temp_dir().join(name);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .with_context(|| format!("failed to create isolated temp dir '{}'", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(&dir)
+            .with_context(|| format!("failed to create isolated temp dir '{}'", dir.display()))?;
+    }
+    Ok(dir)
+}
+
+/// Cryptographically verifies a downloaded runtime stub archive before extraction (`SOLID-017`).
+///
+/// Fails closed unless at least one of the following holds:
+/// 1. `expected_sha256` matches the archive's SHA-256 digest (constant-time comparison).
+/// 2. `verifying_key` + `sig_bytes` pass strict Ed25519 verification (`verify_strict`).
+/// 3. `allow_unverified` is explicitly enabled (`SOLID_ALLOW_UNVERIFIED_STUB=1`).
+fn verify_stub_archive_bytes(
+    archive_bytes: &[u8],
+    expected_sha256: Option<&str>,
+    verifying_key: Option<&ed25519_dalek::VerifyingKey>,
+    sig_bytes: Option<&[u8]>,
+    allow_unverified: bool,
+) -> Result<()> {
+    use subtle::ConstantTimeEq;
+
+    let actual_sha: [u8; 32] = Sha256::digest(archive_bytes).into();
+    let actual_hex = hex::encode(actual_sha);
+    let mut verified = false;
+
+    if let Some(expected_hex) = expected_sha256 {
+        let cleaned = expected_hex
+            .trim()
+            .strip_prefix("sha256:")
+            .unwrap_or(expected_hex.trim());
+        let expected_raw = hex::decode(cleaned)
+            .with_context(|| format!("invalid hex in SOLID_STUB_SHA256 '{expected_hex}'"))?;
+        if expected_raw.len() != 32 {
+            bail!("SOLID_STUB_SHA256 must be a 32-byte (64-hex-char) SHA-256 digest");
+        }
+        if !bool::from(actual_sha.ct_eq(expected_raw.as_slice())) {
+            bail!(
+                "runtime stub archive SHA-256 mismatch: expected {cleaned}, got {actual_hex}"
+            );
+        }
+        verified = true;
+    }
+
+    if let Some(vk) = verifying_key {
+        let raw_sig = sig_bytes.ok_or_else(|| {
+            anyhow::anyhow!(
+                "SOLID_STUB_VERIFYING_KEY is set but runtime stub .sig signature is missing"
+            )
+        })?;
+        let sig_arr: [u8; 64] = if raw_sig.len() == 64 {
+            raw_sig.try_into().unwrap()
+        } else {
+            let s = std::str::from_utf8(raw_sig)
+                .context("runtime stub signature must be 64 raw bytes or 128 hex chars")?
+                .trim();
+            let decoded = hex::decode(s).context("invalid hex in runtime stub signature")?;
+            decoded
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("Ed25519 signature must be 64 bytes"))?
+        };
+        let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
+        vk.verify_strict(archive_bytes, &sig)
+            .context("runtime stub archive Ed25519 strict signature verification failed")?;
+        verified = true;
+    }
+
+    if !verified {
+        if allow_unverified {
+            eprintln!(
+                "WARNING: SOLID_ALLOW_UNVERIFIED_STUB=1 set — skipping cryptographic verification for downloaded stub (sha256={actual_hex})"
+            );
+            return Ok(());
+        }
+        bail!(
+            "refusing to extract unverified remote runtime stub (sha256={actual_hex}). \
+             Supply --stub <local-path>, pin SOLID_STUB_SHA256=<sha256>, pin SOLID_STUB_VERIFYING_KEY=ed25519:<key>, \
+             or set SOLID_ALLOW_UNVERIFIED_STUB=1 to explicitly opt in."
+        );
+    }
+
+    Ok(())
+}
+
+/// Safely extracts a single matching binary directly into memory from a `.tar.gz` archive
+/// without writing untrusted paths to disk, rejecting Tar-Slip (`..`), absolute paths,
+/// symlinks, hardlinks, device nodes, and decompression bombs (`SOLID-017`).
+fn extract_stub_binary_from_targz(
+    tgz_bytes: &[u8],
+    candidate_names: &[&str],
+    max_binary_bytes: usize,
+) -> Result<Vec<u8>> {
+    use std::io::Read;
+    use std::path::Component;
+
+    let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(tgz_bytes));
+    let limited = gz.take((MAX_STUB_ARCHIVE_BYTES + 1) as u64);
+    let mut archive = tar::Archive::new(limited);
+    let entries = archive
+        .entries()
+        .context("failed to parse runtime stub tar.gz archive")?;
+
+    let mut found: Option<Vec<u8>> = None;
+    for entry_res in entries {
+        let mut entry = entry_res.context("corrupt entry in runtime stub archive")?;
+        let entry_type = entry.header().entry_type();
+        // Reject symlinks, hardlinks, FIFOs, character/block devices, and GNU extensions!
+        if !(entry_type.is_file() || entry_type.is_dir()) {
+            bail!(
+                "runtime stub archive contains disallowed non-regular entry type ({entry_type:?})"
+            );
+        }
+
+        let path = entry
+            .path()
+            .context("invalid path in runtime stub archive")?
+            .into_owned();
+        let path_str = path.to_string_lossy();
+        if path_str.contains('\0') || path_str.contains('\\') {
+            bail!("runtime stub archive entry contains invalid characters: '{path_str}'");
+        }
+        let mut clean_components: Vec<String> = Vec::new();
+        for comp in path.components() {
+            match comp {
+                Component::Normal(s) => clean_components.push(s.to_string_lossy().into_owned()),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    bail!(
+                        "runtime stub archive entry escapes extraction root (Tar-Slip blocked): '{path_str}'"
+                    );
+                }
+            }
+        }
+
+        if !entry_type.is_file() || clean_components.is_empty() {
+            continue;
+        }
+        // Only match top-level or single-nested binary matching expected candidate filename.
+        let file_name = clean_components.last().map(String::as_str).unwrap_or("");
+        if found.is_none()
+            && clean_components.len() <= 2
+            && candidate_names.contains(&file_name)
+        {
+            let size = entry
+                .header()
+                .size()
+                .context("failed to read tar entry size")?;
+            if size as usize > max_binary_bytes {
+                bail!(
+                    "runtime stub binary '{file_name}' size {size} exceeds limit ({max_binary_bytes} bytes)"
+                );
+            }
+            let mut buf = Vec::with_capacity((size as usize).min(1024 * 1024));
+            (&mut entry)
+                .take((max_binary_bytes + 1) as u64)
+                .read_to_end(&mut buf)
+                .context("failed to read runtime stub binary from archive")?;
+            if buf.len() > max_binary_bytes {
+                bail!(
+                    "runtime stub binary '{file_name}' decompressed size exceeds limit ({max_binary_bytes} bytes)"
+                );
+            }
+            found = Some(buf);
+        }
+    }
+
+    found.ok_or_else(|| {
+        anyhow::anyhow!(
+            "downloaded runtime stub archive did not contain any of {:?}",
+            candidate_names
+        )
+    })
+}
+
 fn resolve_target_stub(platform: TargetPlatform, explicit_stub: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(p) = explicit_stub {
         let head = std::fs::read(&p)
@@ -1922,24 +2229,32 @@ fn resolve_target_stub(platform: TargetPlatform, explicit_stub: Option<PathBuf>)
         }
     }
 
-    // Download official prebuilt runtime stub for the requested platform and cache it.
-    let base_url = std::env::var("SOLID_BASE_URL")
+    // Download official prebuilt runtime stub for the requested platform into an isolated `0700`
+    // temp directory, cryptographically verify it BEFORE extraction, and unpack safely in-process (`SOLID-017`).
+    let raw_base_url = std::env::var("SOLID_BASE_URL")
         .unwrap_or_else(|_| "https://solid.grexie.com".to_string());
-    let base_url = base_url.trim_end_matches('/');
+    let base_url = validate_stub_base_url(&raw_base_url)?;
     let url = format!("{base_url}/downloads/solid-{}.tar.gz", platform.slug());
+
+    let expected_sha256 = std::env::var("SOLID_STUB_SHA256")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let verifying_key = std::env::var("SOLID_STUB_VERIFYING_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| solid_pkg::parse_ed25519_public_key(&s))
+        .transpose()?;
+    let allow_unverified = std::env::var("SOLID_ALLOW_UNVERIFIED_STUB")
+        .ok()
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        .unwrap_or(false);
 
     eprintln!(
         "solid pkg: downloading runtime stub for {} from {}...",
         platform.label(),
         url
     );
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "solid-stub-{}-{}",
-        platform.slug(),
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir)?;
+    let tmp_dir = create_isolated_temp_dir(&format!("solid-stub-{}", platform.slug()))?;
     let tgz_path = tmp_dir.join("stub.tar.gz");
 
     let mut curl = std::process::Command::new("curl");
@@ -1947,8 +2262,10 @@ fn resolve_target_stub(platform: TargetPlatform, explicit_stub: Option<PathBuf>)
         curl.args(["--proto", "=https", "--tlsv1.2"]);
     }
     let status = curl
-        .args(["-fsSL", &url, "-o"])
+        .args(["-fsSL", "-o"])
         .arg(&tgz_path)
+        .arg("--")
+        .arg(&url)
         .status()
         .context("failed to invoke curl to fetch target platform runtime stub")?;
     if !status.success() {
@@ -1960,38 +2277,64 @@ fn resolve_target_stub(platform: TargetPlatform, explicit_stub: Option<PathBuf>)
         );
     }
 
-    let extract_dir = tmp_dir.join("extract");
-    std::fs::create_dir_all(&extract_dir)?;
-    let tar_ok = std::process::Command::new("tar")
-        .args(["-xzf"])
-        .arg(&tgz_path)
-        .arg("-C")
-        .arg(&extract_dir)
-        .status()
-        .context("failed to invoke tar to extract target platform runtime stub")?;
-    if !tar_ok.success() {
+    let tgz_bytes = std::fs::read(&tgz_path)
+        .context("failed to read downloaded runtime stub archive")?;
+
+    let sig_bytes = if verifying_key.is_some() {
+        let sig_url = format!("{url}.sig");
+        let sig_path = tmp_dir.join("stub.tar.gz.sig");
+        let mut sig_curl = std::process::Command::new("curl");
+        if base_url.starts_with("https://") {
+            sig_curl.args(["--proto", "=https", "--tlsv1.2"]);
+        }
+        let sig_ok = sig_curl
+            .args(["-fsSL", "-o"])
+            .arg(&sig_path)
+            .arg("--")
+            .arg(&sig_url)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !sig_ok {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            bail!(
+                "failed to download Ed25519 signature for runtime stub from {}",
+                sig_url
+            );
+        }
+        Some(std::fs::read(&sig_path)?)
+    } else {
+        None
+    };
+
+    if let Err(e) = verify_stub_archive_bytes(
+        &tgz_bytes,
+        expected_sha256.as_deref(),
+        verifying_key.as_ref(),
+        sig_bytes.as_deref(),
+        allow_unverified,
+    ) {
         let _ = std::fs::remove_dir_all(&tmp_dir);
-        bail!("failed to extract runtime stub archive from {}", url);
+        return Err(e);
     }
 
     let bin_name = if platform.is_windows() { "solid.exe" } else { "solid" };
-    let mut found: Option<PathBuf> = None;
-    for candidate in [
-        extract_dir.join(bin_name),
-        extract_dir.join(&stub_filename),
-    ] {
-        if candidate.is_file() {
-            found = Some(candidate);
-            break;
+    let bin_bytes = match extract_stub_binary_from_targz(
+        &tgz_bytes,
+        &[bin_name, stub_filename.as_str()],
+        MAX_STUB_BINARY_BYTES,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(e);
         }
-    }
-    let Some(src_bin) = found else {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        bail!("downloaded archive {} did not contain '{}'", url, bin_name);
     };
 
-    let bin_bytes = std::fs::read(&src_bin)?;
-    platform.verify_binary_magic(&bin_bytes)?;
+    if let Err(e) = platform.verify_binary_magic(&bin_bytes) {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(e);
+    }
     if let Some(parent) = cache_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -2423,22 +2766,36 @@ async fn cmd_plugins(
     warm: bool,
     args: Vec<String>,
 ) -> Result<()> {
+    let native_host = solid_native_host::NativePluginHost::discover_default(
+        solid_native_host::NativeAssetRegistry::new(),
+    )
+    .ok();
+
     if let Some(plugin_name) = name {
-        let plugin = plugin_host.ensure_loaded(&plugin_name)?;
-        let mut guest_args = vec![plugin.descriptor.name.clone()];
-        guest_args.extend(args);
-        let (outcome, stdout, stderr) = plugin_host
-            .run_plugin_raw(&plugin, guest_args, FsPolicy::inherit_cwd()?)
-            .await?;
-        if !stdout.is_empty() {
-            use std::io::Write;
-            std::io::stdout().write_all(&stdout)?;
+        if let Ok(plugin) = plugin_host.ensure_loaded(&plugin_name) {
+            let mut guest_args = vec![plugin.descriptor.name.clone()];
+            guest_args.extend(args);
+            let (outcome, stdout, stderr) = plugin_host
+                .run_plugin_raw(&plugin, guest_args, FsPolicy::inherit_cwd()?)
+                .await?;
+            if !stdout.is_empty() {
+                use std::io::Write;
+                std::io::stdout().write_all(&stdout)?;
+            }
+            if !stderr.is_empty() {
+                use std::io::Write;
+                std::io::stderr().write_all(&stderr)?;
+            }
+            return handle_outcome(&outcome);
         }
-        if !stderr.is_empty() {
-            use std::io::Write;
-            std::io::stderr().write_all(&stderr)?;
+        if let Some(ref nh) = native_host {
+            if let Ok(native) = nh.ensure_loaded(&plugin_name, "{}") {
+                let out = native.run_cli(&args)?;
+                print!("{out}");
+                return Ok(());
+            }
         }
-        return handle_outcome(&outcome);
+        bail!("plugin '{plugin_name}' not found (checked Wasm .solid-plugin and native host plugins)");
     }
 
     if warm {
@@ -2465,7 +2822,7 @@ async fn cmd_plugins(
     let list = plugin_host.list_descriptors();
     println!("Plugin search dirs: {:?}", plugin_host.plugin_dirs());
     println!("Precompiled .csolid cache dir: {}", plugin_host.cache_dir().display());
-    println!("Discovered plugins: {} (header-only enumeration; compiled on demand)", list.len());
+    println!("Discovered Wasm plugins: {} (header-only enumeration; compiled on demand)", list.len());
     for d in list {
         let flags = d
             .manifest
@@ -2489,6 +2846,40 @@ async fn cmd_plugins(
             flags,
             desc
         );
+    }
+
+    if let Some(ref nh) = native_host {
+        let native_list = nh.list_discovered();
+        println!("Native plugin search dirs: {:?}", nh.search_dirs());
+        println!(
+            "Discovered native DLL plugins: {} (.{})",
+            native_list.len(),
+            solid_native_host::native_dylib_extension()
+        );
+        for d in native_list {
+            let ifaces = d.manifest.interfaces.join(", ");
+            let cmds = if d.manifest.cli_commands.is_empty() {
+                String::new()
+            } else {
+                format!(" cli=[{}]", d.manifest.cli_commands.join(", "))
+            };
+            let mt = if d.manifest.requires_main_thread {
+                " [main-thread]"
+            } else {
+                ""
+            };
+            println!(
+                "  - {} [native:{}] sha256={}... size={}B wit=[{}]{}{} — {}",
+                d.name,
+                d.manifest.kind,
+                &d.sha256_hex[..12.min(d.sha256_hex.len())],
+                d.file_bytes,
+                ifaces,
+                cmds,
+                mt,
+                d.manifest.description
+            );
+        }
     }
     Ok(())
 }
@@ -2644,4 +3035,150 @@ fn cmd_keygen() -> Result<()> {
     println!("public_key = \"{}\"", format_ed25519_public_key(&vk));
     println!("signing_key_hex = \"{}\"", hex::encode(sk.to_bytes()));
     Ok(())
+}
+
+/// Validates `SOLID_BASE_URL` before passing it to `curl`, preventing option injection
+/// (leading `-`), non-HTTP(S) schemes (`file://`, `ftp://`, `gopher://`), control characters,
+/// whitespace, and empty authorities (`SOLID-017`).
+fn validate_stub_base_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        bail!("SOLID_BASE_URL must not be empty");
+    }
+    if trimmed.starts_with('-') {
+        bail!("SOLID_BASE_URL must not start with '-'");
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        bail!("SOLID_BASE_URL must not contain control characters or whitespace");
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else {
+        bail!("SOLID_BASE_URL must use https:// or http:// scheme");
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        bail!("SOLID_BASE_URL has invalid host/authority");
+    }
+    Ok(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn build_raw_targz(entry_name: &str, entry_type: tar::EntryType, data: &[u8]) -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut tar_bytes = Vec::new();
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(entry_type);
+            hdr.set_size(if entry_type.is_file() { data.len() as u64 } else { 0 });
+            hdr.set_mode(0o755);
+            // Write raw path directly into header name field so we can test `..` and `/` paths.
+            let name_bytes = entry_name.as_bytes();
+            let raw = hdr.as_gnu_mut().unwrap();
+            raw.name[..name_bytes.len()].copy_from_slice(name_bytes);
+            hdr.set_cksum();
+            tar_bytes.extend_from_slice(hdr.as_bytes());
+            if entry_type.is_file() {
+                tar_bytes.extend_from_slice(data);
+                let pad = (512 - (data.len() % 512)) % 512;
+                tar_bytes.extend(std::iter::repeat_n(0u8, pad));
+            }
+            tar_bytes.extend(std::iter::repeat_n(0u8, 1024)); // EOF blocks
+            use std::io::Write;
+            gz.write_all(&tar_bytes).unwrap();
+        }
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn solid_017_stub_extractor_rejects_tar_slip_absolute_paths_and_symlinks() {
+        // 1. Valid archive extracts cleanly into memory.
+        let good = build_raw_targz("solid", tar::EntryType::Regular, b"\x7fELFstub");
+        let extracted = extract_stub_binary_from_targz(&good, &["solid"], 1024 * 1024).unwrap();
+        assert_eq!(extracted, b"\x7fELFstub");
+
+        // 2. Tar-Slip `../` path MUST be rejected!
+        let slip = build_raw_targz("../evil/solid", tar::EntryType::Regular, b"\x7fELF");
+        assert!(
+            extract_stub_binary_from_targz(&slip, &["solid"], 1024 * 1024).is_err(),
+            "Tar-Slip '../' entry must be rejected"
+        );
+
+        // 3. Absolute path `/etc/solid` MUST be rejected!
+        let abs = build_raw_targz("/etc/solid", tar::EntryType::Regular, b"\x7fELF");
+        assert!(
+            extract_stub_binary_from_targz(&abs, &["solid"], 1024 * 1024).is_err(),
+            "absolute tar path must be rejected"
+        );
+
+        // 4. Symlink entry MUST be rejected!
+        let sym = build_raw_targz("solid", tar::EntryType::Symlink, b"");
+        assert!(
+            extract_stub_binary_from_targz(&sym, &["solid"], 1024 * 1024).is_err(),
+            "symlink entry in stub tar must be rejected"
+        );
+
+        // 5. Hardlink entry MUST be rejected!
+        let hard = build_raw_targz("solid", tar::EntryType::Link, b"");
+        assert!(
+            extract_stub_binary_from_targz(&hard, &["solid"], 1024 * 1024).is_err(),
+            "hardlink entry in stub tar must be rejected"
+        );
+    }
+
+    #[test]
+    fn solid_017_stub_verifier_fails_closed_and_enforces_sha256_and_ed25519_strict() {
+        let payload = b"fake-stub-targz-bytes";
+        let good_sha = hex::encode(Sha256::digest(payload));
+        let bad_sha = "0".repeat(64);
+
+        // 1. No digest, no verifying key, allow_unverified=false -> MUST fail closed!
+        assert!(verify_stub_archive_bytes(payload, None, None, None, false).is_err());
+
+        // 2. Wrong SHA-256 -> MUST fail!
+        assert!(verify_stub_archive_bytes(payload, Some(&bad_sha), None, None, false).is_err());
+
+        // 3. Correct SHA-256 -> succeeds!
+        verify_stub_archive_bytes(payload, Some(&good_sha), None, None, false).unwrap();
+
+        // 4. Ed25519 strict signature check: valid passes, tampered fails!
+        let sk = SigningKey::from_bytes(&[33u8; 32]);
+        let vk = sk.verifying_key();
+        let sig = sk.sign(payload);
+        verify_stub_archive_bytes(payload, None, Some(&vk), Some(&sig.to_bytes()), false).unwrap();
+        assert!(
+            verify_stub_archive_bytes(b"tampered", None, Some(&vk), Some(&sig.to_bytes()), false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn solid_017_stub_base_url_validation_blocks_injection_and_non_http_schemes() {
+        assert_eq!(
+            validate_stub_base_url("https://solid.grexie.com/").unwrap(),
+            "https://solid.grexie.com"
+        );
+        assert_eq!(
+            validate_stub_base_url("http://127.0.0.1:8080/mirror/").unwrap(),
+            "http://127.0.0.1:8080/mirror"
+        );
+        // Option injection, file://, ftp://, control chars, whitespace, empty host, userinfo
+        assert!(validate_stub_base_url("-K /etc/passwd").is_err());
+        assert!(validate_stub_base_url("--config=evil").is_err());
+        assert!(validate_stub_base_url("file:///etc/passwd").is_err());
+        assert!(validate_stub_base_url("ftp://evil.example").is_err());
+        assert!(validate_stub_base_url("https://evil.example\n-o /tmp/pwn").is_err());
+        assert!(validate_stub_base_url("https://evil.example -o /tmp/pwn").is_err());
+        assert!(validate_stub_base_url("https://").is_err());
+        assert!(validate_stub_base_url("https://user@evil.example").is_err());
+    }
 }

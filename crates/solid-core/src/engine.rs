@@ -1,11 +1,13 @@
-use crate::chain::{validate_chain_wasm, ChainConfig};
+use crate::chain::{instrument_chain_wasm, validate_chain_wasm, ChainConfig};
 use crate::error::{SolidError, SolidResult};
 use crate::metering::MeteringConfig;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use wasmtime::component::Component;
-use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig};
+use wasmtime::{
+    Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, WasmBacktraceDetails,
+};
 
 /// Shared Wasmtime engine with optional deterministic fuel metering and epoch interruption.
 #[derive(Clone)]
@@ -93,7 +95,60 @@ impl SolidEngine {
         config.memory_init_cow(false);
         config.cranelift_nan_canonicalization(true);
         config.cranelift_opt_level(wasmtime::OptLevel::Speed);
+        config.cranelift_regalloc_algorithm(wasmtime::RegallocAlgorithm::Backtracking);
+        // Disable host/Wasm backtraces in Chain Mode so trap strings are canonical and never
+        // leak platform- or debug-symbol-dependent backtraces across consensus (Grok SOLID-002).
+        config.wasm_backtrace_max_frames(None);
+        config.wasm_backtrace_details(WasmBacktraceDetails::Disable);
+
+        // Ensure fiber async stack strictly exceeds max_wasm_stack so deterministic Wasm-level
+        // call-depth metering always fires before native stack overflow on all architectures (SOLID-007).
+        let async_stack_size = chain_config
+            .max_wasm_stack
+            .saturating_add(1024 * 1024)
+            .max(2 * 1024 * 1024);
+        config.async_stack_size(async_stack_size);
         config.max_wasm_stack(chain_config.max_wasm_stack);
+
+        // Pin portable baseline ISA Cranelift flags so CPU feature auto-detection does not vary
+        // codegen across heterogeneous validator CPUs within each architecture (SOLID-007).
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            for flag in [
+                "has_sse3",
+                "has_ssse3",
+                "has_sse41",
+                "has_sse42",
+                "has_avx",
+                "has_avx2",
+                "has_fma",
+                "has_avx512bitalg",
+                "has_avx512dq",
+                "has_avx512vl",
+                "has_avx512vbmi",
+                "has_avx512f",
+                "has_popcnt",
+                "has_bmi1",
+                "has_bmi2",
+                "has_lzcnt",
+            ] {
+                config.cranelift_flag_set(flag, "false");
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            for flag in [
+                "has_lse",
+                "has_pauth",
+                "has_fp16",
+                "has_dotprod",
+                "has_i8mm",
+                "sign_return_address",
+                "use_bti",
+            ] {
+                config.cranelift_flag_set(flag, "false");
+            }
+        }
 
         // Pin exact Wasm proposal feature flags for cross-architecture consensus determinism.
         config.wasm_threads(false);
@@ -178,19 +233,26 @@ impl SolidEngine {
     /// Compiles portable `wasip2` component bytes into a `Component`.
     ///
     /// When the engine is in Chain Mode (`SolidEngine::new_chain_mode`), this automatically
-    /// runs the deterministic integer-only & bounded-memory validation gate before compiling.
+    /// runs the deterministic integer-only & bounded-memory validation gate AND injects
+    /// deterministic call-depth / bulk-memory / growth fuel instrumentation before compiling.
     pub fn compile_component(&self, wasm_bytes: &[u8]) -> SolidResult<Component> {
         if let Some(cfg) = &self.chain_config {
             validate_chain_wasm(wasm_bytes, cfg)?;
+            let instrumented = instrument_chain_wasm(wasm_bytes, cfg)?;
+            return Component::new(&self.engine, &instrumented)
+                .map_err(|e| SolidError::Compile(e.to_string()));
         }
         Component::new(&self.engine, wasm_bytes)
             .map_err(|e| SolidError::Compile(e.to_string()))
     }
 
-    /// Explicitly validates `wasm_bytes` against `ChainConfig` and compiles into a `Component`.
+    /// Explicitly validates `wasm_bytes` against `ChainConfig`, injects deterministic
+    /// call-depth and bulk-memory/grow fuel instrumentation, and compiles into a `Component`.
     pub fn compile_chain_component(&self, wasm_bytes: &[u8]) -> SolidResult<Component> {
-        self.validate_chain_component(wasm_bytes)?;
-        Component::new(&self.engine, wasm_bytes)
+        let cfg = self.chain_config.clone().unwrap_or_default();
+        validate_chain_wasm(wasm_bytes, &cfg)?;
+        let instrumented = instrument_chain_wasm(wasm_bytes, &cfg)?;
+        Component::new(&self.engine, &instrumented)
             .map_err(|e| SolidError::Compile(e.to_string()))
     }
 

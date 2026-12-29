@@ -5,15 +5,23 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+name = "solid_onnx"
+crate-type = ["rlib", "cdylib"]
+
 [features]
-default = []
+default = ["native-plugin"]
+native-plugin = []
 onnx = ["dep:ort"]
 
 [dependencies]
 solid-core.workspace = true
+solid-native-abi.workspace = true
 wasmtime.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
 anyhow.workspace = true

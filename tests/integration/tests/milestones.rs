@@ -337,7 +337,7 @@ async fn m1_solid_debug_remote_debugger_and_metrics() {
     let loop_handle = supervisor
         .spawn(
             WorkerSpec::from_bytes(infinite_loop_component())
-                .with_fuel(u64::MAX / 2)
+                .with_fuel(50_000_000)
                 .with_timeout(Duration::from_secs(10)),
         )
         .unwrap();

@@ -5,8 +5,17 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+name = "solid_db"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["native-plugin"]
+native-plugin = []
+
 [dependencies]
 solid-core.workspace = true
+solid-native-abi.workspace = true
 wasmtime.workspace = true
 tokio.workspace = true
 async-trait.workspace = true

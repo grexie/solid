@@ -36,6 +36,17 @@ all-languages = [
     "lang-cs",
     "lang-vb",
     "lang-ruby",
+    "lang-fortran",
+    "lang-haskell",
+    "lang-apl",
+    "lang-cobol",
+    "lang-kotlin",
+    "lang-zig",
+    "lang-erlang",
+    "lang-lua",
+    "lang-pascal",
+    "lang-ada",
+    "lang-prolog",
     "lang-pages",
 ]
 lang-pages = ["dep:pulldown-cmark"]
@@ -57,6 +68,17 @@ lang-python = ["dep:toml"]
 lang-cs = []
 lang-vb = []
 lang-ruby = []
+lang-fortran = ["dep:toml"]
+lang-haskell = []
+lang-apl = []
+lang-cobol = []
+lang-kotlin = []
+lang-zig = []
+lang-erlang = []
+lang-lua = []
+lang-pascal = []
+lang-ada = []
+lang-prolog = []
 
 [dependencies]
 solid-core = { workspace = true, optional = true }

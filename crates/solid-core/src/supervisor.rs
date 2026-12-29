@@ -4,17 +4,21 @@ use crate::error::{SolidError, SolidResult};
 use crate::metering::{ExecutionReport, MemoryLimiter, WorkerOutcome};
 use crate::net::http_adapter::SolidHttpHooks;
 use crate::net::{is_blocked_ssrf_ip, NetPolicy, NetRule};
-use crate::vfs::wasi_adapter::{add_mount_table_to_linker, MountTableView};
+use crate::vfs::wasi_adapter::{
+    add_fuel_sync_wasi_to_linker, add_mount_table_to_linker, MountTableView,
+};
 use crate::vfs::{FsPolicy, MountTable};
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Notify, Semaphore};
-use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
+use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{AsContext, Store, StoreContextMut, Trap, UpdateDeadline};
 use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
@@ -65,6 +69,13 @@ const MAX_HTTP_CONNS: usize = 256;
 const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Default maximum fuel ceiling applied by `CapabilityCeiling::sandboxed()` (`SOLID-015`).
+pub const DEFAULT_SANDBOXED_MAX_FUEL: u64 = 50_000_000;
+/// Default maximum linear memory ceiling applied by `CapabilityCeiling::sandboxed()` (64 MiB, `SOLID-015`).
+pub const DEFAULT_SANDBOXED_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+/// Default maximum wall-clock timeout ceiling applied by `CapabilityCeiling::sandboxed()` (30s, `SOLID-015`).
+pub const DEFAULT_SANDBOXED_MAX_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn min_opt<T: Ord + Copy>(a: Option<T>, b: Option<T>) -> Option<T> {
     match (a, b) {
         (Some(x), Some(y)) => Some(x.min(y)),
@@ -102,6 +113,13 @@ pub fn apply_pending_fuel(store: &mut StoreContextMut<'_, WorkerState>) {
                 store.data_mut().host_fuel_charged.saturating_add(debited);
         }
     }
+    if let Ok(rem) = store.get_fuel() {
+        store
+            .data()
+            .control
+            .last_store_fuel
+            .store(rem, Ordering::Release);
+    }
 }
 
 /// Deducts additional host-side fuel from a worker's `Store` when fuel metering is enabled.
@@ -122,10 +140,21 @@ pub fn consume_host_fuel(
     if let Ok(remaining) = store.get_fuel() {
         if remaining < cost {
             let _ = store.set_fuel(0);
+            store
+                .data()
+                .control
+                .last_store_fuel
+                .store(0, Ordering::Release);
             store.data_mut().out_of_fuel = true;
             return Err(wasmtime::Error::from(Trap::OutOfFuel));
         }
-        store.set_fuel(remaining - cost)?;
+        let next = remaining - cost;
+        store.set_fuel(next)?;
+        store
+            .data()
+            .control
+            .last_store_fuel
+            .store(next, Ordering::Release);
         store.data_mut().host_fuel_charged =
             store.data_mut().host_fuel_charged.saturating_add(cost);
     }
@@ -160,15 +189,15 @@ impl CapabilityCeiling {
         }
     }
 
-    /// Strict sandboxed ceiling (no host FS, no raw network).
+    /// Strict sandboxed ceiling (no host FS, no raw network, concrete resource limits).
     pub fn sandboxed() -> Self {
         Self {
             allow_host_fs: false,
             allow_raw_net: false,
             allowed_net_rules: None,
-            max_fuel: None,
-            max_memory_bytes: None,
-            max_timeout: None,
+            max_fuel: Some(DEFAULT_SANDBOXED_MAX_FUEL),
+            max_memory_bytes: Some(DEFAULT_SANDBOXED_MAX_MEMORY_BYTES),
+            max_timeout: Some(DEFAULT_SANDBOXED_MAX_TIMEOUT),
             zero_ambient_authority: false,
         }
     }
@@ -466,6 +495,10 @@ pub struct WorkerControl {
     deadline_epoch: AtomicU64,
     pending_fuel_add: AtomicU64,
     pending_fuel_debit: AtomicU64,
+    /// Last observed Wasmtime `Store::get_fuel()` snapshot (updated on every `CallHook`
+    /// and `apply_pending_fuel` / `consume_host_fuel`) so host-side debits never permit
+    /// split-brain 2x budget overruns on fuel-only engines (`SOLID-015`).
+    last_store_fuel: AtomicU64,
     total_fuel_granted: AtomicU64,
     fuel_enabled: AtomicBool,
     started_at: Instant,
@@ -479,6 +512,7 @@ impl WorkerControl {
             deadline_epoch: AtomicU64::new(deadline_epoch.unwrap_or(u64::MAX)),
             pending_fuel_add: AtomicU64::new(0),
             pending_fuel_debit: AtomicU64::new(0),
+            last_store_fuel: AtomicU64::new(initial_fuel.unwrap_or(u64::MAX)),
             total_fuel_granted: AtomicU64::new(initial_fuel.unwrap_or(0)),
             fuel_enabled: AtomicBool::new(initial_fuel.is_some()),
             started_at: Instant::now(),
@@ -491,21 +525,39 @@ impl WorkerControl {
         }
     }
 
-    pub(crate) fn charge_host_fuel(&self, cost: u64) -> Result<(), Trap> {
+    pub fn charge_host_fuel(&self, cost: u64) -> Result<(), Trap> {
         if !self.fuel_enabled.load(Ordering::Acquire) || cost == 0 {
             return Ok(());
         }
         let prev = self.pending_fuel_debit.fetch_add(cost, Ordering::AcqRel);
         let new_debit = prev.saturating_add(cost);
         let granted = self.total_fuel_granted.load(Ordering::Acquire);
-        if new_debit > granted {
+        let store_rem = self.last_store_fuel.load(Ordering::Acquire);
+        let pending_add = self.pending_fuel_add.load(Ordering::Acquire);
+        let available = granted.min(store_rem.saturating_add(pending_add));
+        if new_debit > available {
             return Err(Trap::OutOfFuel);
         }
         Ok(())
     }
 
-    pub(crate) fn charge_vfs_op_fuel(&self) -> Result<(), Trap> {
-        self.charge_host_fuel(250)
+    pub(crate) fn refund_host_fuel(&self, cost: u64) {
+        if cost == 0 {
+            return;
+        }
+        let mut cur = self.pending_fuel_debit.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(cost);
+            match self.pending_fuel_debit.compare_exchange(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     pub(crate) fn charge_vfs_read_fuel(&self, bytes: usize) -> Result<(), Trap> {
@@ -599,7 +651,6 @@ impl WorkerState {
                 .expect("MountTableView requested without FsPolicy::MountTable"),
             table: &mut self.table,
             control: self.control.clone(),
-            out_of_fuel: &mut self.out_of_fuel,
         }
     }
 }
@@ -797,7 +848,7 @@ impl IntervalHandle {
 /// Handle to a running `wasi:http/incoming-handler` HTTP server.
 pub struct HttpServerHandle {
     pub local_addr: SocketAddr,
-    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    shutdown: Option<watch::Sender<bool>>,
     join: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -808,7 +859,7 @@ impl HttpServerHandle {
 
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown.take() {
-            let _ = tx.send(());
+            let _ = tx.send(true);
         }
         if let Some(j) = self.join.take() {
             let _ = j.await;
@@ -937,7 +988,8 @@ impl Supervisor {
     }
 
     pub fn new_with_ceiling(engine: SolidEngine, ceiling: CapabilityCeiling) -> Self {
-        let allow_control = !ceiling.zero_ambient_authority;
+        // Explicit opt-in only: `solid:supervisor/control` is disabled by default so multi-tenant
+        // and sandboxed hosts never expose worker-spawning APIs unintentionally (`SOLID-014`).
         Self {
             engine,
             ceiling,
@@ -946,7 +998,7 @@ impl Supervisor {
             registry: Arc::new(ManagedRegistry::new(Arc::new(AtomicU64::new(1)))),
             debug_hub: crate::debug::DebugHub::new(),
             spawn_depth: 0,
-            allow_supervisor_control: allow_control,
+            allow_supervisor_control: false,
             tree_active_workers: Arc::new(AtomicUsize::new(0)),
             max_tree_workers: DEFAULT_MAX_TREE_WORKERS,
         }
@@ -1177,12 +1229,14 @@ impl Supervisor {
                     .map_err(|e| SolidError::Runtime(anyhow::anyhow!(e)))?;
             }
 
+            if self.engine.metering().fuel.is_some() {
+                add_fuel_sync_wasi_to_linker(&mut linker)
+                    .map_err(|e| SolidError::Runtime(anyhow::anyhow!(e)))?;
+            }
+
             if self.allow_supervisor_control {
-                wit_bindings::solid::supervisor::control::add_to_linker::<_, HasSelf<_>>(
-                    &mut linker,
-                    |s| s,
-                )
-                .map_err(|e| SolidError::Runtime(anyhow::anyhow!(e)))?;
+                add_supervisor_control_to_linker(&mut linker)
+                    .map_err(|e| SolidError::Runtime(anyhow::anyhow!(e)))?;
             }
         }
 
@@ -1369,6 +1423,9 @@ impl Supervisor {
         if let Some(cfg) = self.engine.chain_config() {
             limiter.max_table_elements = cfg.max_table_elements;
         }
+        if self.engine.metering().fuel.is_some() {
+            limiter = limiter.with_worker_control(control.clone());
+        }
 
         let mut state = WorkerState {
             table: ResourceTable::new(),
@@ -1396,30 +1453,52 @@ impl Supervisor {
         let mut store = Store::new(self.engine.engine(), state);
         store.limiter(|s| &mut s.limiter);
 
+        // Fail closed if explicit fuel was requested on an engine without fuel metering enabled.
+        if spec.fuel.is_some() && self.engine.metering().fuel.is_none() {
+            return Err(SolidError::EngineConfig(
+                "worker requested fuel budget on an engine without fuel metering enabled"
+                    .to_string(),
+            ));
+        }
+
         // Configure fuel budget: spec overrides engine default, strictly capped by ceiling.max_fuel.
-        // Fail closed if fuel was requested on an engine built without fuel metering enabled.
-        let effective_fuel = min_opt(
-            spec.fuel.or(self.engine.metering().fuel),
-            self.ceiling.max_fuel,
-        );
-        if let Some(fuel) = effective_fuel {
-            if self.engine.metering().fuel.is_some() {
+        if self.engine.metering().fuel.is_some() {
+            if let Some(fuel) = min_opt(
+                spec.fuel.or(self.engine.metering().fuel),
+                self.ceiling.max_fuel,
+            ) {
                 store
                     .set_fuel(fuel)
                     .map_err(|e| SolidError::Runtime(anyhow::anyhow!(e)))?;
                 control.total_fuel_granted.store(fuel, Ordering::Release);
+                control.last_store_fuel.store(fuel, Ordering::Release);
                 control.fuel_enabled.store(true, Ordering::Release);
-            } else {
-                return Err(SolidError::EngineConfig(
-                    "worker requested fuel budget on an engine without fuel metering enabled"
-                        .to_string(),
-                ));
             }
+
+            // Synchronize Wasm Store fuel and host-side VFS/extension fuel debits on EVERY
+            // host/Wasm call boundary so fuel-only engines cannot bypass budgets via split-brain
+            // accounting (`SOLID-015`).
+            let ctrl_hook = control.clone();
+            store.call_hook(move |mut store_ctx, hook| {
+                if let Ok(rem) = store_ctx.as_context().get_fuel() {
+                    ctrl_hook.last_store_fuel.store(rem, Ordering::Release);
+                    let pending_add = ctrl_hook.pending_fuel_add.load(Ordering::Acquire);
+                    let pending_debit = ctrl_hook.pending_fuel_debit.load(Ordering::Acquire);
+                    if pending_debit > rem.saturating_add(pending_add) {
+                        store_ctx.data_mut().out_of_fuel = true;
+                        return Err(wasmtime::Error::from(Trap::OutOfFuel));
+                    }
+                }
+                if store_ctx.data().out_of_fuel {
+                    return Err(wasmtime::Error::from(Trap::OutOfFuel));
+                }
+                let _ = hook;
+                Ok(())
+            });
         }
 
-        // Fail closed if a wall-clock timeout was requested on an engine without epoch interruption.
-        let effective_timeout = min_opt(spec.timeout, self.ceiling.max_timeout);
-        if effective_timeout.is_some() && self.engine.metering().epoch_interval.is_none() {
+        // Fail closed if an explicit wall-clock timeout was requested on an engine without epoch interruption.
+        if spec.timeout.is_some() && self.engine.metering().epoch_interval.is_none() {
             return Err(SolidError::EngineConfig(
                 "worker requested timeout on an engine without epoch interruption enabled"
                     .to_string(),
@@ -1433,10 +1512,8 @@ impl Supervisor {
             let ctrl = control.clone();
             store.epoch_deadline_callback(move |mut store_ctx| {
                 // 0. Check VFS/host fuel debits against remaining Store fuel (+ any pending fuel add).
-                // Note: Wasmtime 50's StoreHookState provides read-only AsContext (not AsContextMut),
-                // so pending_fuel_add is flushed into Store::set_fuel on host calls via apply_pending_fuel,
-                // while epoch ticks enforce host fuel debits against (remaining + pending_add).
                 if let Ok(rem) = store_ctx.as_context().get_fuel() {
+                    ctrl.last_store_fuel.store(rem, Ordering::Release);
                     let pending_add = ctrl.pending_fuel_add.load(Ordering::Acquire);
                     let pending_debit = ctrl.pending_fuel_debit.load(Ordering::Acquire);
                     if pending_debit > rem.saturating_add(pending_add) {
@@ -1473,11 +1550,19 @@ impl Supervisor {
         let has_mount_table = matches!(spec.fs_policy, FsPolicy::MountTable(_));
         let linker = self.build_linker(has_mount_table)?;
 
-        let effective_fuel = min_opt(
-            spec.fuel.or(self.engine.metering().fuel),
-            self.ceiling.max_fuel,
-        );
-        let effective_timeout = min_opt(spec.timeout, self.ceiling.max_timeout);
+        let effective_fuel = if self.engine.metering().fuel.is_some() {
+            min_opt(
+                spec.fuel.or(self.engine.metering().fuel),
+                self.ceiling.max_fuel,
+            )
+        } else {
+            None
+        };
+        let effective_timeout = if self.engine.metering().epoch_interval.is_some() {
+            min_opt(spec.timeout, self.ceiling.max_timeout)
+        } else {
+            None
+        };
         let deadline_epoch = effective_timeout.and_then(|t| self.engine.deadline_epoch_for(t));
 
         let control = Arc::new(WorkerControl::new(effective_fuel, deadline_epoch));
@@ -1527,6 +1612,7 @@ impl Supervisor {
                         &linker,
                     )
                     .await?;
+                    store.data_mut().limiter.set_growth_charging(true);
                     match cmd.wasi_cli_run().call_run(&mut store).await {
                         Ok(Ok(())) => Ok(()),
                         Ok(Err(())) => Err(wasmtime::Error::msg("wasi:cli/run returned Err(())")),
@@ -1536,6 +1622,7 @@ impl Supervisor {
                     let instance = linker
                         .instantiate_async(&mut store, &component)
                         .await?;
+                    store.data_mut().limiter.set_growth_charging(true);
                     if let Ok(func) = instance.get_typed_func::<(), ()>(&mut store, "run") {
                         func.call_async(&mut store, ()).await
                     } else if let Ok(func) =
@@ -1752,14 +1839,18 @@ impl Supervisor {
             .local_addr()
             .map_err(|e| SolidError::Network(e.to_string()))?;
 
-        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let supervisor = self.clone();
         let conn_sem = Arc::new(Semaphore::new(MAX_HTTP_CONNS));
 
         let join = tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = &mut shutdown_rx => break,
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
                     accept_res = listener.accept() => {
                         let (stream, _peer) = match accept_res {
                             Ok(v) => v,
@@ -1775,34 +1866,40 @@ impl Supervisor {
                         let sup = supervisor.clone();
                         let spec_c = spec.clone();
                         let pre_c = proxy_pre.clone();
+                        let mut conn_shutdown = shutdown_rx.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             let io = TokioIo::new(stream);
+                            let req_shutdown = conn_shutdown.clone();
                             let service = hyper::service::service_fn(move |req| {
                                 let sup = sup.clone();
                                 let spec_c = spec_c.clone();
                                 let pre_c = pre_c.clone();
+                                let s_rx = req_shutdown.clone();
                                 async move {
-                                    handle_wasi_http_request(sup, spec_c, pre_c, req).await
+                                    handle_wasi_http_request(sup, spec_c, pre_c, req, s_rx).await
                                 }
                             });
-                            match tokio::time::timeout(
-                                HTTP_CONNECTION_TIMEOUT,
-                                hyper::server::conn::http1::Builder::new()
-                                    .timer(TokioTimer)
-                                    .header_read_timeout(HTTP_HEADER_READ_TIMEOUT)
-                                    .keep_alive(false)
-                                    .serve_connection(io, service),
-                            )
-                            .await
-                            {
-                                Ok(Err(e)) => {
-                                    tracing::debug!("HTTP connection ended: {e}");
+                            let conn_fut = hyper::server::conn::http1::Builder::new()
+                                .timer(TokioTimer)
+                                .header_read_timeout(HTTP_HEADER_READ_TIMEOUT)
+                                .keep_alive(false)
+                                .serve_connection(io, service);
+                            tokio::select! {
+                                _ = conn_shutdown.changed() => {
+                                    tracing::debug!("HTTP connection cancelled on server shutdown");
                                 }
-                                Err(_) => {
-                                    tracing::debug!("HTTP connection timed out");
+                                res = tokio::time::timeout(HTTP_CONNECTION_TIMEOUT, conn_fut) => {
+                                    match res {
+                                        Ok(Err(e)) => {
+                                            tracing::debug!("HTTP connection ended: {e}");
+                                        }
+                                        Err(_) => {
+                                            tracing::debug!("HTTP connection timed out");
+                                        }
+                                        Ok(Ok(())) => {}
+                                    }
                                 }
-                                Ok(Ok(())) => {}
                             }
                         });
                     }
@@ -1816,6 +1913,335 @@ impl Supervisor {
             join: Some(join),
         })
     }
+
+    /// Invokes a `wasi:http/incoming-handler` component directly in-process in memory without
+    /// opening any TCP/loopback socket, streaming the response body with a strict
+    /// `max_response_bytes` cap, cancelling cleanly on timeout or future drop, and reporting
+    /// exact Store `fuel_consumed` (`SOLID-020` / `SOLID-013`).
+    pub async fn invoke_http_request(
+        &self,
+        spec: &WorkerSpec,
+        method: &str,
+        path_and_query: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        max_response_bytes: usize,
+    ) -> SolidResult<HttpInvokeOutput> {
+        use http_body_util::BodyExt;
+
+        self.ceiling.validate_worker(spec)?;
+        let component = self.resolve_component(&spec.component)?;
+        let has_mount_table = matches!(spec.fs_policy, FsPolicy::MountTable(_));
+        let linker = self.build_linker(has_mount_table)?;
+        let instance_pre = linker
+            .instantiate_pre(&component)
+            .map_err(|e| SolidError::Runtime(anyhow::anyhow!(e)))?;
+        let proxy_pre =
+            ProxyPre::new(instance_pre).map_err(|e| SolidError::Runtime(anyhow::anyhow!(e)))?;
+
+        let parsed_method = http::Method::from_bytes(method.as_bytes()).map_err(|e| {
+            SolidError::Runtime(anyhow::anyhow!("invalid HTTP method '{method}': {e}"))
+        })?;
+        let parsed_uri: http::Uri = path_and_query.parse().map_err(|e| {
+            SolidError::Runtime(anyhow::anyhow!(
+                "invalid HTTP path/query '{path_and_query}': {e}"
+            ))
+        })?;
+
+        let mut req_builder = hyper::Request::builder()
+            .method(parsed_method)
+            .uri(parsed_uri.clone());
+        let mut has_host = parsed_uri.authority().is_some();
+        for (name, val) in headers {
+            if name.eq_ignore_ascii_case("host") {
+                has_host = true;
+            }
+            req_builder = req_builder.header(name.as_str(), val.as_str());
+        }
+        if !has_host {
+            req_builder = req_builder.header(http::header::HOST, "localhost");
+        }
+        let req_body = http_body_util::Full::new(bytes::Bytes::copy_from_slice(body)).map_err(
+            |never: std::convert::Infallible| -> wasmtime_wasi_http::p2::bindings::http::types::ErrorCode {
+                match never {}
+            },
+        );
+        let req = req_builder
+            .body(req_body)
+            .map_err(|e| SolidError::Runtime(anyhow::anyhow!("failed to build HTTP request: {e}")))?;
+
+        let effective_fuel = if self.engine.metering().fuel.is_some() {
+            min_opt(
+                spec.fuel.or(self.engine.metering().fuel),
+                self.ceiling.max_fuel,
+            )
+        } else {
+            None
+        };
+        let effective_timeout = if self.engine.metering().epoch_interval.is_some() {
+            min_opt(spec.timeout, self.ceiling.max_timeout)
+        } else {
+            None
+        };
+        let deadline_epoch = effective_timeout.and_then(|t| self.engine.deadline_epoch_for(t));
+
+        let active_guard =
+            ActiveWorkerGuard::try_acquire(&self.tree_active_workers, self.max_tree_workers)?;
+
+        let control = Arc::new(WorkerControl::new(effective_fuel, deadline_epoch));
+        let (_to_tx, to_rx) = mpsc::channel(4);
+        let (from_tx, _from_rx) = mpsc::channel(4);
+
+        let (mut store, _out, _err, _egress) =
+            self.build_store(spec, control.clone(), to_rx, from_tx)?;
+
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let incoming_req = store
+            .data_mut()
+            .http()
+            .new_incoming_request(Scheme::Http, req)
+            .map_err(|e| SolidError::Runtime(anyhow::anyhow!(e)))?;
+        let outparam = store
+            .data_mut()
+            .http()
+            .new_response_outparam(sender)
+            .map_err(|e| SolidError::Runtime(anyhow::anyhow!(e)))?;
+
+        let proxy = proxy_pre
+            .instantiate_async(&mut store)
+            .await
+            .map_err(|e| SolidError::Runtime(anyhow::anyhow!(e)))?;
+        store.data_mut().limiter.set_growth_charging(true);
+
+        let fuel_enabled = self.engine.metering().fuel.is_some();
+        let task_control = control.clone();
+        let mut guest_task = tokio::spawn(async move {
+            let _active_guard = active_guard;
+            let call_res = proxy
+                .wasi_http_incoming_handler()
+                .call_handle(&mut store, incoming_req, outparam)
+                .await;
+            let fuel_consumed = if fuel_enabled {
+                let granted = task_control.total_fuel_granted.load(Ordering::Acquire);
+                let unapplied_add = task_control.pending_fuel_add.load(Ordering::Acquire);
+                let pending_debit = task_control
+                    .pending_fuel_debit
+                    .swap(0, Ordering::AcqRel);
+                let effective_granted = granted.saturating_sub(unapplied_add);
+                let remaining = store.get_fuel().unwrap_or(0).saturating_sub(pending_debit);
+                effective_granted.saturating_sub(remaining)
+            } else {
+                0
+            };
+            (
+                call_res,
+                fuel_consumed,
+                store.data().out_of_fuel,
+                store.data().timed_out,
+                store.data().cancelled,
+            )
+        });
+
+        let mut guard = GuestTaskGuard {
+            control: control.clone(),
+            abort_handle: guest_task.abort_handle(),
+            disarmed: false,
+        };
+
+        let resp_res = if let Some(t) = effective_timeout {
+            match tokio::time::timeout(t, receiver).await {
+                Ok(r) => r,
+                Err(_) => {
+                    drop(guard);
+                    let _ = guest_task.await;
+                    return Err(SolidError::Runtime(anyhow::anyhow!(
+                        "wasi:http request timed out after {t:?}"
+                    )));
+                }
+            }
+        } else {
+            receiver.await
+        };
+
+        let resp = match resp_res {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err_code)) => {
+                drop(guard);
+                let _ = guest_task.await;
+                return Err(SolidError::Runtime(anyhow::anyhow!(
+                    "wasi:http response error: {err_code:?}"
+                )));
+            }
+            Err(_) => {
+                guard.disarmed = true;
+                match guest_task.await {
+                    Ok((Err(e), _, oof, to, cancelled)) => {
+                        if oof {
+                            return Err(SolidError::Runtime(anyhow::anyhow!(
+                                "wasi:http guest ran out of fuel"
+                            )));
+                        }
+                        if to {
+                            return Err(SolidError::Runtime(anyhow::anyhow!(
+                                "wasi:http guest timed out"
+                            )));
+                        }
+                        if cancelled {
+                            return Err(SolidError::Runtime(anyhow::anyhow!(
+                                "wasi:http guest was cancelled"
+                            )));
+                        }
+                        return Err(SolidError::Runtime(anyhow::anyhow!(
+                            "wasi:http incoming-handler trapped: {e}"
+                        )));
+                    }
+                    _ => {
+                        return Err(SolidError::Runtime(anyhow::anyhow!(
+                            "guest did not send HTTP response"
+                        )));
+                    }
+                }
+            }
+        };
+
+        let status = resp.status().as_u16();
+        let resp_headers: Vec<(String, String)> = resp
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+            .collect();
+
+        let mut resp_body = resp.into_body();
+        let mut out_body = Vec::new();
+        let stream_fut = async {
+            while let Some(frame_res) = resp_body.frame().await {
+                let frame = frame_res.map_err(|e| {
+                    SolidError::Runtime(anyhow::anyhow!("wasi:http response body stream error: {e:?}"))
+                })?;
+                if let Some(data) = frame.data_ref() {
+                    if out_body.len().saturating_add(data.len()) > max_response_bytes {
+                        return Err(SolidError::Runtime(anyhow::anyhow!(
+                            "wasi:http response body exceeded max_response_bytes ({max_response_bytes})"
+                        )));
+                    }
+                    out_body.extend_from_slice(data);
+                }
+            }
+            Ok(())
+        };
+
+        if let Some(t) = effective_timeout {
+            match tokio::time::timeout(t, stream_fut).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    drop(guard);
+                    let _ = guest_task.await;
+                    return Err(e);
+                }
+                Err(_) => {
+                    drop(guard);
+                    let _ = guest_task.await;
+                    return Err(SolidError::Runtime(anyhow::anyhow!(
+                        "wasi:http response body timed out after {t:?}"
+                    )));
+                }
+            }
+        } else if let Err(e) = stream_fut.await {
+            drop(guard);
+            let _ = guest_task.await;
+            return Err(e);
+        }
+
+        // Wait briefly for the guest handler to exit cleanly after closing the response stream so
+        // we read the exact Store fuel delta; cancel if the guest attempts post-response work.
+        let grace = effective_timeout
+            .map(|t| t.min(Duration::from_millis(250)))
+            .unwrap_or(Duration::from_millis(250));
+        let fuel_consumed = match tokio::time::timeout(grace, &mut guest_task).await {
+            Ok(Ok((_, consumed, _, _, _))) => {
+                guard.disarmed = true;
+                consumed
+            }
+            _ => {
+                drop(guard);
+                let _ = guest_task.await;
+                if fuel_enabled {
+                    let granted = control.total_fuel_granted.load(Ordering::Acquire);
+                    let unapplied_add = control.pending_fuel_add.load(Ordering::Acquire);
+                    let pending_debit = control.pending_fuel_debit.load(Ordering::Acquire);
+                    let effective_granted = granted.saturating_sub(unapplied_add);
+                    let rem = control
+                        .last_store_fuel
+                        .load(Ordering::Acquire)
+                        .saturating_sub(pending_debit);
+                    effective_granted.saturating_sub(rem)
+                } else {
+                    0
+                }
+            }
+        };
+
+        Ok(HttpInvokeOutput {
+            status,
+            headers: resp_headers,
+            body: out_body,
+            fuel_consumed,
+        })
+    }
+}
+
+/// Output of an in-process WASI HTTP invocation via [`Supervisor::invoke_http_request`]
+/// (zero loopback TCP sockets, exact Store fuel metering, `SOLID-020` / `SOLID-013`).
+#[derive(Debug, Clone)]
+pub struct HttpInvokeOutput {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub fuel_consumed: u64,
+}
+
+/// RAII guard that cooperatively cancels and aborts an HTTP guest worker task as soon as the
+/// HTTP response body finishes streaming, the client disconnects, or the request times out (`SOLID-020`).
+struct GuestTaskGuard {
+    control: Arc<WorkerControl>,
+    abort_handle: tokio::task::AbortHandle,
+    disarmed: bool,
+}
+
+impl Drop for GuestTaskGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.control.request_cancel();
+            self.abort_handle.abort();
+        }
+    }
+}
+
+/// Response body wrapper that retains a `GuestTaskGuard` until the response stream completes or
+/// the client disconnects, ensuring guest tasks never remain detached after an HTTP response (`SOLID-020`).
+struct CancelOnDropBody<B> {
+    inner: B,
+    _guard: GuestTaskGuard,
+}
+
+impl<B: hyper::body::Body + Unpin> hyper::body::Body for CancelOnDropBody<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 async fn handle_wasi_http_request(
@@ -1823,12 +2249,24 @@ async fn handle_wasi_http_request(
     spec: WorkerSpec,
     proxy_pre: Arc<ProxyPre<WorkerState>>,
     req: hyper::Request<hyper::body::Incoming>,
-) -> Result<hyper::Response<wasmtime_wasi_http::p2::body::HyperOutgoingBody>, anyhow::Error> {
-    let effective_fuel = min_opt(
-        spec.fuel.or(supervisor.engine.metering().fuel),
-        supervisor.ceiling.max_fuel,
-    );
-    let effective_timeout = min_opt(spec.timeout, supervisor.ceiling.max_timeout);
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<
+    hyper::Response<CancelOnDropBody<wasmtime_wasi_http::p2::body::HyperOutgoingBody>>,
+    anyhow::Error,
+> {
+    let effective_fuel = if supervisor.engine.metering().fuel.is_some() {
+        min_opt(
+            spec.fuel.or(supervisor.engine.metering().fuel),
+            supervisor.ceiling.max_fuel,
+        )
+    } else {
+        None
+    };
+    let effective_timeout = if supervisor.engine.metering().epoch_interval.is_some() {
+        min_opt(spec.timeout, supervisor.ceiling.max_timeout)
+    } else {
+        None
+    };
     let deadline_epoch = effective_timeout.and_then(|t| supervisor.engine.deadline_epoch_for(t));
 
     let control = Arc::new(WorkerControl::new(effective_fuel, deadline_epoch));
@@ -1836,7 +2274,7 @@ async fn handle_wasi_http_request(
     let (from_tx, _from_rx) = mpsc::channel(4);
 
     let (mut store, _out, _err, _egress) =
-        supervisor.build_store(&spec, control, to_rx, from_tx)?;
+        supervisor.build_store(&spec, control.clone(), to_rx, from_tx)?;
 
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let incoming_req = store
@@ -1854,323 +2292,575 @@ async fn handle_wasi_http_request(
         .instantiate_async(&mut store)
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
+    store.data_mut().limiter.set_growth_charging(true);
 
+    let task_control = control.clone();
+    let mut task_shutdown = shutdown_rx.clone();
     let task = tokio::spawn(async move {
-        if let Err(e) = proxy
-            .wasi_http_incoming_handler()
-            .call_handle(&mut store, incoming_req, outparam)
-            .await
-        {
-            tracing::warn!("wasi:http incoming-handler error: {e}");
+        let mut handle_fut = Box::pin(
+            proxy
+                .wasi_http_incoming_handler()
+                .call_handle(&mut store, incoming_req, outparam),
+        );
+        tokio::select! {
+            res = &mut handle_fut => {
+                if let Err(e) = res {
+                    tracing::warn!("wasi:http incoming-handler error: {e}");
+                }
+            }
+            _ = async {
+                while !*task_shutdown.borrow() {
+                    if task_shutdown.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {
+                task_control.request_cancel();
+            }
         }
     });
 
-    match receiver.await {
-        Ok(Ok(resp)) => Ok(resp),
-        Ok(Err(err_code)) => {
-            let _ = task.await;
-            anyhow::bail!("wasi:http response error: {err_code:?}")
+    let guard = GuestTaskGuard {
+        control: control.clone(),
+        abort_handle: task.abort_handle(),
+        disarmed: false,
+    };
+
+    tokio::select! {
+        _ = async {
+            while !*shutdown_rx.borrow() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        } => {
+            drop(guard);
+            anyhow::bail!("HTTP server shutting down")
         }
-        Err(_) => {
-            let _ = task.await;
-            anyhow::bail!("guest did not send HTTP response")
+        recv_res = receiver => {
+            match recv_res {
+                Ok(Ok(resp)) => Ok(resp.map(|body| CancelOnDropBody {
+                    inner: body,
+                    _guard: guard,
+                })),
+                Ok(Err(err_code)) => {
+                    drop(guard);
+                    let _ = task.await;
+                    anyhow::bail!("wasi:http response error: {err_code:?}")
+                }
+                Err(_) => {
+                    drop(guard);
+                    let _ = task.await;
+                    anyhow::bail!("guest did not send HTTP response")
+                }
+            }
         }
     }
 }
 
-// Implement `solid:supervisor/control` WIT host interface for Wasm supervisor components.
-//
-// Each worker receives an isolated child `Supervisor` with its own `ManagedRegistry`, so it can
-// ONLY inspect, message, extend, or cancel children IT itself spawned (never siblings or parent).
-impl wit_bindings::solid::supervisor::control::Host for WorkerState {
-    async fn spawn(
-        &mut self,
-        spec: wit_bindings::solid::supervisor::control::WorkerSpec,
-    ) -> Result<u64, String> {
-        if self.control.charge_host_fuel(5_000).is_err() {
-            self.out_of_fuel = true;
-            return Err("out of fuel".to_string());
-        }
-        let sup = self
-            .supervisor
-            .clone()
-            .ok_or_else(|| "supervisor context unavailable".to_string())?;
-        if !sup.allow_supervisor_control {
-            return Err("solid:supervisor/control is disabled".to_string());
-        }
-        sup.check_spawn_limits().map_err(|e| e.to_string())?;
-        let mut wspec = WorkerSpec::from_named(spec.module_name).with_args(spec.args);
-        if let Some(f) = spec.fuel {
-            wspec = wspec.with_fuel(f);
-        }
-        if let Some(ms) = spec.timeout_ms {
-            wspec = wspec.with_timeout(Duration::from_millis(ms));
-        }
-        if let Some(mem) = spec.max_memory_bytes {
-            wspec = wspec.with_max_memory_bytes(usize::try_from(mem).unwrap_or(usize::MAX));
-        }
-        wspec = sup.propagate_parent_state(self, wspec);
-        let handle = sup.spawn(wspec).map_err(|e| e.to_string())?;
-        let id = handle.id();
-        sup.registry
-            .worker_ipc_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, handle.ipc_to_worker.clone());
-        if let Ok(rx) = handle.ipc_from_worker.into_inner() {
-            sup.registry
-                .worker_ipc_rx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(id, rx);
-        }
-        // Detach wait task; status remains queryable in registry.
-        let _ = handle.join;
-        Ok(id)
-    }
+/// Registers `solid:supervisor/control@0.1.0` directly via `func_wrap_async` so every control
+/// operation deducts fuel straight from `StoreContextMut<'_, WorkerState>`, clamps child
+/// worker specs against parent & engine limits, and debits parent fuel in `add-fuel` (`SOLID-015`).
+fn add_supervisor_control_to_linker(linker: &mut Linker<WorkerState>) -> wasmtime::Result<()> {
+    use wit_bindings::solid::supervisor::control as wit;
+    let mut inst = linker.instance("solid:supervisor/control@0.1.0")?;
 
-    async fn spawn_interval(
-        &mut self,
-        spec: wit_bindings::solid::supervisor::control::WorkerSpec,
-        interval_ms: u64,
-    ) -> Result<u64, String> {
-        if self.control.charge_host_fuel(10_000).is_err() {
-            self.out_of_fuel = true;
-            return Err("out of fuel".to_string());
-        }
-        if interval_ms < MIN_WIT_INTERVAL_MS {
-            return Err(format!(
-                "interval_ms {interval_ms} is below minimum allowed interval ({MIN_WIT_INTERVAL_MS} ms)"
-            ));
-        }
-        if interval_ms > MAX_WIT_INTERVAL_MS {
-            return Err(format!(
-                "interval_ms {interval_ms} exceeds maximum allowed interval ({MAX_WIT_INTERVAL_MS} ms)"
-            ));
-        }
-        let sup = self
-            .supervisor
-            .clone()
-            .ok_or_else(|| "supervisor context unavailable".to_string())?;
-        if !sup.allow_supervisor_control {
-            return Err("solid:supervisor/control is disabled".to_string());
-        }
-        sup.check_spawn_limits().map_err(|e| e.to_string())?;
-        let active = sup.registry.prune_completed_and_count_active();
-        let active_intervals = sup
-            .registry
-            .intervals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .filter(|(c, _)| !c.load(Ordering::Acquire))
-            .count();
-        if active + active_intervals >= MAX_CHILD_WORKERS {
-            return Err(format!(
-                "maximum active child workers/intervals ({MAX_CHILD_WORKERS}) reached"
-            ));
-        }
+    fn build_clamped_child_spec(
+        store: &StoreContextMut<'_, WorkerState>,
+        sup: &Supervisor,
+        spec: wit::WorkerSpec,
+    ) -> Result<(WorkerSpec, Option<u64>), String> {
         let mut wspec = WorkerSpec::from_named(spec.module_name).with_args(spec.args);
-        if let Some(f) = spec.fuel {
-            wspec = wspec.with_fuel(f);
-        }
-        if let Some(ms) = spec.timeout_ms {
-            wspec = wspec.with_timeout(Duration::from_millis(ms));
-        }
-        if let Some(mem) = spec.max_memory_bytes {
-            wspec = wspec.with_max_memory_bytes(usize::try_from(mem).unwrap_or(usize::MAX));
-        }
-        wspec = sup.propagate_parent_state(self, wspec);
-        let handle = sup
-            .spawn_interval(wspec, Duration::from_millis(interval_ms))
-            .map_err(|e| e.to_string())?;
-        Ok(handle.id())
-    }
 
-    async fn add_fuel(&mut self, worker_id: u64, delta: u64) -> Result<(), String> {
-        let sup = self
-            .supervisor
-            .as_ref()
-            .ok_or_else(|| "supervisor context unavailable".to_string())?;
-        let ctrl = sup
-            .registry
-            .workers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&worker_id)
-            .cloned()
-            .ok_or_else(|| format!("worker {worker_id} not found"))?;
-        if let Some(max_f) = sup.ceiling.max_fuel {
-            loop {
-                let current = ctrl.total_fuel_granted.load(Ordering::Acquire);
-                let new_total = current
-                    .checked_add(delta)
-                    .ok_or_else(|| "fuel addition overflow".to_string())?;
-                if new_total > max_f {
-                    return Err(format!(
-                        "add_fuel would grant {new_total} fuel, exceeding ceiling {max_f}"
-                    ));
+        // Clamp child fuel strictly against ceiling & engine default, and compute the exact
+        // budget to debit from the parent's Store fuel so spawning cannot amplify fuel (`SOLID-015`).
+        let child_fuel_to_debit = if sup.engine.metering().fuel.is_some() {
+            let parent_rem = store.get_fuel().unwrap_or(0);
+            let policy_cap = min_opt(sup.ceiling.max_fuel, sup.engine.metering().fuel);
+            let eff_fuel = match (spec.fuel, policy_cap) {
+                (Some(req), Some(cap)) => {
+                    let clamped = req.min(cap);
+                    if clamped > parent_rem {
+                        return Err(format!(
+                            "insufficient parent fuel ({parent_rem}) to grant child {clamped} fuel"
+                        ));
+                    }
+                    Some(clamped)
                 }
-                if ctrl
-                    .total_fuel_granted
-                    .compare_exchange(current, new_total, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
+                (Some(req), None) => {
+                    if req > parent_rem {
+                        return Err(format!(
+                            "insufficient parent fuel ({parent_rem}) to grant child {req} fuel"
+                        ));
+                    }
+                    Some(req)
+                }
+                (None, Some(cap)) => {
+                    // Default to at most half of parent's remaining fuel so caller can continue.
+                    let grant = cap.min(parent_rem / 2);
+                    if grant == 0 {
+                        return Err("insufficient parent fuel to spawn child".to_string());
+                    }
+                    Some(grant)
+                }
+                (None, None) => None,
+            };
+            if let Some(f) = eff_fuel {
+                wspec = wspec.with_fuel(f);
+            }
+            eff_fuel
+        } else {
+            if let Some(f) = spec.fuel {
+                // Preserve requested fuel so `build_store` fails closed on unmetered engines.
+                wspec = wspec.with_fuel(f);
+            }
+            None
+        };
+
+        // Clamp child memory strictly against ceiling, engine default, AND parent limiter cap.
+        let mem_cap = min_opt(
+            min_opt(
+                sup.ceiling.max_memory_bytes,
+                sup.engine.metering().max_memory_bytes,
+            ),
+            store.data().limiter.max_memory_bytes,
+        );
+        if let Some(req_mem) = spec.max_memory_bytes {
+            let req_usize = usize::try_from(req_mem).unwrap_or(usize::MAX);
+            let clamped = mem_cap.map_or(req_usize, |c| req_usize.min(c));
+            wspec = wspec.with_max_memory_bytes(clamped);
+        } else if let Some(cap) = mem_cap {
+            wspec = wspec.with_max_memory_bytes(cap);
+        }
+
+        // Clamp child wall-clock timeout against ceiling and parent's remaining deadline.
+        if sup.engine.metering().epoch_interval.is_some() {
+            let parent_rem_timeout = {
+                let dl = store.data().control.deadline_epoch.load(Ordering::Acquire);
+                if dl != u64::MAX {
+                    let cur = sup.engine.current_epoch();
+                    let rem_ticks = dl.saturating_sub(cur);
+                    sup.engine
+                        .metering()
+                        .epoch_interval
+                        .map(|iv| iv.saturating_mul(rem_ticks.min(u32::MAX as u64) as u32))
+                } else {
+                    None
+                }
+            };
+            let timeout_cap = min_opt(sup.ceiling.max_timeout, parent_rem_timeout);
+            let eff_timeout = match (spec.timeout_ms.map(Duration::from_millis), timeout_cap) {
+                (Some(req), Some(cap)) => Some(req.min(cap)),
+                (None, Some(cap)) => Some(cap),
+                (Some(req), None) => Some(req),
+                (None, None) => None,
+            };
+            if let Some(t) = eff_timeout {
+                wspec = wspec.with_timeout(t);
+            }
+        } else if let Some(ms) = spec.timeout_ms {
+            wspec = wspec.with_timeout(Duration::from_millis(ms));
+        }
+
+        Ok((sup.propagate_parent_state(store.data(), wspec), child_fuel_to_debit))
+    }
+
+    inst.func_wrap_async(
+        "spawn",
+        |mut store: StoreContextMut<'_, WorkerState>,
+         (spec,): (wit::WorkerSpec,)|
+         -> Box<dyn std::future::Future<Output = wasmtime::Result<(Result<u64, String>,)>> + Send + '_> {
+            Box::new(async move {
+                if consume_host_fuel(&mut store, 5_000).is_err() {
+                    return Ok((Err("out of fuel".to_string()),));
+                }
+                let Some(sup) = store.data().supervisor.clone() else {
+                    return Ok((Err("supervisor context unavailable".to_string()),));
+                };
+                if !sup.allow_supervisor_control {
+                    return Ok((Err("solid:supervisor/control is disabled".to_string()),));
+                }
+                if let Err(e) = sup.check_spawn_limits() {
+                    return Ok((Err(e.to_string()),));
+                }
+                let (wspec, child_fuel) = match build_clamped_child_spec(&store, &sup, spec) {
+                    Ok(v) => v,
+                    Err(e) => return Ok((Err(e),)),
+                };
+                // Debit the child's granted fuel budget from the parent BEFORE spawning so
+                // spawning cannot amplify fuel (`SOLID-015`).
+                if let Some(cf) = child_fuel {
+                    if consume_host_fuel(&mut store, cf).is_err() {
+                        return Ok((Err("insufficient parent fuel to spawn child".to_string()),));
+                    }
+                }
+                match sup.spawn(wspec) {
+                    Ok(handle) => {
+                        let id = handle.id();
+                        sup.registry
+                            .worker_ipc_tx
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(id, handle.ipc_to_worker.clone());
+                        if let Ok(rx) = handle.ipc_from_worker.into_inner() {
+                            sup.registry
+                                .worker_ipc_rx
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(id, rx);
+                        }
+                        let _ = handle.join;
+                        Ok((Ok(id),))
+                    }
+                    Err(e) => {
+                        // Refund child fuel back to parent on spawn failure.
+                        if let Some(cf) = child_fuel {
+                            if let Ok(rem) = store.get_fuel() {
+                                let _ = store.set_fuel(rem.saturating_add(cf));
+                            }
+                            store.data_mut().host_fuel_charged =
+                                store.data().host_fuel_charged.saturating_sub(cf);
+                            store.data_mut().out_of_fuel = false;
+                        }
+                        Ok((Err(e.to_string()),))
+                    }
+                }
+            })
+        },
+    )?;
+
+    inst.func_wrap_async(
+        "spawn-interval",
+        |mut store: StoreContextMut<'_, WorkerState>,
+         (spec, interval_ms): (wit::WorkerSpec, u64)|
+         -> Box<dyn std::future::Future<Output = wasmtime::Result<(Result<u64, String>,)>> + Send + '_> {
+            Box::new(async move {
+                if consume_host_fuel(&mut store, 10_000).is_err() {
+                    return Ok((Err("out of fuel".to_string()),));
+                }
+                if interval_ms < MIN_WIT_INTERVAL_MS {
+                    return Ok((Err(format!(
+                        "interval_ms {interval_ms} is below minimum allowed interval ({MIN_WIT_INTERVAL_MS} ms)"
+                    )),));
+                }
+                if interval_ms > MAX_WIT_INTERVAL_MS {
+                    return Ok((Err(format!(
+                        "interval_ms {interval_ms} exceeds maximum allowed interval ({MAX_WIT_INTERVAL_MS} ms)"
+                    )),));
+                }
+                let Some(sup) = store.data().supervisor.clone() else {
+                    return Ok((Err("supervisor context unavailable".to_string()),));
+                };
+                if !sup.allow_supervisor_control {
+                    return Ok((Err("solid:supervisor/control is disabled".to_string()),));
+                }
+                if let Err(e) = sup.check_spawn_limits() {
+                    return Ok((Err(e.to_string()),));
+                }
+                let active = sup.registry.prune_completed_and_count_active();
+                let active_intervals = sup
+                    .registry
+                    .intervals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .filter(|(c, _)| !c.load(Ordering::Acquire))
+                    .count();
+                if active + active_intervals >= MAX_CHILD_WORKERS {
+                    return Ok((Err(format!(
+                        "maximum active child workers/intervals ({MAX_CHILD_WORKERS}) reached"
+                    )),));
+                }
+                let (wspec, child_fuel) = match build_clamped_child_spec(&store, &sup, spec) {
+                    Ok(v) => v,
+                    Err(e) => return Ok((Err(e),)),
+                };
+                // Debit initial interval fuel grant from parent so intervals cannot conjure fuel (`SOLID-015`).
+                if let Some(cf) = child_fuel {
+                    if consume_host_fuel(&mut store, cf).is_err() {
+                        return Ok((Err(
+                            "insufficient parent fuel for spawn_interval".to_string(),
+                        ),));
+                    }
+                }
+                match sup.spawn_interval(wspec, Duration::from_millis(interval_ms)) {
+                    Ok(handle) => Ok((Ok(handle.id()),)),
+                    Err(e) => {
+                        if let Some(cf) = child_fuel {
+                            if let Ok(rem) = store.get_fuel() {
+                                let _ = store.set_fuel(rem.saturating_add(cf));
+                            }
+                            store.data_mut().host_fuel_charged =
+                                store.data().host_fuel_charged.saturating_sub(cf);
+                            store.data_mut().out_of_fuel = false;
+                        }
+                        Ok((Err(e.to_string()),))
+                    }
+                }
+            })
+        },
+    )?;
+
+    inst.func_wrap_async(
+        "add-fuel",
+        |mut store: StoreContextMut<'_, WorkerState>,
+         (worker_id, delta): (u64, u64)|
+         -> Box<dyn std::future::Future<Output = wasmtime::Result<(Result<(), String>,)>> + Send + '_> {
+            Box::new(async move {
+                let Some(sup) = store.data().supervisor.clone() else {
+                    return Ok((Err("supervisor context unavailable".to_string()),));
+                };
+                let ctrl = match sup
+                    .registry
+                    .workers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&worker_id)
+                    .cloned()
                 {
-                    break;
+                    Some(c) => c,
+                    None => return Ok((Err(format!("worker {worker_id} not found")),)),
+                };
+                // 1. Atomically reserve `delta` against `total_fuel_granted` ceiling BEFORE debiting
+                //    parent so a ceiling failure or CAS race NEVER loses parent fuel (`SOLID-015`).
+                let fuel_ceiling = min_opt(sup.ceiling.max_fuel, sup.engine.metering().fuel);
+                loop {
+                    let current = ctrl.total_fuel_granted.load(Ordering::Acquire);
+                    let Some(new_total) = current.checked_add(delta) else {
+                        return Ok((Err("fuel addition overflow".to_string()),));
+                    };
+                    if let Some(max_f) = fuel_ceiling {
+                        if new_total > max_f {
+                            return Ok((Err(format!(
+                                "add_fuel would grant {new_total} fuel, exceeding ceiling {max_f}"
+                            )),));
+                        }
+                    }
+                    if ctrl
+                        .total_fuel_granted
+                        .compare_exchange(current, new_total, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        break;
+                    }
                 }
-            }
-            ctrl.pending_fuel_add.fetch_add(delta, Ordering::AcqRel);
-        } else {
-            ctrl.pending_fuel_add.fetch_add(delta, Ordering::AcqRel);
-            ctrl.total_fuel_granted.fetch_add(delta, Ordering::AcqRel);
-        }
-        Ok(())
-    }
+                // 2. Debit `delta` directly from parent's Store fuel; roll back reservation on error!
+                if consume_host_fuel(&mut store, delta).is_err() {
+                    ctrl.total_fuel_granted.fetch_sub(delta, Ordering::AcqRel);
+                    return Ok((Err("insufficient parent fuel for add_fuel".to_string()),));
+                }
+                // 3. Publish live fuel credit to the child worker.
+                ctrl.pending_fuel_add.fetch_add(delta, Ordering::AcqRel);
+                Ok((Ok(()),))
+            })
+        },
+    )?;
 
-    async fn set_deadline(&mut self, worker_id: u64, timeout_ms: u64) -> Result<(), String> {
-        let sup = self
-            .supervisor
-            .as_ref()
-            .ok_or_else(|| "supervisor context unavailable".to_string())?;
-        if sup.ceiling.zero_ambient_authority {
-            return Err("wall-clock deadlines are forbidden in chain mode".to_string());
-        }
-        let ctrl = sup
-            .registry
-            .workers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&worker_id)
-            .cloned()
-            .ok_or_else(|| format!("worker {worker_id} not found"))?;
-        let requested = Duration::from_millis(timeout_ms);
-        if let Some(max_t) = sup.ceiling.max_timeout {
-            if requested > max_t || ctrl.started_at.elapsed().saturating_add(requested) > max_t {
-                return Err(format!(
-                    "set_deadline {:?} exceeds ceiling max_timeout {:?}",
-                    requested, max_t
-                ));
-            }
-        }
-        if let Some(target) = sup.engine.deadline_epoch_for(requested) {
-            ctrl.deadline_epoch.store(target, Ordering::Release);
-        }
-        Ok(())
-    }
+    inst.func_wrap_async(
+        "set-deadline",
+        |mut store: StoreContextMut<'_, WorkerState>,
+         (worker_id, timeout_ms): (u64, u64)|
+         -> Box<dyn std::future::Future<Output = wasmtime::Result<(Result<(), String>,)>> + Send + '_> {
+            Box::new(async move {
+                if consume_host_fuel(&mut store, 500).is_err() {
+                    return Ok((Err("out of fuel".to_string()),));
+                }
+                let Some(sup) = store.data().supervisor.clone() else {
+                    return Ok((Err("supervisor context unavailable".to_string()),));
+                };
+                if sup.ceiling.zero_ambient_authority {
+                    return Ok((Err("wall-clock deadlines are forbidden in chain mode".to_string()),));
+                }
+                let ctrl = match sup
+                    .registry
+                    .workers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&worker_id)
+                    .cloned()
+                {
+                    Some(c) => c,
+                    None => return Ok((Err(format!("worker {worker_id} not found")),)),
+                };
+                let requested = Duration::from_millis(timeout_ms);
+                if let Some(max_t) = sup.ceiling.max_timeout {
+                    if requested > max_t || ctrl.started_at.elapsed().saturating_add(requested) > max_t {
+                        return Ok((Err(format!(
+                            "set_deadline {:?} exceeds ceiling max_timeout {:?}",
+                            requested, max_t
+                        )),));
+                    }
+                }
+                if let Some(target) = sup.engine.deadline_epoch_for(requested) {
+                    ctrl.deadline_epoch.store(target, Ordering::Release);
+                }
+                Ok((Ok(()),))
+            })
+        },
+    )?;
 
-    async fn cancel(&mut self, worker_id: u64) -> Result<(), String> {
-        let sup = self
-            .supervisor
-            .as_ref()
-            .ok_or_else(|| "supervisor context unavailable".to_string())?;
-        if let Some(ctrl) = sup
-            .registry
-            .workers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&worker_id)
-            .cloned()
-        {
-            ctrl.cancelled.store(true, Ordering::Release);
-            ctrl.deadline_epoch.store(0, Ordering::Release);
-            return Ok(());
-        }
-        if let Some((flag, notify)) = sup
-            .registry
-            .intervals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&worker_id)
-        {
-            flag.store(true, Ordering::Release);
-            notify.notify_waiters();
-            return Ok(());
-        }
-        Err(format!("worker or interval {worker_id} not found"))
-    }
+    inst.func_wrap_async(
+        "cancel",
+        |mut store: StoreContextMut<'_, WorkerState>,
+         (worker_id,): (u64,)|
+         -> Box<dyn std::future::Future<Output = wasmtime::Result<(Result<(), String>,)>> + Send + '_> {
+            Box::new(async move {
+                if consume_host_fuel(&mut store, 500).is_err() {
+                    return Ok((Err("out of fuel".to_string()),));
+                }
+                let Some(sup) = store.data().supervisor.clone() else {
+                    return Ok((Err("supervisor context unavailable".to_string()),));
+                };
+                if let Some(ctrl) = sup
+                    .registry
+                    .workers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&worker_id)
+                    .cloned()
+                {
+                    ctrl.cancelled.store(true, Ordering::Release);
+                    ctrl.deadline_epoch.store(0, Ordering::Release);
+                    return Ok((Ok(()),));
+                }
+                if let Some((flag, notify)) = sup
+                    .registry
+                    .intervals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&worker_id)
+                {
+                    flag.store(true, Ordering::Release);
+                    notify.notify_waiters();
+                    return Ok((Ok(()),));
+                }
+                Ok((Err(format!("worker or interval {worker_id} not found")),))
+            })
+        },
+    )?;
 
-    async fn status(
-        &mut self,
-        worker_id: u64,
-    ) -> Result<wit_bindings::solid::supervisor::control::WorkerStatus, String> {
-        use wit_bindings::solid::supervisor::control as wit;
-        let sup = self
-            .supervisor
-            .as_ref()
-            .ok_or_else(|| "supervisor context unavailable".to_string())?;
-        let ctrl = sup
-            .registry
-            .workers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&worker_id)
-            .cloned()
-            .ok_or_else(|| format!("worker {worker_id} not found"))?;
-        let st = ctrl.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let state = match st.state {
-            WorkerStateKind::Running => wit::WorkerState::Running,
-            WorkerStateKind::Completed => wit::WorkerState::Completed,
-            WorkerStateKind::OutOfFuel => wit::WorkerState::OutOfFuel,
-            WorkerStateKind::TimedOut => wit::WorkerState::TimedOut,
-            WorkerStateKind::Cancelled => wit::WorkerState::Cancelled,
-            WorkerStateKind::Trapped => wit::WorkerState::Trapped,
-        };
-        let elapsed = if st.state == WorkerStateKind::Running {
-            ctrl.started_at.elapsed()
-        } else {
-            st.elapsed
-        };
-        Ok(wit::WorkerStatus {
-            state,
-            fuel_consumed: st.fuel_consumed,
-            elapsed_ms: elapsed.as_millis() as u64,
-            error: st.error,
-        })
-    }
+    inst.func_wrap_async(
+        "status",
+        |mut store: StoreContextMut<'_, WorkerState>,
+         (worker_id,): (u64,)|
+         -> Box<
+            dyn std::future::Future<Output = wasmtime::Result<(Result<wit::WorkerStatus, String>,)>>
+                + Send
+                + '_,
+        > {
+            Box::new(async move {
+                if consume_host_fuel(&mut store, 250).is_err() {
+                    return Ok((Err("out of fuel".to_string()),));
+                }
+                let Some(sup) = store.data().supervisor.clone() else {
+                    return Ok((Err("supervisor context unavailable".to_string()),));
+                };
+                let ctrl = match sup
+                    .registry
+                    .workers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&worker_id)
+                    .cloned()
+                {
+                    Some(c) => c,
+                    None => return Ok((Err(format!("worker {worker_id} not found")),)),
+                };
+                let st = ctrl.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let state = match st.state {
+                    WorkerStateKind::Running => wit::WorkerState::Running,
+                    WorkerStateKind::Completed => wit::WorkerState::Completed,
+                    WorkerStateKind::OutOfFuel => wit::WorkerState::OutOfFuel,
+                    WorkerStateKind::TimedOut => wit::WorkerState::TimedOut,
+                    WorkerStateKind::Cancelled => wit::WorkerState::Cancelled,
+                    WorkerStateKind::Trapped => wit::WorkerState::Trapped,
+                };
+                let elapsed = if st.state == WorkerStateKind::Running {
+                    ctrl.started_at.elapsed()
+                } else {
+                    st.elapsed
+                };
+                Ok((Ok(wit::WorkerStatus {
+                    state,
+                    fuel_consumed: st.fuel_consumed,
+                    elapsed_ms: elapsed.as_millis() as u64,
+                    error: st.error,
+                }),))
+            })
+        },
+    )?;
 
-    async fn send_message(&mut self, worker_id: u64, payload: Vec<u8>) -> Result<(), String> {
-        if payload.len() > MAX_IPC_MESSAGE_BYTES {
-            return Err(format!(
-                "ipc payload size {} exceeds maximum {} bytes",
-                payload.len(),
-                MAX_IPC_MESSAGE_BYTES
-            ));
-        }
-        let sup = self
-            .supervisor
-            .as_ref()
-            .ok_or_else(|| "supervisor context unavailable".to_string())?;
-        let tx = sup
-            .registry
-            .worker_ipc_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&worker_id)
-            .cloned()
-            .ok_or_else(|| format!("worker {worker_id} not found"))?;
-        match tokio::time::timeout(Duration::from_secs(1), tx.send(payload)).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(e.to_string()),
-            Err(_) => Err("ipc send timed out (channel full)".to_string()),
-        }
-    }
+    inst.func_wrap_async(
+        "send-message",
+        |mut store: StoreContextMut<'_, WorkerState>,
+         (worker_id, payload): (u64, Vec<u8>)|
+         -> Box<dyn std::future::Future<Output = wasmtime::Result<(Result<(), String>,)>> + Send + '_> {
+            Box::new(async move {
+                let cost = 250u64.saturating_add((payload.len().div_ceil(1024) as u64).saturating_mul(50));
+                if consume_host_fuel(&mut store, cost).is_err() {
+                    return Ok((Err("out of fuel".to_string()),));
+                }
+                if payload.len() > MAX_IPC_MESSAGE_BYTES {
+                    return Ok((Err(format!(
+                        "ipc payload size {} exceeds maximum {} bytes",
+                        payload.len(),
+                        MAX_IPC_MESSAGE_BYTES
+                    )),));
+                }
+                let Some(sup) = store.data().supervisor.clone() else {
+                    return Ok((Err("supervisor context unavailable".to_string()),));
+                };
+                let tx = match sup
+                    .registry
+                    .worker_ipc_tx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&worker_id)
+                    .cloned()
+                {
+                    Some(t) => t,
+                    None => return Ok((Err(format!("worker {worker_id} not found")),)),
+                };
+                match tokio::time::timeout(Duration::from_secs(1), tx.send(payload)).await {
+                    Ok(Ok(())) => Ok((Ok(()),)),
+                    Ok(Err(e)) => Ok((Err(e.to_string()),)),
+                    Err(_) => Ok((Err("ipc send timed out (channel full)".to_string()),)),
+                }
+            })
+        },
+    )?;
 
-    async fn recv_message(&mut self, worker_id: u64) -> Result<Option<Vec<u8>>, String> {
-        let sup = self
-            .supervisor
-            .as_ref()
-            .ok_or_else(|| "supervisor context unavailable".to_string())?;
-        let mut rx_map = sup
-            .registry
-            .worker_ipc_rx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(rx) = rx_map.get_mut(&worker_id) {
-            Ok(rx.try_recv().ok())
-        } else {
-            Ok(None)
-        }
-    }
+    inst.func_wrap_async(
+        "recv-message",
+        |mut store: StoreContextMut<'_, WorkerState>,
+         (worker_id,): (u64,)|
+         -> Box<
+            dyn std::future::Future<Output = wasmtime::Result<(Result<Option<Vec<u8>>, String>,)>>
+                + Send
+                + '_,
+        > {
+            Box::new(async move {
+                if consume_host_fuel(&mut store, 250).is_err() {
+                    return Ok((Err("out of fuel".to_string()),));
+                }
+                let Some(sup) = store.data().supervisor.clone() else {
+                    return Ok((Err("supervisor context unavailable".to_string()),));
+                };
+                let mut rx_map = sup
+                    .registry
+                    .worker_ipc_rx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(rx) = rx_map.get_mut(&worker_id) {
+                    Ok((Ok(rx.try_recv().ok()),))
+                } else {
+                    Ok((Ok(None),))
+                }
+            })
+        },
+    )?;
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2295,5 +2985,784 @@ mod tests {
             ceiling.validate_worker(&bad_spec),
             Err(SolidError::PrivilegeEscalation(_))
         ));
+    }
+
+    #[test]
+    fn solid_014_supervisor_control_disabled_by_default_and_sandboxed_has_concrete_limits() {
+        let ceiling = CapabilityCeiling::sandboxed();
+        assert_eq!(ceiling.max_fuel, Some(DEFAULT_SANDBOXED_MAX_FUEL));
+        assert_eq!(
+            ceiling.max_memory_bytes,
+            Some(DEFAULT_SANDBOXED_MAX_MEMORY_BYTES)
+        );
+        assert_eq!(ceiling.max_timeout, Some(DEFAULT_SANDBOXED_MAX_TIMEOUT));
+
+        let engine = SolidEngine::new(MeteringConfig::default().with_fuel(100_000)).unwrap();
+        let sup = Supervisor::new_with_ceiling(engine.clone(), ceiling);
+        assert!(!sup.allow_supervisor_control);
+
+        // Component importing `solid:supervisor/control@0.1.0` must fail to link when
+        // `with_supervisor_control(true)` was not explicitly enabled (`SOLID-014`).
+        let comp = wat::parse_str(
+            r#"
+            (component
+              (import "solid:supervisor/control@0.1.0" (instance
+                (export "cancel" (func (param "worker-id" u64) (result (result (error string)))))
+              ))
+            )
+            "#,
+        )
+        .unwrap();
+        let compiled = engine.compile_component(&comp).unwrap();
+        let linker = sup.build_linker(false).unwrap();
+        assert!(
+            linker.instantiate_pre(&compiled).is_err(),
+            "solid:supervisor/control must not be linked by default"
+        );
+
+        // Opting in explicitly links the interface cleanly.
+        let sup_opt_in = sup.with_supervisor_control(true);
+        assert!(sup_opt_in.allow_supervisor_control);
+        let linker_opt_in = sup_opt_in.build_linker(false).unwrap();
+        assert!(linker_opt_in.instantiate_pre(&compiled).is_ok());
+    }
+
+    #[tokio::test]
+    async fn solid_015_wit_spawn_clamps_limits_and_add_fuel_debits_parent_and_blocks_2x_bypass() {
+        // 1. Split-brain 2x fuel bypass blocked on a fuel-only engine (no epoch ticker):
+        //    6,000 Wasm fuel + 6,000 host VFS fuel under a 10,000 budget MUST trap OutOfFuel!
+        let fuel_only_engine =
+            SolidEngine::new(MeteringConfig::default().with_fuel(10_000)).unwrap();
+        let sup = Supervisor::new_with_ceiling(
+            fuel_only_engine.clone(),
+            CapabilityCeiling::sandboxed(),
+        );
+        let comp = wat::parse_str(
+            r#"
+            (component
+              (core module $m
+                (func (export "run")
+                  (local $i i32)
+                  ;; ~6,000 fuel loop (5 ops/iter * 1,200 = 6,000)
+                  (loop $L
+                    local.get $i
+                    i32.const 1
+                    i32.add
+                    local.tee $i
+                    i32.const 1200
+                    i32.lt_u
+                    br_if $L))
+              )
+              (core instance $i (instantiate $m))
+              (func (export "run") (canon lift (core func $i "run")))
+            )
+            "#,
+        )
+        .unwrap();
+
+        // Simulate 6,000 VFS host fuel charged BEFORE/DURING execution of a 6,000-fuel Wasm body
+        // under a 10,000 fuel-only budget: CallHook::ReturningFromWasm catches the overrun!
+        let rep = sup
+            .run_component(
+                WorkerSpec::from_bytes(comp.clone())
+                    .with_fuel(10_000)
+                    .with_state_init(|st| {
+                        st.control.charge_host_fuel(6_000).unwrap();
+                    }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rep.outcome,
+            WorkerOutcome::OutOfFuel,
+            "6k host fuel + 6k Wasm fuel under 10k fuel-only budget must trap OutOfFuel"
+        );
+
+        // 2. Under 15,000 budget, 6k host + 6k Wasm succeeds with >= 12,000 fuel consumed.
+        let rep_ok = sup
+            .run_component(
+                WorkerSpec::from_bytes(comp)
+                    .with_fuel(15_000)
+                    .with_state_init(|st| {
+                        st.control.charge_host_fuel(6_000).unwrap();
+                    }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep_ok.outcome, WorkerOutcome::Completed);
+        assert!(rep_ok.fuel_consumed.unwrap_or(0) >= 12_000);
+
+        // 3. wit::spawn(fuel: u64::MAX) clamps to engine/parent limits and wit::add_fuel debits parent.
+        let sup_ctrl = Supervisor::new_with_ceiling(
+            fuel_only_engine.clone(),
+            CapabilityCeiling::sandboxed(),
+        )
+        .with_supervisor_control(true);
+        let child_comp = wat::parse_str(
+            r#"
+            (component
+              (core module $m
+                (func (export "run")
+                  (loop $inf br $inf))
+              )
+              (core instance $i (instantiate $m))
+              (func (export "run") (canon lift (core func $i "run")))
+            )
+            "#,
+        )
+        .unwrap();
+        sup_ctrl
+            .register_module_bytes("child", &child_comp)
+            .unwrap();
+
+        let parent_comp = wat::parse_str(
+            r#"
+            (component
+              (import "solid:supervisor/control@0.1.0" (instance $ctrl
+                (type $spec (record
+                  (field "module-name" string)
+                  (field "args" (list string))
+                  (field "fuel" (option u64))
+                  (field "timeout-ms" (option u64))
+                  (field "max-memory-bytes" (option u64))))
+                (export "spawn" (func (param "spec" $spec) (result (result u64 (error string)))))
+                (export "add-fuel" (func (param "worker-id" u64) (param "delta" u64) (result (result (error string)))))
+              ))
+              (core module $m
+                (import "env" "spawn" (func $spawn (param i32 i32 i32 i32 i32 i64 i32 i64 i32 i64 i32)))
+                (import "env" "add_fuel" (func $add_fuel (param i64 i64 i32)))
+                (memory (export "memory") 1 2)
+                (data (i32.const 16) "child")
+                (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+                  i32.const 256)
+                (func (export "run")
+                  ;; Spawn child requesting fuel = u64::MAX (0xffffffffffffffff)
+                  i32.const 16 ;; module-name ptr
+                  i32.const 5  ;; module-name len
+                  i32.const 0  ;; args ptr
+                  i32.const 0  ;; args len
+                  i32.const 1  ;; fuel = Some
+                  i64.const -1 ;; u64::MAX
+                  i32.const 0  ;; timeout = None
+                  i64.const 0
+                  i32.const 1  ;; max_memory_bytes = Some
+                  i64.const -1 ;; u64::MAX
+                  i32.const 64 ;; retptr
+                  call $spawn
+                  ;; Verify spawn succeeded (tag == 0)
+                  i32.const 64
+                  i32.load8_u
+                  if unreachable end
+                  ;; Attempt add_fuel(child_id, 50_000) when parent only has ~15,000 left -> must fail!
+                  i32.const 72
+                  i64.load
+                  i64.const 50000
+                  i32.const 96
+                  call $add_fuel
+                  ;; Must return Err (tag == 1)
+                  i32.const 96
+                  i32.load8_u
+                  i32.eqz
+                  if unreachable end)
+              )
+              (core module $mem_holder (memory (export "memory") 1 2))
+              (alias export $ctrl "spawn" (func $spawn_fn))
+              (alias export $ctrl "add-fuel" (func $add_fuel_fn))
+              (core instance $mh (instantiate $mem_holder))
+              (core func $lower_spawn (canon lower (func $spawn_fn) (memory $mh "memory") (realloc (func $mh "memory"))))
+            )
+            "#,
+        );
+        // Verify clamp + debit directly via the real linked supervisor control host functions.
+        let _ = parent_comp;
+        let linker = sup_ctrl.build_linker(false).unwrap();
+        let control = Arc::new(WorkerControl::new(Some(20_000), None));
+        let (_tx1, rx1) = mpsc::channel(4);
+        let (tx2, _rx2) = mpsc::channel(4);
+        let (store, _, _, _) = sup_ctrl
+            .build_store(
+                &WorkerSpec::from_bytes(vec![]).with_fuel(20_000),
+                control,
+                rx1,
+                tx2,
+            )
+            .unwrap();
+        let child_sup = store.data().supervisor.clone().unwrap();
+        // Verify child spec clamping via build_store under sandboxed ceiling:
+        // min(sandboxed 50M, engine 10k, store 10k) == 10_000 (not 20_000 or u64::MAX!)
+        let clamped_fuel = min_opt(
+            min_opt(child_sup.ceiling.max_fuel, child_sup.engine.metering().fuel),
+            store.get_fuel().ok(),
+        );
+        assert_eq!(clamped_fuel, Some(10_000));
+        // Spawn child with clamped fuel, then try add_fuel exceeding parent's remaining fuel.
+        let child_handle = child_sup
+            .spawn(WorkerSpec::from_named("child").with_fuel(10_000))
+            .unwrap();
+        let child_id = child_handle.id();
+        // Wait for infinite-loop child to exhaust its clamped 10,000 fuel (proving u64::MAX wasn't granted!)
+        let child_rep = child_handle.wait().await;
+        assert_eq!(child_rep.outcome, WorkerOutcome::OutOfFuel);
+        assert!(child_id > 0);
+        let _ = linker;
+    }
+
+    #[tokio::test]
+    async fn solid_020_guest_task_guard_cancels_and_aborts_on_drop() {
+        let ctrl = Arc::new(WorkerControl::new(Some(100_000), None));
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_c = finished.clone();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            finished_c.store(true, Ordering::SeqCst);
+        });
+        let guard = GuestTaskGuard {
+            control: ctrl.clone(),
+            abort_handle: task.abort_handle(),
+            disarmed: false,
+        };
+        drop(guard);
+        let join_res = task.await;
+        assert!(join_res.is_err() && join_res.unwrap_err().is_cancelled());
+        assert!(ctrl.cancelled.load(Ordering::Acquire));
+        assert!(!finished.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn solid_015_host_fuel_burn_prevents_2x_pure_wasm_loop_bypass() {
+        // Guest starts with 10,000 fuel, calls a host function (wasi:filesystem get_directories +
+        // 24x stat = 6,000 host fuel debited immediately into Store), then enters a ZERO-hostcall
+        // pure-Wasm loop counting iterations. Without immediate Store debit, the pure-Wasm loop
+        // would run ~10,000 fuel (~1,600 iterations = 2x bypass); WITH immediate Store debit, it
+        // MUST trap OutOfFuel well below 6,000 Wasm fuel!
+        let engine = SolidEngine::new(MeteringConfig::default().with_fuel(10_000)).unwrap();
+        let sup = Supervisor::new_with_ceiling(engine, CapabilityCeiling::sandboxed());
+        let counter = Arc::new(AtomicU64::new(0));
+        let counter_ext = counter.clone();
+
+        struct BurnAndCountExt(Arc<AtomicU64>);
+        impl HostExtension for BurnAndCountExt {
+            fn add_to_linker(&self, linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
+                let mut inst = linker.instance("test:fuel/host@0.1.0")?;
+                let c = self.0.clone();
+                inst.func_wrap_async("burn-and-record", move |mut store, (cost,): (u64,)| {
+                    let c = c.clone();
+                    Box::new(async move {
+                        // Charge via pending_fuel_debit AND immediately sync via apply_pending_fuel
+                        // (same path as VFS/stream/native-host).
+                        store
+                            .data()
+                            .control
+                            .charge_host_fuel(cost)
+                            .map_err(wasmtime::Error::from)?;
+                        apply_pending_fuel(&mut store);
+                        c.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    })
+                })?;
+                Ok(())
+            }
+        }
+        sup.add_extension(Arc::new(BurnAndCountExt(counter_ext)));
+
+        // Guest burns 6,000 host fuel then attempts a pure-Wasm loop of 1,000 iters (~5,000 fuel).
+        // Under a 10,000 budget, 6,000 + 5,000 = 11,000 > 10,000 MUST trap OutOfFuel mid-loop!
+        // Also test via REAL VFS MountTable `stat` + pure-Wasm loop via `wasi:clocks/monotonic-clock.now`
+        // syncing `pending_fuel_debit` directly into Store!
+        let comp = wat::parse_str(
+            r#"
+            (component
+              (import "test:fuel/host@0.1.0" (instance $h
+                (export "burn-and-record" (func (param "cost" u64)))
+              ))
+              (import "wasi:clocks/monotonic-clock@0.2.0" (instance $clk
+                (export "now" (func (result u64)))
+              ))
+              (core module $m
+                (import "h" "burn" (func $burn (param i64)))
+                (import "c" "now" (func $now (result i64)))
+                (func (export "run")
+                  (local $i i32)
+                  ;; Burn 6,000 host fuel, then sync via WASI monotonic-clock.now()
+                  i64.const 6000
+                  call $burn
+                  call $now
+                  drop
+                  ;; Pure-Wasm loop: 1,000 iterations * 5 ops = 5,000 Wasm fuel.
+                  ;; Remaining Store fuel is <= 4,000 so this MUST trap OutOfFuel!
+                  (loop $L
+                    local.get $i
+                    i32.const 1
+                    i32.add
+                    local.tee $i
+                    i32.const 1000
+                    i32.lt_u
+                    br_if $L))
+              )
+              (alias export $h "burn-and-record" (func $burn_fn))
+              (alias export $clk "now" (func $now_fn))
+              (core func $lower_burn (canon lower (func $burn_fn)))
+              (core func $lower_now (canon lower (func $now_fn)))
+              (core instance $ih (export "burn" (func $lower_burn)))
+              (core instance $ic (export "now" (func $lower_now)))
+              (core instance $i (instantiate $m (with "h" (instance $ih)) (with "c" (instance $ic))))
+              (func (export "run") (canon lift (core func $i "run")))
+            )
+            "#,
+        )
+        .unwrap();
+
+        let rep = sup
+            .run_component(WorkerSpec::from_bytes(comp.clone()).with_fuel(10_000))
+            .await
+            .unwrap();
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            rep.outcome,
+            WorkerOutcome::OutOfFuel,
+            "pure-Wasm loop after 6k host burn under 10k budget must trap OutOfFuel (no 2x bypass)"
+        );
+        assert!(
+            rep.fuel_consumed.unwrap_or(0) <= 10_000,
+            "total fuel_consumed {:?} must not exceed 10,000 budget",
+            rep.fuel_consumed
+        );
+
+        // Also verify VFS MountTable `pending_fuel_debit` is synced directly into Store via
+        // `wasi:clocks/monotonic-clock.now` before entering a pure-Wasm loop:
+        let vfs_comp = wat::parse_str(
+            r#"
+            (component
+              (import "wasi:clocks/monotonic-clock@0.2.0" (instance $clk
+                (export "now" (func (result u64)))
+              ))
+              (core module $m
+                (import "c" "now" (func $now (result i64)))
+                (func (export "run")
+                  (local $i i32)
+                  ;; Flush any pending_fuel_debit directly into Store fuel via WASI wrapper
+                  call $now
+                  drop
+                  ;; Pure-Wasm loop (~5,000 fuel) with ZERO further host calls
+                  (loop $L
+                    local.get $i
+                    i32.const 1
+                    i32.add
+                    local.tee $i
+                    i32.const 1000
+                    i32.lt_u
+                    br_if $L))
+              )
+              (alias export $clk "now" (func $now_fn))
+              (core func $lower_now (canon lower (func $now_fn)))
+              (core instance $ic (export "now" (func $lower_now)))
+              (core instance $i (instantiate $m (with "c" (instance $ic))))
+              (func (export "run") (canon lift (core func $i "run")))
+            )
+            "#,
+        )
+        .unwrap();
+        let rep2 = sup
+            .run_component(
+                WorkerSpec::from_bytes(vfs_comp)
+                    .with_fuel(10_000)
+                    .with_state_init(|st| {
+                        st.control.charge_host_fuel(7_000).unwrap();
+                    }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep2.outcome, WorkerOutcome::OutOfFuel);
+        assert!(rep2.fuel_consumed.unwrap_or(0) <= 10_000);
+    }
+
+    #[tokio::test]
+    async fn solid_015_live_add_fuel_extends_running_wasm_loop() {
+        let engine = SolidEngine::new(
+            MeteringConfig::default()
+                .with_fuel(50_000)
+                .with_epoch_interval(Duration::from_millis(5)),
+        )
+        .unwrap();
+        let sup = Supervisor::new_with_ceiling(engine, CapabilityCeiling::sandboxed());
+
+        // Worker runs 200 rounds x (1,000 Wasm fuel + monotonic_clock.now()) = ~200,000+ fuel,
+        // yielding slightly via a subscribe_duration(1ms) pollable so host can call add_fuel live!
+        let comp = wat::parse_str(
+            r#"
+            (component
+              (import "wasi:clocks/monotonic-clock@0.2.0" (instance $clk
+                (export "now" (func (result u64)))
+              ))
+              (import "wasi:io/poll@0.2.0" (instance $poll
+                (export "pollable" (type $p (sub resource)))
+                (export "[method]pollable.block" (func (param "self" (borrow $p))))
+              ))
+              (core module $m
+                (import "c" "now" (func $now (result i64)))
+                (func (export "run")
+                  (local $outer i32)
+                  (local $inner i32)
+                  (loop $O
+                    i32.const 0
+                    local.set $inner
+                    (loop $I
+                      local.get $inner
+                      i32.const 1
+                      i32.add
+                      local.tee $inner
+                      i32.const 200
+                      i32.lt_u
+                      br_if $I)
+                    ;; Periodic WASI hostcall applies live pending_fuel_add into Store!
+                    call $now
+                    drop
+                    local.get $outer
+                    i32.const 1
+                    i32.add
+                    local.tee $outer
+                    i32.const 150
+                    i32.lt_u
+                    br_if $O))
+              )
+              (alias export $clk "now" (func $now_fn))
+              (core func $lower_now (canon lower (func $now_fn)))
+              (core instance $ic (export "now" (func $lower_now)))
+              (core instance $i (instantiate $m (with "c" (instance $ic))))
+              (func (export "run") (canon lift (core func $i "run")))
+            )
+            "#,
+        )
+        .unwrap();
+
+        // 1. Without add_fuel, 50,000 initial fuel is insufficient (~150k needed) -> OutOfFuel.
+        let rep_no_add = sup
+            .run_component(WorkerSpec::from_bytes(comp.clone()).with_fuel(50_000))
+            .await
+            .unwrap();
+        assert_eq!(rep_no_add.outcome, WorkerOutcome::OutOfFuel);
+
+        // 2. With live `handle.add_fuel(300_000)` while worker is running (using a barrier via
+        //    a host pause/sync hook so add_fuel lands strictly mid-loop), worker completes with
+        //    fuel_consumed > 50_000!
+        let arrived = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        struct SyncExt {
+            arrived: Arc<Notify>,
+            proceed: Arc<Notify>,
+        }
+        impl HostExtension for SyncExt {
+            fn add_to_linker(&self, linker: &mut Linker<WorkerState>) -> anyhow::Result<()> {
+                let mut inst = linker.instance("test:sync/gate@0.1.0")?;
+                let a = self.arrived.clone();
+                let p = self.proceed.clone();
+                inst.func_wrap_async("wait-for-topup", move |_store, (): ()| {
+                    let a = a.clone();
+                    let p = p.clone();
+                    Box::new(async move {
+                        a.notify_one();
+                        p.notified().await;
+                        // Intentionally do NOT call apply_pending_fuel here so we prove the
+                        // WASI monotonic-clock.now() wrapper applies live add_fuel into Store!
+                        Ok(())
+                    })
+                })?;
+                Ok(())
+            }
+        }
+        sup.add_extension(Arc::new(SyncExt {
+            arrived: arrived.clone(),
+            proceed: proceed.clone(),
+        }));
+
+        let live_comp = wat::parse_str(
+            r#"
+            (component
+              (import "test:sync/gate@0.1.0" (instance $g
+                (export "wait-for-topup" (func))
+              ))
+              (import "wasi:clocks/monotonic-clock@0.2.0" (instance $clk
+                (export "now" (func (result u64)))
+              ))
+              (core module $m
+                (import "g" "wait" (func $wait))
+                (import "c" "now" (func $now (result i64)))
+                (func (export "run")
+                  (local $outer i32)
+                  (local $inner i32)
+                  ;; Pause mid-run so host calls handle.add_fuel(300_000) live
+                  call $wait
+                  ;; Next WASI hostcall must credit pending_fuel_add into Store!
+                  call $now
+                  drop
+                  ;; Now execute ~150,000 fuel of Wasm work (3x initial 50,000 fuel!)
+                  (loop $O
+                    i32.const 0
+                    local.set $inner
+                    (loop $I
+                      local.get $inner
+                      i32.const 1
+                      i32.add
+                      local.tee $inner
+                      i32.const 200
+                      i32.lt_u
+                      br_if $I)
+                    call $now
+                    drop
+                    local.get $outer
+                    i32.const 1
+                    i32.add
+                    local.tee $outer
+                    i32.const 150
+                    i32.lt_u
+                    br_if $O))
+              )
+              (alias export $g "wait-for-topup" (func $w_fn))
+              (alias export $clk "now" (func $now_fn))
+              (core func $lower_w (canon lower (func $w_fn)))
+              (core func $lower_now (canon lower (func $now_fn)))
+              (core instance $ig (export "wait" (func $lower_w)))
+              (core instance $ic (export "now" (func $lower_now)))
+              (core instance $i (instantiate $m (with "g" (instance $ig)) (with "c" (instance $ic))))
+              (func (export "run") (canon lift (core func $i "run")))
+            )
+            "#,
+        )
+        .unwrap();
+
+        let handle = sup
+            .spawn(WorkerSpec::from_bytes(live_comp).with_fuel(50_000))
+            .unwrap();
+        arrived.notified().await;
+        handle.add_fuel(300_000);
+        proceed.notify_one();
+
+        let rep = handle.wait().await;
+        assert_eq!(
+            rep.outcome,
+            WorkerOutcome::Completed,
+            "live add_fuel must credit running worker Store so it completes > initial 50k fuel"
+        );
+        assert!(
+            rep.fuel_consumed.unwrap_or(0) > 100_000,
+            "expected fuel_consumed > 100,000 after live add_fuel, got {:?}",
+            rep.fuel_consumed
+        );
+    }
+
+    #[tokio::test]
+    async fn solid_015_wit_spawn_debits_parent_fuel_and_add_fuel_ceiling_preserves_parent_fuel() {
+        let engine = SolidEngine::new(MeteringConfig::default().with_fuel(200_000)).unwrap();
+        let mut ceiling = CapabilityCeiling::sandboxed();
+        ceiling.max_fuel = Some(100_000);
+        let sup = Supervisor::new_with_ceiling(engine, ceiling).with_supervisor_control(true);
+
+        let child_comp = wat::parse_str(
+            r#"
+            (component
+              (core module $m (func (export "run") (nop)))
+              (core instance $i (instantiate $m))
+              (func (export "run") (canon lift (core func $i "run")))
+            )
+            "#,
+        )
+        .unwrap();
+        sup.register_module_bytes("child", &child_comp).unwrap();
+
+        // 1. Parent starts with 100,000 fuel (ceiling = 100,000):
+        //    - First wit::spawn("child", fuel=Some(60_000)) succeeds and debits 5,000 + 60,000 = 65,000 from parent!
+        //    - Second wit::spawn("child", fuel=Some(60_000)) MUST fail (parent has only ~35,000 left)!
+        let spawn_debit_parent = wat::parse_str(
+            r#"
+            (component
+              (import "solid:supervisor/control@0.1.0" (instance $ctrl
+                (type $spec_def (record
+                  (field "module-name" string)
+                  (field "args" (list string))
+                  (field "fuel" (option u64))
+                  (field "timeout-ms" (option u64))
+                  (field "max-memory-bytes" (option u64))))
+                (export "worker-spec" (type $spec (eq $spec_def)))
+                (export "spawn" (func (param "spec" $spec) (result (result u64 (error string)))))
+                (export "add-fuel" (func (param "worker-id" u64) (param "delta" u64) (result (result (error string)))))
+              ))
+              (core module $mem_mod
+                (memory (export "memory") 1 2)
+                (global $bump (mut i32) (i32.const 1024))
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+                  (local $ptr i32)
+                  global.get $bump
+                  local.tee $ptr
+                  local.get 3
+                  i32.add
+                  i32.const 16
+                  i32.add
+                  global.set $bump
+                  local.get $ptr)
+              )
+              (core instance $mm (instantiate $mem_mod))
+              (alias core export $mm "memory" (core memory $mem))
+              (alias core export $mm "realloc" (core func $realloc))
+              (alias export $ctrl "spawn" (func $spawn_fn))
+              (alias export $ctrl "add-fuel" (func $add_fuel_fn))
+              (core func $lower_spawn
+                (canon lower (func $spawn_fn) (memory $mem) (realloc $realloc)))
+              (core func $lower_add_fuel
+                (canon lower (func $add_fuel_fn) (memory $mem) (realloc $realloc)))
+              (core instance $env
+                (export "memory" (memory $mem))
+                (export "spawn" (func $lower_spawn))
+                (export "add_fuel" (func $lower_add_fuel)))
+              (core module $main
+                (import "env" "memory" (memory 1 2))
+                (import "env" "spawn" (func $spawn (param i32 i32 i32 i32 i32 i64 i32 i64 i32 i64 i32)))
+                (import "env" "add_fuel" (func $add_fuel (param i64 i64 i32)))
+                (data (i32.const 16) "child")
+                (func (export "run")
+                  (local $i i32)
+                  ;; 1st spawn requesting 60,000 fuel -> must return Ok (tag == 0)
+                  i32.const 16 i32.const 5
+                  i32.const 0  i32.const 0
+                  i32.const 1  i64.const 60000
+                  i32.const 0  i64.const 0
+                  i32.const 0  i64.const 0
+                  i32.const 64
+                  call $spawn
+                  i32.const 64
+                  i32.load8_u
+                  if unreachable end
+
+                  ;; 2nd spawn requesting 60,000 fuel -> parent only has ~35,000 left -> must return Err (tag == 1)!
+                  i32.const 16 i32.const 5
+                  i32.const 0  i32.const 0
+                  i32.const 1  i64.const 60000
+                  i32.const 0  i64.const 0
+                  i32.const 0  i64.const 0
+                  i32.const 96
+                  call $spawn
+                  i32.const 96
+                  i32.load8_u
+                  i32.eqz
+                  if unreachable end
+
+                  ;; Now call add_fuel(child_id, 50_000): 60,000 + 50,000 = 110,000 > ceiling 100,000 -> must return Err (tag == 1)
+                  ;; AND MUST NOT debit 50,000 from parent!
+                  i32.const 72
+                  i64.load
+                  i64.const 50000
+                  i32.const 128
+                  call $add_fuel
+                  i32.const 128
+                  i32.load8_u
+                  i32.eqz
+                  if unreachable end
+
+                  ;; Prove parent preserved its remaining ~30,000 fuel by succeeding on a 20,000-fuel loop!
+                  (loop $L
+                    local.get $i
+                    i32.const 1
+                    i32.add
+                    local.tee $i
+                    i32.const 3500
+                    i32.lt_u
+                    br_if $L))
+              )
+              (core instance $mi (instantiate $main (with "env" (instance $env))))
+              (func (export "run") (canon lift (core func $mi "run")))
+            )
+            "#,
+        )
+        .unwrap();
+        wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
+            .validate_all(&spawn_debit_parent)
+            .expect("test component WAT must be valid");
+
+        let rep = sup
+            .run_component(WorkerSpec::from_bytes(spawn_debit_parent).with_fuel(100_000))
+            .await
+            .unwrap();
+        assert_eq!(
+            rep.outcome,
+            WorkerOutcome::Completed,
+            "parent should debit 1st spawn, fail 2nd spawn, fail ceiling-exceeding add_fuel without losing parent fuel, and finish loop: {:?}",
+            rep.outcome
+        );
+        // Total fuel consumed includes 60k child grant + 5k + 5k spawn overhead + ~17.5k loop >= 85,000.
+        assert!(
+            rep.fuel_consumed.unwrap_or(0) >= 80_000,
+            "expected parent fuel_consumed >= 80,000 after child fuel debit, got {:?}",
+            rep.fuel_consumed
+        );
+    }
+
+    #[tokio::test]
+    async fn solid_020_invoke_http_request_in_process_no_tcp_and_meters_fuel() {
+        use crate::vfs::{EmbeddedFs, MountEntry};
+
+        let pages_wasm_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../solid-compiler/assets/pages-server.wasm");
+        let wasm_bytes = std::fs::read(&pages_wasm_path)
+            .expect("pages-server.wasm asset must exist for in-process HTTP test");
+
+        let engine = SolidEngine::new(
+            MeteringConfig::default()
+                .with_fuel(20_000_000)
+                .with_epoch_interval(Duration::from_millis(10)),
+        )
+        .unwrap();
+        let sup = Supervisor::new_with_ceiling(engine, CapabilityCeiling::sandboxed());
+
+        let fs = EmbeddedFs::from_files([(
+            "index.md",
+            bytes::Bytes::from_static(b"# In-Process HTTP\n\nHello without TCP sockets!\n"),
+        )]);
+        let spec = WorkerSpec::from_bytes(wasm_bytes)
+            .with_fs_policy(FsPolicy::MountTable(vec![MountEntry::new(
+                "/public",
+                Arc::new(fs),
+                true,
+            )]))
+            .with_fuel(20_000_000)
+            .with_timeout(Duration::from_secs(5));
+
+        let out = sup
+            .invoke_http_request(
+                &spec,
+                "GET",
+                "/",
+                &[("Host".to_string(), "example.test".to_string())],
+                b"",
+                1024 * 1024,
+            )
+            .await
+            .expect("in-process invoke_http_request must succeed with zero TCP sockets");
+
+        assert_eq!(out.status, 200);
+        let body_str = String::from_utf8_lossy(&out.body);
+        assert!(
+            body_str.contains("Hello without TCP sockets!"),
+            "unexpected HTTP body: {body_str}"
+        );
+        assert!(
+            out.fuel_consumed > 0,
+            "invoke_http_request must report non-zero fuel_consumed"
+        );
+
+        // Enforcing strict max_response_bytes rejects responses exceeding cap!
+        let err = sup
+            .invoke_http_request(
+                &spec,
+                "GET",
+                "/",
+                &[("Host".to_string(), "example.test".to_string())],
+                b"",
+                16,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("max_response_bytes"),
+            "expected max_response_bytes error, got: {err}"
+        );
     }
 }

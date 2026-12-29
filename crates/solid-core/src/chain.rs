@@ -6,6 +6,8 @@
 
 use crate::error::{SolidError, SolidResult};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use wasm_encoder::reencode::{Reencode, RoundtripReencoder};
 use wasmparser::{
     BlockType, ComponentAlias, ComponentDefinedType, ComponentExternalKind, ComponentFuncResult,
     ComponentInstance, ComponentOuterAliasKind, ComponentType, ComponentTypeDeclaration,
@@ -16,8 +18,25 @@ use wasmparser::{
 
 /// Maximum total functions permitted across a chain-mode module/component (anti-compile-bomb).
 pub const MAX_CHAIN_FUNCTIONS: usize = 4096;
-/// Maximum total locals permitted per function in chain mode (anti-compile-bomb).
-pub const MAX_CHAIN_LOCALS_PER_FUNC: u32 = 4096;
+/// Maximum total locals permitted per function in chain mode (`SOLID-007`, anti-compile-bomb).
+/// Sized with `MAX_CHAIN_CALL_DEPTH` and `DEFAULT_MAX_CORE_INSTANCES_PER_COMPONENT` so even
+/// worst-case mutual recursion across all core instances stays strictly below `max_wasm_stack / 2`
+/// (`4 * 256 * (256 + 64) * 8 = 2.50 MiB < 4 MiB`).
+pub const MAX_CHAIN_LOCALS_PER_FUNC: u32 = 256;
+/// Maximum parameters (or results) permitted per function in chain mode (`SOLID-007`).
+pub const MAX_CHAIN_PARAMS_PER_FUNC: u32 = 64;
+/// Default deterministic Wasm-level call depth ceiling in chain mode (`SOLID-007`).
+pub const MAX_CHAIN_CALL_DEPTH: u32 = 256;
+/// Default maximum instantiated core instances per component (`SOLID-009`, Grok `SOLID-001`).
+pub const DEFAULT_MAX_CORE_INSTANCES_PER_COMPONENT: u32 = 4;
+/// Default maximum instantiated linear memories per component (`SOLID-009`, Grok `SOLID-001`).
+pub const DEFAULT_MAX_MEMORIES_PER_COMPONENT: u32 = 4;
+/// Default maximum instantiated tables per component (`SOLID-009`, Grok `SOLID-001`).
+pub const DEFAULT_MAX_TABLES_PER_COMPONENT: u32 = 4;
+/// Chunk size (bytes) per metered loop iteration for bulk-memory ops (`SOLID-008`, ~1 fuel / 22 bytes).
+const BULK_MEM_CHUNK_BYTES: i32 = 512;
+/// Fuel charged per 64 KiB page grown via `memory.grow` in Chain Mode (`SOLID-008`).
+const CHAIN_MEMORY_GROW_FUEL_PER_PAGE: u32 = 1_000;
 /// Maximum nested core modules permitted in a chain-mode component (anti-compile-bomb).
 pub const MAX_CHAIN_CORE_MODULES: usize = 64;
 /// Maximum nested components permitted in a chain-mode component (anti-compile-bomb).
@@ -26,6 +45,22 @@ pub const MAX_CHAIN_NESTED_COMPONENTS: usize = 16;
 pub const MAX_CHAIN_INSTANCES: usize = 64;
 /// Maximum nesting depth when recursively validating component types.
 const MAX_COMPONENT_TYPE_DEPTH: usize = 64;
+
+fn default_max_call_depth() -> u32 {
+    MAX_CHAIN_CALL_DEPTH
+}
+fn default_max_params_per_func() -> u32 {
+    MAX_CHAIN_PARAMS_PER_FUNC
+}
+fn default_max_core_instances_per_component() -> u32 {
+    DEFAULT_MAX_CORE_INSTANCES_PER_COMPONENT
+}
+fn default_max_memories_per_component() -> u32 {
+    DEFAULT_MAX_MEMORIES_PER_COMPONENT
+}
+fn default_max_tables_per_component() -> u32 {
+    DEFAULT_MAX_TABLES_PER_COMPONENT
+}
 
 /// Wasmtime pooling allocator settings for sub-millisecond cold starts and
 /// parallel execution across pooled slots.
@@ -44,10 +79,10 @@ impl Default for PoolingConfig {
     fn default() -> Self {
         Self {
             total_component_instances: 64,
-            total_core_instances: 64,
-            total_memories: 64,
+            total_core_instances: 256,
+            total_memories: 256,
             max_memory_size: 16 * 1024 * 1024, // 16 MiB per slot
-            total_tables: 64,
+            total_tables: 256,
             table_elements: 10_000,
             total_stacks: 64,
         }
@@ -64,6 +99,8 @@ pub struct ChainConfig {
     /// Hard upper bound on table elements per contract invocation.
     pub max_table_elements: usize,
     /// Hard upper bound on Wasm call stack depth (bytes).
+    /// Sized well above `max_call_depth * worst_case_frame_bytes` so deterministic Wasm-level
+    /// call-depth metering always fires before native stack overflow on both x86_64 and aarch64.
     pub max_wasm_stack: usize,
     /// Maximum allowed contract bytecode size (bytes).
     pub max_bytecode_bytes: usize,
@@ -72,10 +109,24 @@ pub struct ChainConfig {
     /// Reject unbounded memory/table declarations (`maximum` must be specified and within limits).
     pub require_bounded_memory: bool,
     /// Allow standard WebAssembly bulk-memory instructions (`memory.copy`, `memory.fill`, `memory.init`).
-    /// Defaults to `false` for strict single-instruction fuel proportionality; chains supporting
-    /// Rust `wasm32-wasip2` contracts (which emit `memory.copy`/`memory.fill` for `memcpy`/`memset`)
-    /// may opt in while relying on `max_memory_bytes` and outer block/tx execution bounds.
+    /// Defaults to `false`; when enabled, Chain Mode instruments every `memory.fill`/`memory.copy`/
+    /// `memory.init` with deterministic byte-proportional chunked fuel metering (`SOLID-008`).
     pub allow_bulk_memory: bool,
+    /// Deterministic Wasm-level maximum call depth injected into every core function (`SOLID-007`).
+    #[serde(default = "default_max_call_depth")]
+    pub max_call_depth: u32,
+    /// Maximum parameters/results permitted per core function (`SOLID-007`).
+    #[serde(default = "default_max_params_per_func")]
+    pub max_params_per_func: u32,
+    /// Maximum instantiated core instances permitted per component (`SOLID-009`, Grok `SOLID-001`).
+    #[serde(default = "default_max_core_instances_per_component")]
+    pub max_core_instances_per_component: u32,
+    /// Maximum instantiated linear memories permitted per component (`SOLID-009`, Grok `SOLID-001`).
+    #[serde(default = "default_max_memories_per_component")]
+    pub max_memories_per_component: u32,
+    /// Maximum instantiated tables permitted per component (`SOLID-009`, Grok `SOLID-001`).
+    #[serde(default = "default_max_tables_per_component")]
+    pub max_tables_per_component: u32,
     /// Optional Wasmtime pooling allocator for parallel zero-JIT `.cwasm` execution.
     pub pooling: Option<PoolingConfig>,
 }
@@ -86,11 +137,16 @@ impl Default for ChainConfig {
             default_fuel: 10_000_000,
             max_memory_bytes: 16 * 1024 * 1024,
             max_table_elements: 10_000,
-            max_wasm_stack: 512 * 1024,
+            max_wasm_stack: 8 * 1024 * 1024,
             max_bytecode_bytes: 512 * 1024,
             integer_only: true,
             require_bounded_memory: true,
             allow_bulk_memory: false,
+            max_call_depth: MAX_CHAIN_CALL_DEPTH,
+            max_params_per_func: MAX_CHAIN_PARAMS_PER_FUNC,
+            max_core_instances_per_component: DEFAULT_MAX_CORE_INSTANCES_PER_COMPONENT,
+            max_memories_per_component: DEFAULT_MAX_MEMORIES_PER_COMPONENT,
+            max_tables_per_component: DEFAULT_MAX_TABLES_PER_COMPONENT,
             pooling: Some(PoolingConfig::default()),
         }
     }
@@ -143,9 +199,56 @@ impl ChainConfig {
         self
     }
 
+    pub fn with_max_call_depth(mut self, depth: u32) -> Self {
+        self.max_call_depth = depth;
+        self
+    }
+
+    pub fn with_max_params_per_func(mut self, max_params: u32) -> Self {
+        self.max_params_per_func = max_params;
+        self
+    }
+
+    pub fn with_max_core_instances_per_component(mut self, max_instances: u32) -> Self {
+        self.max_core_instances_per_component = max_instances;
+        self
+    }
+
+    pub fn with_max_memories_per_component(mut self, max_memories: u32) -> Self {
+        self.max_memories_per_component = max_memories;
+        self
+    }
+
+    pub fn with_max_tables_per_component(mut self, max_tables: u32) -> Self {
+        self.max_tables_per_component = max_tables;
+        self
+    }
+
     pub fn with_pooling(mut self, pooling: Option<PoolingConfig>) -> Self {
         self.pooling = pooling;
         self
+    }
+
+    /// Returns the deterministic call-depth limit clamped so that even if every core instance in
+    /// the component (`max_core_instances_per_component`) mutually recurses with maximum locals
+    /// (`MAX_CHAIN_LOCALS_PER_FUNC`) and parameters (`max_params_per_func`), worst-case native
+    /// stack usage remains strictly below `max_wasm_stack / 2` across both `x86_64` and `aarch64`
+    /// (`SOLID-007`).
+    pub fn effective_max_call_depth(&self) -> u32 {
+        if self.max_call_depth == 0 {
+            return 0;
+        }
+        let max_instances = self.max_core_instances_per_component.max(1) as u64;
+        let slots_per_frame = (MAX_CHAIN_LOCALS_PER_FUNC as u64)
+            .saturating_add(self.max_params_per_func as u64)
+            .max(1);
+        let worst_bytes_per_depth = max_instances
+            .saturating_mul(slots_per_frame)
+            .saturating_mul(8);
+        let half_stack = (self.max_wasm_stack as u64) / 2;
+        let safe_depth = (half_stack / worst_bytes_per_depth.max(1)).max(1);
+        self.max_call_depth
+            .min(safe_depth.min(u32::MAX as u64) as u32)
     }
 }
 
@@ -442,15 +545,29 @@ fn validate_table_type(
     Ok((table.initial, max_elems))
 }
 
-fn validate_rec_group(rec_group: &RecGroup, integer_only: bool) -> SolidResult<()> {
+fn validate_rec_group(rec_group: &RecGroup, config: &ChainConfig) -> SolidResult<()> {
     for sub_ty in rec_group.types() {
         match &sub_ty.composite_type.inner {
             CompositeInnerType::Func(func_ty) => {
+                if func_ty.params().len() > config.max_params_per_func as usize {
+                    return Err(SolidError::ChainValidation(format!(
+                        "function param count {} exceeds maximum {}",
+                        func_ty.params().len(),
+                        config.max_params_per_func
+                    )));
+                }
+                if func_ty.results().len() > config.max_params_per_func as usize {
+                    return Err(SolidError::ChainValidation(format!(
+                        "function result count {} exceeds maximum {}",
+                        func_ty.results().len(),
+                        config.max_params_per_func
+                    )));
+                }
                 for p in func_ty.params() {
-                    check_val_type(*p, "function param", integer_only)?;
+                    check_val_type(*p, "function param", config.integer_only)?;
                 }
                 for r in func_ty.results() {
-                    check_val_type(*r, "function result", integer_only)?;
+                    check_val_type(*r, "function result", config.integer_only)?;
                 }
             }
             CompositeInnerType::Array(_) => {
@@ -475,12 +592,12 @@ fn validate_rec_group(rec_group: &RecGroup, integer_only: bool) -> SolidResult<(
 
 fn validate_core_type(core_ty: &CoreType<'_>, config: &ChainConfig) -> SolidResult<()> {
     match core_ty {
-        CoreType::Rec(rec) => validate_rec_group(rec, config.integer_only),
+        CoreType::Rec(rec) => validate_rec_group(rec, config),
         CoreType::Module(decls) => {
             for decl in decls.iter() {
                 match decl {
                     ModuleTypeDeclaration::Type(rec) => {
-                        validate_rec_group(rec, config.integer_only)?;
+                        validate_rec_group(rec, config)?;
                     }
                     ModuleTypeDeclaration::Export { ty, .. } => {
                         validate_type_ref(ty, config, "core module type export")?;
@@ -639,11 +756,13 @@ fn validate_component_type(
 ///
 /// Enforces:
 /// - Maximum bytecode size (`max_bytecode_bytes`)
-/// - Compile-bomb caps (max functions, locals per function, nested core modules)
+/// - Compile-bomb caps (max functions, params/results per function, locals per function, nested core modules)
 /// - Integer-only gate (`f32.*`, `f64.*`, float conversions, float locals/globals/params/component types
 ///   including recursively nested `Component`/`Instance` interface types, SIMD/relaxed-SIMD,
 ///   threads/atomics, exceptions, GC, tail-calls, memory64, table64, custom page sizes)
-/// - Cumulative bounded memory & table declarations across all core modules in a component
+/// - Cumulative bounded memory, table, core-instance, memory-count, and table-count limits across
+///   all instantiations, `ComponentAlias::Outer`, `ComponentAlias::InstanceExport`, and
+///   `ComponentInstance::FromExports` (`SOLID-009`, Grok `SOLID-001`).
 pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()> {
     if bytes.len() > config.max_bytecode_bytes {
         return Err(SolidError::ChainValidation(format!(
@@ -653,23 +772,41 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
         )));
     }
 
+    let is_component = Parser::is_component(bytes);
     let parser = Parser::new(0);
-    let mut total_initial_mem_bytes: u64 = 0;
-    let mut total_max_mem_bytes: u64 = 0;
-    let mut total_initial_table_elems: u64 = 0;
-    let mut total_max_table_elems: u64 = 0;
+    let mut declared_initial_mem_bytes: u64 = 0;
+    let mut declared_max_mem_bytes: u64 = 0;
+    let mut declared_initial_table_elems: u64 = 0;
+    let mut declared_max_table_elems: u64 = 0;
     let mut total_functions: usize = 0;
     let mut nested_core_modules: usize = 0;
     let mut nested_components: usize = 0;
     let mut total_instances: usize = 0;
 
-    #[derive(Default, Clone, Copy)]
+    let max_core_instances = config.pooling.as_ref().map_or(
+        config.max_core_instances_per_component,
+        |p| config.max_core_instances_per_component.min(p.total_core_instances),
+    );
+    let max_memories = config.pooling.as_ref().map_or(
+        config.max_memories_per_component,
+        |p| config.max_memories_per_component.min(p.total_memories),
+    );
+    let max_tables = config.pooling.as_ref().map_or(
+        config.max_tables_per_component,
+        |p| config.max_tables_per_component.min(p.total_tables),
+    );
+
+    #[derive(Default, Clone)]
     struct ResourceSummary {
         init_mem: u64,
         max_mem: u64,
         init_table: u64,
         max_table: u64,
-        instantiations: usize,
+        core_instances: u32,
+        memories: u32,
+        tables: u32,
+        /// Set when this module summary refers to an imported core module parameter.
+        imported_name: Option<String>,
     }
     impl ResourceSummary {
         fn add_from(&mut self, other: &ResourceSummary) {
@@ -677,64 +814,245 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
             self.max_mem = self.max_mem.saturating_add(other.max_mem);
             self.init_table = self.init_table.saturating_add(other.init_table);
             self.max_table = self.max_table.saturating_add(other.max_table);
+            self.core_instances = self.core_instances.saturating_add(other.core_instances);
+            self.memories = self.memories.saturating_add(other.memories);
+            self.tables = self.tables.saturating_add(other.tables);
         }
-        fn without_instantiations(mut self) -> Self {
-            self.instantiations = 0;
-            self
+        fn add_scaled(&mut self, other: &ResourceSummary, factor: u32) {
+            let f64_u = factor as u64;
+            self.init_mem = self.init_mem.saturating_add(other.init_mem.saturating_mul(f64_u));
+            self.max_mem = self.max_mem.saturating_add(other.max_mem.saturating_mul(f64_u));
+            self.init_table = self.init_table.saturating_add(other.init_table.saturating_mul(f64_u));
+            self.max_table = self.max_table.saturating_add(other.max_table.saturating_mul(f64_u));
+            self.core_instances = self
+                .core_instances
+                .saturating_add(other.core_instances.saturating_mul(factor));
+            self.memories = self
+                .memories
+                .saturating_add(other.memories.saturating_mul(factor));
+            self.tables = self
+                .tables
+                .saturating_add(other.tables.saturating_mul(factor));
         }
     }
+
+    #[derive(Clone)]
+    enum ExportedEntity {
+        Module(ResourceSummary),
+        Component(Box<ComponentDef>),
+        Instance(InstanceExports),
+        Other,
+    }
+
+    #[derive(Default, Clone)]
+    struct InstanceExports {
+        exports: HashMap<String, ExportedEntity>,
+    }
+
+    #[derive(Default, Clone)]
+    struct ComponentDef {
+        /// Exact resource footprint consumed by ONE instantiation of this component.
+        footprint: ResourceSummary,
+        /// Exports produced by instantiating this component.
+        exports: InstanceExports,
+        /// Instantiation counts for core modules imported by name into this component.
+        imported_module_uses: HashMap<String, u32>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ComponentTypeKind {
+        /// Instance type exporting zero core modules and zero nested components (recursively),
+        /// suitable for top-level WASI/Fortitude host interface imports (`SOLID-009`).
+        SafeHostInstance,
+        /// Any non-instance type, or an instance type that exports a core module, component,
+        /// or non-safe nested instance.
+        Other,
+    }
+
+    fn classify_component_type(
+        cty: &ComponentType<'_>,
+        outer_type_scopes: &[&[ComponentTypeKind]],
+        depth: usize,
+    ) -> ComponentTypeKind {
+        if depth > MAX_COMPONENT_TYPE_DEPTH {
+            return ComponentTypeKind::Other;
+        }
+        match cty {
+            ComponentType::Instance(decls) => {
+                let mut local_types: Vec<ComponentTypeKind> = Vec::new();
+                for decl in decls.iter() {
+                    match decl {
+                        InstanceTypeDeclaration::Type(inner_ty) => {
+                            let mut nested_scopes = Vec::with_capacity(outer_type_scopes.len() + 1);
+                            nested_scopes.extend_from_slice(outer_type_scopes);
+                            nested_scopes.push(&local_types);
+                            let kind = classify_component_type(inner_ty, &nested_scopes, depth + 1);
+                            local_types.push(kind);
+                        }
+                        InstanceTypeDeclaration::Alias(ComponentAlias::Outer {
+                            kind: ComponentOuterAliasKind::Type,
+                            count,
+                            index,
+                        }) => {
+                            let resolved = if *count == 0 {
+                                local_types
+                                    .get(*index as usize)
+                                    .copied()
+                                    .unwrap_or(ComponentTypeKind::Other)
+                            } else {
+                                outer_type_scopes
+                                    .len()
+                                    .checked_sub(*count as usize)
+                                    .and_then(|d| outer_type_scopes.get(d))
+                                    .and_then(|s| s.get(*index as usize).copied())
+                                    .unwrap_or(ComponentTypeKind::Other)
+                            };
+                            local_types.push(resolved);
+                        }
+                        InstanceTypeDeclaration::Alias(ComponentAlias::InstanceExport {
+                            kind: ComponentExternalKind::Type,
+                            ..
+                        }) => {
+                            local_types.push(ComponentTypeKind::Other);
+                        }
+                        InstanceTypeDeclaration::Export { ty, .. } => match ty {
+                            ComponentTypeRef::Module(_) | ComponentTypeRef::Component(_) => {
+                                return ComponentTypeKind::Other;
+                            }
+                            ComponentTypeRef::Instance(idx) => {
+                                if local_types.get(*idx as usize)
+                                    != Some(&ComponentTypeKind::SafeHostInstance)
+                                {
+                                    return ComponentTypeKind::Other;
+                                }
+                            }
+                            ComponentTypeRef::Type(_) => {
+                                local_types.push(ComponentTypeKind::Other);
+                            }
+                            ComponentTypeRef::Func(_) | ComponentTypeRef::Value(_) => {}
+                        },
+                        InstanceTypeDeclaration::CoreType(_)
+                        | InstanceTypeDeclaration::Alias(_) => {}
+                    }
+                }
+                ComponentTypeKind::SafeHostInstance
+            }
+            _ => ComponentTypeKind::Other,
+        }
+    }
+
     #[derive(Default)]
     struct ComponentScope {
-        /// Core module index space within this component (defined, imported, and aliased).
+        /// Core module index space within this component (defined, imported, aliased, exported).
         modules: Vec<ResourceSummary>,
-        /// Nested component index space within this component (defined, imported, and aliased).
-        components: Vec<ResourceSummary>,
-        /// Cumulative memory & table usage for a single instantiation of this component.
-        summary: ResourceSummary,
+        /// Nested component index space within this component.
+        components: Vec<ComponentDef>,
+        /// Component instance index space within this component.
+        instances: Vec<InstanceExports>,
+        /// Component type index space within this component (`SOLID-009`).
+        types: Vec<ComponentTypeKind>,
+        /// Cumulative footprint actually instantiated when THIS component is instantiated once.
+        instantiated: ResourceSummary,
+        /// Exports declared by this component.
+        exports: InstanceExports,
+        /// Instantiation counts of imported core modules within this component.
+        imported_module_uses: HashMap<String, u32>,
     }
-    // Track per-core-module AND per-component memory/table budgets across nested component
-    // scopes so both `InstanceSection` and `ComponentInstanceSection` multipliers are
-    // accounted accurately and imports/aliases never drift indices.
-    let mut scope_stack: Vec<ComponentScope> = vec![ComponentScope::default()];
-    let mut in_core_module_depth: usize = 0;
-    let mut current_module_res: Option<ResourceSummary> = None;
 
-    let mut account_memory = |init: u64, max: u64, context: &str| -> SolidResult<()> {
-        total_initial_mem_bytes = total_initial_mem_bytes.saturating_add(init);
-        total_max_mem_bytes = total_max_mem_bytes.saturating_add(max);
-        if total_initial_mem_bytes > config.max_memory_bytes as u64 {
+    let check_footprint = |res: &ResourceSummary, context: &str| -> SolidResult<()> {
+        if res.init_mem > config.max_memory_bytes as u64 {
             return Err(SolidError::ChainValidation(format!(
-                "cumulative initial memory {} bytes exceeds max_memory_bytes {} ({context})",
-                total_initial_mem_bytes, config.max_memory_bytes
+                "instantiated initial memory {} bytes exceeds max_memory_bytes {} ({context})",
+                res.init_mem, config.max_memory_bytes
             )));
         }
-        if config.require_bounded_memory && total_max_mem_bytes > config.max_memory_bytes as u64 {
+        if config.require_bounded_memory && res.max_mem > config.max_memory_bytes as u64 {
             return Err(SolidError::ChainValidation(format!(
-                "cumulative maximum memory {} bytes exceeds max_memory_bytes {} ({context})",
-                total_max_mem_bytes, config.max_memory_bytes
+                "instantiated maximum memory {} bytes exceeds max_memory_bytes {} ({context})",
+                res.max_mem, config.max_memory_bytes
+            )));
+        }
+        if res.init_table > config.max_table_elements as u64 {
+            return Err(SolidError::ChainValidation(format!(
+                "instantiated initial table elements {} exceeds max_table_elements {} ({context})",
+                res.init_table, config.max_table_elements
+            )));
+        }
+        if config.require_bounded_memory && res.max_table > config.max_table_elements as u64 {
+            return Err(SolidError::ChainValidation(format!(
+                "instantiated maximum table elements {} exceeds max_table_elements {} ({context})",
+                res.max_table, config.max_table_elements
+            )));
+        }
+        if res.core_instances > max_core_instances {
+            return Err(SolidError::ChainValidation(format!(
+                "instantiated core instance count {} exceeds limit {} ({context})",
+                res.core_instances, max_core_instances
+            )));
+        }
+        if res.memories > max_memories {
+            return Err(SolidError::ChainValidation(format!(
+                "instantiated linear memory count {} exceeds limit {} ({context})",
+                res.memories, max_memories
+            )));
+        }
+        if res.tables > max_tables {
+            return Err(SolidError::ChainValidation(format!(
+                "instantiated table count {} exceeds limit {} ({context})",
+                res.tables, max_tables
             )));
         }
         Ok(())
     };
 
-    let mut account_table = |init: u64, max: u64, context: &str| -> SolidResult<()> {
-        total_initial_table_elems = total_initial_table_elems.saturating_add(init);
-        total_max_table_elems = total_max_table_elems.saturating_add(max);
-        if total_initial_table_elems > config.max_table_elements as u64 {
+    let mut account_declared_memory = |init: u64, max: u64, context: &str| -> SolidResult<()> {
+        declared_initial_mem_bytes = declared_initial_mem_bytes.saturating_add(init);
+        declared_max_mem_bytes = declared_max_mem_bytes.saturating_add(max);
+        if declared_initial_mem_bytes > config.max_memory_bytes as u64 {
             return Err(SolidError::ChainValidation(format!(
-                "cumulative initial table elements {} exceeds max_table_elements {} ({context})",
-                total_initial_table_elems, config.max_table_elements
+                "cumulative initial memory {} bytes exceeds max_memory_bytes {} ({context})",
+                declared_initial_mem_bytes, config.max_memory_bytes
             )));
         }
-        if config.require_bounded_memory
-            && total_max_table_elems > config.max_table_elements as u64
+        if config.require_bounded_memory && declared_max_mem_bytes > config.max_memory_bytes as u64
         {
             return Err(SolidError::ChainValidation(format!(
-                "cumulative maximum table elements {} exceeds max_table_elements {} ({context})",
-                total_max_table_elems, config.max_table_elements
+                "cumulative maximum memory {} bytes exceeds max_memory_bytes {} ({context})",
+                declared_max_mem_bytes, config.max_memory_bytes
             )));
         }
         Ok(())
+    };
+
+    let mut account_declared_table = |init: u64, max: u64, context: &str| -> SolidResult<()> {
+        declared_initial_table_elems = declared_initial_table_elems.saturating_add(init);
+        declared_max_table_elems = declared_max_table_elems.saturating_add(max);
+        if declared_initial_table_elems > config.max_table_elements as u64 {
+            return Err(SolidError::ChainValidation(format!(
+                "cumulative initial table elements {} exceeds max_table_elements {} ({context})",
+                declared_initial_table_elems, config.max_table_elements
+            )));
+        }
+        if config.require_bounded_memory
+            && declared_max_table_elems > config.max_table_elements as u64
+        {
+            return Err(SolidError::ChainValidation(format!(
+                "cumulative maximum table elements {} exceeds max_table_elements {} ({context})",
+                declared_max_table_elems, config.max_table_elements
+            )));
+        }
+        Ok(())
+    };
+
+    let mut scope_stack: Vec<ComponentScope> = vec![ComponentScope::default()];
+    let mut in_core_module_depth: usize = if is_component { 0 } else { 1 };
+    let mut current_module_res: Option<ResourceSummary> = if is_component {
+        None
+    } else {
+        Some(ResourceSummary {
+            core_instances: 1,
+            ..Default::default()
+        })
     };
 
     for payload in parser.parse_all(bytes) {
@@ -748,7 +1066,10 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                     )));
                 }
                 in_core_module_depth += 1;
-                current_module_res = Some(ResourceSummary::default());
+                current_module_res = Some(ResourceSummary {
+                    core_instances: 1,
+                    ..Default::default()
+                });
             }
             Payload::ComponentSection { .. } => {
                 nested_components += 1;
@@ -763,17 +1084,21 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                 if in_core_module_depth > 0 {
                     in_core_module_depth -= 1;
                     if let Some(res) = current_module_res.take() {
-                        if let Some(scope) = scope_stack.last_mut() {
-                            scope.summary.add_from(&res);
+                        if !is_component {
+                            check_footprint(&res, "core module")?;
+                        } else if let Some(scope) = scope_stack.last_mut() {
                             scope.modules.push(res);
                         }
                     }
                 } else if scope_stack.len() > 1 {
                     if let Some(finished) = scope_stack.pop() {
-                        let child_summary = finished.summary.without_instantiations();
+                        let def = ComponentDef {
+                            footprint: finished.instantiated,
+                            exports: finished.exports,
+                            imported_module_uses: finished.imported_module_uses,
+                        };
                         if let Some(parent) = scope_stack.last_mut() {
-                            parent.summary.add_from(&child_summary);
-                            parent.components.push(child_summary);
+                            parent.components.push(def);
                         }
                     }
                 }
@@ -790,24 +1115,23 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                         )));
                     }
                     if let wasmparser::Instance::Instantiate { module_index, .. } = inst {
+                        let is_root = scope_stack.len() == 1;
                         if let Some(scope) = scope_stack.last_mut() {
-                            if let Some(mres) = scope.modules.get_mut(module_index as usize) {
-                                mres.instantiations += 1;
-                                // First instantiation is already accounted on module definition;
-                                // every additional instantiation multiplies memory and table usage!
-                                if mres.instantiations > 1 {
-                                    let dup = *mres;
-                                    account_memory(
-                                        dup.init_mem,
-                                        dup.max_mem,
-                                        "core instance multiplier",
-                                    )?;
-                                    account_table(
-                                        dup.init_table,
-                                        dup.max_table,
-                                        "core instance multiplier",
-                                    )?;
-                                    scope.summary.add_from(&dup);
+                            if let Some(mres) = scope.modules.get(module_index as usize).cloned() {
+                                if let Some(ref imp_name) = mres.imported_name {
+                                    *scope
+                                        .imported_module_uses
+                                        .entry(imp_name.clone())
+                                        .or_insert(0) += 1;
+                                } else {
+                                    // Account footprint on EVERY instantiation (never skipping 1st).
+                                    scope.instantiated.add_from(&mres);
+                                    if is_root {
+                                        check_footprint(
+                                            &scope.instantiated,
+                                            "core instance instantiation",
+                                        )?;
+                                    }
                                 }
                             }
                         }
@@ -825,27 +1149,76 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                             "total instance count {total_instances} exceeds maximum {MAX_CHAIN_INSTANCES}"
                         )));
                     }
-                    if let ComponentInstance::Instantiate { component_index, .. } = inst {
-                        if let Some(scope) = scope_stack.last_mut() {
-                            if let Some(cres) = scope.components.get_mut(component_index as usize) {
-                                cres.instantiations += 1;
-                                // First instantiation is already accounted when parsing the nested
-                                // component; each additional instantiation multiplies its full
-                                // cumulative memory & table footprint!
-                                if cres.instantiations > 1 {
-                                    let dup = *cres;
-                                    account_memory(
-                                        dup.init_mem,
-                                        dup.max_mem,
-                                        "component instance multiplier",
-                                    )?;
-                                    account_table(
-                                        dup.init_table,
-                                        dup.max_table,
-                                        "component instance multiplier",
-                                    )?;
-                                    scope.summary.add_from(&dup);
+                    match inst {
+                        ComponentInstance::Instantiate {
+                            component_index,
+                            args,
+                        } => {
+                            let is_root = scope_stack.len() == 1;
+                            if let Some(scope) = scope_stack.last_mut() {
+                                let cdef = scope
+                                    .components
+                                    .get(component_index as usize)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                // Account component footprint on EVERY instantiation.
+                                scope.instantiated.add_from(&cdef.footprint);
+                                // Also account any imported core modules instantiated inside `cdef`
+                                // using the concrete module arguments supplied in `args`.
+                                for (imp_name, use_count) in &cdef.imported_module_uses {
+                                    if let Some(arg) = args.iter().find(|a| {
+                                        a.name == imp_name.as_str()
+                                            && a.kind == ComponentExternalKind::Module
+                                    }) {
+                                        if let Some(mres) = scope.modules.get(arg.index as usize) {
+                                            if let Some(ref parent_imp) = mres.imported_name {
+                                                *scope
+                                                    .imported_module_uses
+                                                    .entry(parent_imp.clone())
+                                                    .or_insert(0) += *use_count;
+                                            } else {
+                                                scope.instantiated.add_scaled(mres, *use_count);
+                                            }
+                                        }
+                                    }
                                 }
+                                if is_root {
+                                    check_footprint(
+                                        &scope.instantiated,
+                                        "component instance instantiation",
+                                    )?;
+                                }
+                                scope.instances.push(cdef.exports);
+                            }
+                        }
+                        ComponentInstance::FromExports(exports) => {
+                            if let Some(scope) = scope_stack.last_mut() {
+                                let mut inst_exports = InstanceExports::default();
+                                for exp in exports.iter() {
+                                    let entity = match exp.kind {
+                                        ComponentExternalKind::Module => scope
+                                            .modules
+                                            .get(exp.index as usize)
+                                            .cloned()
+                                            .map(ExportedEntity::Module)
+                                            .unwrap_or(ExportedEntity::Other),
+                                        ComponentExternalKind::Component => scope
+                                            .components
+                                            .get(exp.index as usize)
+                                            .cloned()
+                                            .map(|c| ExportedEntity::Component(Box::new(c)))
+                                            .unwrap_or(ExportedEntity::Other),
+                                        ComponentExternalKind::Instance => scope
+                                            .instances
+                                            .get(exp.index as usize)
+                                            .cloned()
+                                            .map(ExportedEntity::Instance)
+                                            .unwrap_or(ExportedEntity::Other),
+                                        _ => ExportedEntity::Other,
+                                    };
+                                    inst_exports.exports.insert(exp.name.0.to_string(), entity);
+                                }
+                                scope.instances.push(inst_exports);
                             }
                         }
                     }
@@ -868,8 +1241,7 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                                 .unwrap_or(0);
                             let res = scope_stack
                                 .get(target_depth)
-                                .and_then(|s| s.modules.get(index as usize).copied())
-                                .map(ResourceSummary::without_instantiations)
+                                .and_then(|s| s.modules.get(index as usize).cloned())
                                 .unwrap_or_default();
                             if let Some(scope) = scope_stack.last_mut() {
                                 scope.modules.push(res);
@@ -886,27 +1258,89 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                                 .unwrap_or(0);
                             let res = scope_stack
                                 .get(target_depth)
-                                .and_then(|s| s.components.get(index as usize).copied())
-                                .map(ResourceSummary::without_instantiations)
+                                .and_then(|s| s.components.get(index as usize).cloned())
                                 .unwrap_or_default();
                             if let Some(scope) = scope_stack.last_mut() {
                                 scope.components.push(res);
                             }
                         }
                         ComponentAlias::InstanceExport {
+                            instance_index,
+                            name,
                             kind: ComponentExternalKind::Module,
-                            ..
                         } => {
                             if let Some(scope) = scope_stack.last_mut() {
-                                scope.modules.push(ResourceSummary::default());
+                                let res = scope
+                                    .instances
+                                    .get(instance_index as usize)
+                                    .and_then(|inst| inst.exports.get(name))
+                                    .and_then(|e| match e {
+                                        ExportedEntity::Module(m) => Some(m.clone()),
+                                        _ => None,
+                                    })
+                                    .unwrap_or_default();
+                                scope.modules.push(res);
                             }
                         }
                         ComponentAlias::InstanceExport {
+                            instance_index,
+                            name,
                             kind: ComponentExternalKind::Component,
+                        } => {
+                            if let Some(scope) = scope_stack.last_mut() {
+                                let res = scope
+                                    .instances
+                                    .get(instance_index as usize)
+                                    .and_then(|inst| inst.exports.get(name))
+                                    .and_then(|e| match e {
+                                        ExportedEntity::Component(c) => Some((**c).clone()),
+                                        _ => None,
+                                    })
+                                    .unwrap_or_default();
+                                scope.components.push(res);
+                            }
+                        }
+                        ComponentAlias::InstanceExport {
+                            instance_index,
+                            name,
+                            kind: ComponentExternalKind::Instance,
+                        } => {
+                            if let Some(scope) = scope_stack.last_mut() {
+                                let res = scope
+                                    .instances
+                                    .get(instance_index as usize)
+                                    .and_then(|inst| inst.exports.get(name))
+                                    .and_then(|e| match e {
+                                        ExportedEntity::Instance(i) => Some(i.clone()),
+                                        _ => None,
+                                    })
+                                    .unwrap_or_default();
+                                scope.instances.push(res);
+                            }
+                        }
+                        ComponentAlias::Outer {
+                            kind: ComponentOuterAliasKind::Type,
+                            count,
+                            index,
+                        } => {
+                            let target_depth = scope_stack
+                                .len()
+                                .checked_sub(1 + count as usize)
+                                .unwrap_or(0);
+                            let kind = scope_stack
+                                .get(target_depth)
+                                .and_then(|s| s.types.get(index as usize).copied())
+                                .unwrap_or(ComponentTypeKind::Other);
+                            if let Some(scope) = scope_stack.last_mut() {
+                                scope.types.push(kind);
+                            }
+                        }
+                        ComponentAlias::InstanceExport {
+                            kind: ComponentExternalKind::Type,
                             ..
                         } => {
                             if let Some(scope) = scope_stack.last_mut() {
-                                scope.components.push(ResourceSummary::default());
+                                scope.types.push(ComponentTypeKind::Other);
                             }
                         }
                         _ => {}
@@ -923,7 +1357,7 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                     let rec_group = rec_group.map_err(|e| {
                         SolidError::ChainValidation(format!("type section error: {e}"))
                     })?;
-                    validate_rec_group(&rec_group, config.integer_only)?;
+                    validate_rec_group(&rec_group, config)?;
                 }
             }
             Payload::CoreTypeSection(reader) => {
@@ -953,16 +1387,18 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                             if let Some(ref mut mres) = current_module_res {
                                 mres.init_mem = mres.init_mem.saturating_add(init);
                                 mres.max_mem = mres.max_mem.saturating_add(max);
+                                mres.memories = mres.memories.saturating_add(1);
                             }
-                            account_memory(init, max, "imported memory")?;
+                            account_declared_memory(init, max, "imported memory")?;
                         }
                         TypeRef::Table(table) => {
                             let (init, max) = validate_table_type(&table, config, "imported table")?;
                             if let Some(ref mut mres) = current_module_res {
                                 mres.init_table = mres.init_table.saturating_add(init);
                                 mres.max_table = mres.max_table.saturating_add(max);
+                                mres.tables = mres.tables.saturating_add(1);
                             }
-                            account_table(init, max, "imported table")?;
+                            account_declared_table(init, max, "imported table")?;
                         }
                         TypeRef::Global(g) => {
                             check_val_type(g.content_type, "imported global", config.integer_only)?;
@@ -995,8 +1431,9 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                     if let Some(ref mut mres) = current_module_res {
                         mres.init_mem = mres.init_mem.saturating_add(init);
                         mres.max_mem = mres.max_mem.saturating_add(max);
+                        mres.memories = mres.memories.saturating_add(1);
                     }
-                    account_memory(init, max, "memory section")?;
+                    account_declared_memory(init, max, "memory section")?;
                 }
             }
             Payload::TableSection(reader) => {
@@ -1008,8 +1445,9 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                     if let Some(ref mut mres) = current_module_res {
                         mres.init_table = mres.init_table.saturating_add(init);
                         mres.max_table = mres.max_table.saturating_add(max);
+                        mres.tables = mres.tables.saturating_add(1);
                     }
-                    account_table(init, max, "table section")?;
+                    account_declared_table(init, max, "table section")?;
                     if config.integer_only {
                         if let TableInit::Expr(ref expr) = table.init {
                             validate_const_expr(expr, "table init")?;
@@ -1089,25 +1527,66 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                         SolidError::ChainValidation(format!("component type error: {e}"))
                     })?;
                     validate_component_type(&cty, config, 0)?;
+                    let kind = {
+                        let outer_scopes: Vec<&[ComponentTypeKind]> =
+                            scope_stack.iter().map(|s| s.types.as_slice()).collect();
+                        classify_component_type(&cty, &outer_scopes, 0)
+                    };
+                    if let Some(scope) = scope_stack.last_mut() {
+                        scope.types.push(kind);
+                    }
                 }
             }
             Payload::ComponentImportSection(reader) => {
+                let is_root = scope_stack.len() == 1;
                 for imp in reader {
                     let imp = imp.map_err(|e| {
                         SolidError::ChainValidation(format!("component import error: {e}"))
                     })?;
                     validate_component_type_ref(&imp.ty, config.integer_only)?;
-                    // Keep core module and component index spaces aligned with imported items.
-                    if let Some(scope) = scope_stack.last_mut() {
-                        match imp.ty {
-                            ComponentTypeRef::Module(_) => {
-                                scope.modules.push(ResourceSummary::default());
-                            }
-                            ComponentTypeRef::Component(_) => {
-                                scope.components.push(ResourceSummary::default());
-                            }
-                            _ => {}
+                    // Reject higher-order component/core-module imports and nested instance
+                    // imports so nested components cannot smuggle uncounted modules/components
+                    // past static memory, instance, and pooling ceilings (`SOLID-009`, `Grok-SOLID-001`).
+                    match imp.ty {
+                        ComponentTypeRef::Module(_) => {
+                            return Err(SolidError::ChainValidation(format!(
+                                "importing core module '{}' is forbidden in chain mode",
+                                imp.name.0
+                            )));
                         }
+                        ComponentTypeRef::Component(_) => {
+                            return Err(SolidError::ChainValidation(format!(
+                                "importing higher-order component '{}' is forbidden in chain mode",
+                                imp.name.0
+                            )));
+                        }
+                        ComponentTypeRef::Instance(ty_idx) => {
+                            if !is_root {
+                                return Err(SolidError::ChainValidation(format!(
+                                    "nested component cannot import instance '{}' in chain mode",
+                                    imp.name.0
+                                )));
+                            }
+                            let is_safe_host_iface = scope_stack
+                                .last()
+                                .and_then(|s| s.types.get(ty_idx as usize))
+                                == Some(&ComponentTypeKind::SafeHostInstance);
+                            if !is_safe_host_iface {
+                                return Err(SolidError::ChainValidation(format!(
+                                    "imported instance '{}' exports core modules or nested components, which is forbidden in chain mode",
+                                    imp.name.0
+                                )));
+                            }
+                            if let Some(scope) = scope_stack.last_mut() {
+                                scope.instances.push(InstanceExports::default());
+                            }
+                        }
+                        ComponentTypeRef::Type(_) => {
+                            if let Some(scope) = scope_stack.last_mut() {
+                                scope.types.push(ComponentTypeKind::Other);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1119,13 +1598,1048 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                     if let Some(ty) = &exp.ty {
                         validate_component_type_ref(ty, config.integer_only)?;
                     }
+                    if let Some(scope) = scope_stack.last_mut() {
+                        match exp.kind {
+                            ComponentExternalKind::Module => {
+                                let m = scope
+                                    .modules
+                                    .get(exp.index as usize)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                scope
+                                    .exports
+                                    .exports
+                                    .insert(exp.name.0.to_string(), ExportedEntity::Module(m.clone()));
+                                scope.modules.push(m);
+                            }
+                            ComponentExternalKind::Component => {
+                                let c = scope
+                                    .components
+                                    .get(exp.index as usize)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                scope.exports.exports.insert(
+                                    exp.name.0.to_string(),
+                                    ExportedEntity::Component(Box::new(c.clone())),
+                                );
+                                scope.components.push(c);
+                            }
+                            ComponentExternalKind::Instance => {
+                                let i = scope
+                                    .instances
+                                    .get(exp.index as usize)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                scope.exports.exports.insert(
+                                    exp.name.0.to_string(),
+                                    ExportedEntity::Instance(i.clone()),
+                                );
+                                scope.instances.push(i);
+                            }
+                            ComponentExternalKind::Type => {
+                                let t = scope
+                                    .types
+                                    .get(exp.index as usize)
+                                    .copied()
+                                    .unwrap_or(ComponentTypeKind::Other);
+                                scope
+                                    .exports
+                                    .exports
+                                    .insert(exp.name.0.to_string(), ExportedEntity::Other);
+                                scope.types.push(t);
+                            }
+                            _ => {
+                                scope
+                                    .exports
+                                    .exports
+                                    .insert(exp.name.0.to_string(), ExportedEntity::Other);
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
         }
     }
 
+    if is_component {
+        if let Some(root) = scope_stack.first() {
+            check_footprint(&root.instantiated, "root component")?;
+        }
+    }
+
     Ok(())
+}
+
+/// Deterministically instruments a validated Chain Mode core Wasm module or Component:
+///
+/// 1. **Cross-architecture deterministic call-depth metering (`SOLID-007`)**:
+///    Injects a private mutable `i32` call-depth global into every core module. Every defined
+///    function increments the counter on entry, traps (`unreachable`) deterministically when
+///    exceeding `config.max_call_depth`, and decrements on every exit (including early `return`,
+///    `br`, `br_if`, `br_table`, and multi-value returns).
+/// 2. **Byte/element-proportional fuel metering (`SOLID-008`)**:
+///    - Rewrites `memory.fill`, `memory.copy` (preserving exact overlapping backward-copy
+///      semantics), and `memory.init` (preserving OOB/dropped-segment pre-checks) into chunked
+///      512-byte loops so Wasmtime's Store fuel counter charges ~1 fuel per ~22 bytes.
+///    - Rewrites `memory.grow` and `table.grow` to charge deterministic Store fuel
+///      (`1,000 fuel / 64 KiB page` and `~1 fuel / table element`) prior to allocation.
+///
+/// Preserves all existing type, function, memory, table, global, and export indices so outer
+/// Component canonical lift/lower bindings and contract `code_hash`es remain completely intact.
+pub fn instrument_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<Vec<u8>> {
+    if Parser::is_component(bytes) {
+        instrument_component(bytes, config)
+    } else {
+        instrument_core_module(bytes, config)
+    }
+}
+
+fn instrument_component(bytes: &[u8], config: &ChainConfig) -> SolidResult<Vec<u8>> {
+    let mut out = wasm_encoder::Component::new();
+    let mut depth: usize = 0;
+
+    for payload in Parser::new(0).parse_all(bytes) {
+        let payload = payload
+            .map_err(|e| SolidError::ChainValidation(format!("component instrument parse error: {e}")))?;
+        if depth > 0 {
+            match payload {
+                Payload::ModuleSection { .. } | Payload::ComponentSection { .. } => {
+                    depth += 1;
+                }
+                Payload::End(_) => {
+                    depth -= 1;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match payload {
+            Payload::Version { .. } | Payload::End(_) => {}
+            Payload::ModuleSection {
+                unchecked_range, ..
+            } => {
+                let core = instrument_core_module(&bytes[unchecked_range], config)?;
+                out.section(&wasm_encoder::RawSection { id: 1, data: &core });
+                depth += 1;
+            }
+            Payload::ComponentSection {
+                unchecked_range, ..
+            } => {
+                let nested = instrument_component(&bytes[unchecked_range], config)?;
+                out.section(&wasm_encoder::RawSection {
+                    id: 4,
+                    data: &nested,
+                });
+                depth += 1;
+            }
+            Payload::CustomSection(reader) => {
+                out.section(&wasm_encoder::CustomSection {
+                    name: std::borrow::Cow::Borrowed(reader.name()),
+                    data: std::borrow::Cow::Borrowed(reader.data()),
+                });
+            }
+            other => {
+                if let Some((id, range)) = other.as_section() {
+                    out.section(&wasm_encoder::RawSection {
+                        id,
+                        data: &bytes[range],
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(out.finish())
+}
+
+fn encode_val_type(vt: ValType) -> SolidResult<wasm_encoder::ValType> {
+    RoundtripReencoder
+        .val_type(vt)
+        .map_err(|e| SolidError::ChainValidation(format!("val_type reencode error: {e}")))
+}
+
+fn encode_ref_type(rt: wasmparser::RefType) -> SolidResult<wasm_encoder::RefType> {
+    RoundtripReencoder
+        .ref_type(rt)
+        .map_err(|e| SolidError::ChainValidation(format!("ref_type reencode error: {e}")))
+}
+
+fn instrument_core_module(bytes: &[u8], config: &ChainConfig) -> SolidResult<Vec<u8>> {
+    // Pass 1: collect metadata and determine which synthetic helpers / block types are needed.
+    let mut types: Vec<wasmparser::FuncType> = Vec::new();
+    let mut imported_func_count: u32 = 0;
+    let mut imported_global_count: u32 = 0;
+    let mut defined_global_count: u32 = 0;
+    let mut func_type_indices: Vec<u32> = Vec::new();
+    let mut table_elem_types: Vec<wasmparser::RefType> = Vec::new();
+
+    let mut needs_mem_fill = false;
+    let mut needs_mem_copy = false;
+    let mut needs_mem_grow = false;
+    let mut needed_mem_inits: BTreeSet<u32> = BTreeSet::new();
+    let mut needed_table_grows: BTreeSet<u32> = BTreeSet::new();
+
+    for payload in Parser::new(0).parse_all(bytes) {
+        let payload = payload
+            .map_err(|e| SolidError::ChainValidation(format!("core instrument scan error: {e}")))?;
+        match payload {
+            Payload::TypeSection(reader) => {
+                for rg in reader {
+                    let rg = rg.map_err(|e| {
+                        SolidError::ChainValidation(format!("core type scan error: {e}"))
+                    })?;
+                    for sub in rg.into_types() {
+                        if let CompositeInnerType::Func(ft) = sub.composite_type.inner {
+                            types.push(ft);
+                        } else {
+                            return Err(SolidError::ChainValidation(
+                                "non-function core type forbidden during chain instrumentation"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+            Payload::ImportSection(reader) => {
+                for imp in reader {
+                    let imp = imp.map_err(|e| {
+                        SolidError::ChainValidation(format!("core import scan error: {e}"))
+                    })?;
+                    match imp.ty {
+                        TypeRef::Func(_) => imported_func_count += 1,
+                        TypeRef::Global(_) => imported_global_count += 1,
+                        TypeRef::Table(t) => table_elem_types.push(t.element_type),
+                        _ => {}
+                    }
+                }
+            }
+            Payload::FunctionSection(reader) => {
+                for ty_idx in reader {
+                    let ty_idx = ty_idx.map_err(|e| {
+                        SolidError::ChainValidation(format!("core func scan error: {e}"))
+                    })?;
+                    func_type_indices.push(ty_idx);
+                }
+            }
+            Payload::TableSection(reader) => {
+                for t in reader {
+                    let t = t.map_err(|e| {
+                        SolidError::ChainValidation(format!("core table scan error: {e}"))
+                    })?;
+                    table_elem_types.push(t.ty.element_type);
+                }
+            }
+            Payload::GlobalSection(reader) => {
+                defined_global_count = reader.count();
+            }
+            Payload::CodeSectionEntry(body) => {
+                let mut ops = body.get_operators_reader().map_err(|e| {
+                    SolidError::ChainValidation(format!("core ops scan error: {e}"))
+                })?;
+                while !ops.eof() {
+                    let op = ops.read().map_err(|e| {
+                        SolidError::ChainValidation(format!("core op decode error: {e}"))
+                    })?;
+                    match op {
+                        Operator::MemoryFill { mem: 0 } => needs_mem_fill = true,
+                        Operator::MemoryCopy {
+                            dst_mem: 0,
+                            src_mem: 0,
+                        } => needs_mem_copy = true,
+                        Operator::MemoryInit { data_index, mem: 0 } => {
+                            needed_mem_inits.insert(data_index);
+                        }
+                        Operator::MemoryGrow { mem: 0 } => needs_mem_grow = true,
+                        Operator::TableGrow { table } => {
+                            needed_table_grows.insert(table);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Modules with zero defined functions (e.g. data-only or shim modules) need no code changes.
+    if func_type_indices.is_empty() {
+        return Ok(bytes.to_vec());
+    }
+
+    let effective_call_depth = config.effective_max_call_depth();
+    let inject_call_depth = effective_call_depth > 0;
+    let depth_global_idx = imported_global_count + defined_global_count;
+
+    // Allocate appended type indices (never shifting existing type indices).
+    let mut next_type_idx = types.len() as u32;
+    let mut appended_types: Vec<(Vec<wasm_encoder::ValType>, Vec<wasm_encoder::ValType>)> =
+        Vec::new();
+    let mut multi_result_block_types: BTreeMap<Vec<ValType>, u32> = BTreeMap::new();
+
+    if inject_call_depth {
+        for &ty_idx in &func_type_indices {
+            let ft = types.get(ty_idx as usize).ok_or_else(|| {
+                SolidError::ChainValidation(format!("invalid func type index {ty_idx}"))
+            })?;
+            if ft.results().len() >= 2 {
+                let key = ft.results().to_vec();
+                if !multi_result_block_types.contains_key(&key) {
+                    let mut enc_res = Vec::with_capacity(key.len());
+                    for &vt in &key {
+                        enc_res.push(encode_val_type(vt)?);
+                    }
+                    let assigned = next_type_idx;
+                    next_type_idx += 1;
+                    appended_types.push((Vec::new(), enc_res));
+                    multi_result_block_types.insert(key, assigned);
+                }
+            }
+        }
+    }
+
+    let ty_i32x3_void = if needs_mem_fill || needs_mem_copy || !needed_mem_inits.is_empty() {
+        let idx = next_type_idx;
+        next_type_idx += 1;
+        appended_types.push((
+            vec![
+                wasm_encoder::ValType::I32,
+                wasm_encoder::ValType::I32,
+                wasm_encoder::ValType::I32,
+            ],
+            Vec::new(),
+        ));
+        Some(idx)
+    } else {
+        None
+    };
+
+    let ty_i32_i32 = if needs_mem_grow {
+        let idx = next_type_idx;
+        next_type_idx += 1;
+        appended_types.push((
+            vec![wasm_encoder::ValType::I32],
+            vec![wasm_encoder::ValType::I32],
+        ));
+        Some(idx)
+    } else {
+        None
+    };
+
+    let mut table_grow_type_indices: BTreeMap<u32, u32> = BTreeMap::new();
+    for &t in &needed_table_grows {
+        let rt = *table_elem_types.get(t as usize).ok_or_else(|| {
+            SolidError::ChainValidation(format!("table.grow references invalid table {t}"))
+        })?;
+        let enc_rt = encode_ref_type(rt)?;
+        let idx = next_type_idx;
+        next_type_idx += 1;
+        appended_types.push((
+            vec![
+                wasm_encoder::ValType::Ref(enc_rt),
+                wasm_encoder::ValType::I32,
+            ],
+            vec![wasm_encoder::ValType::I32],
+        ));
+        table_grow_type_indices.insert(t, idx);
+    }
+
+    // Allocate appended helper function indices (never shifting existing function indices).
+    let mut next_func_idx = imported_func_count + func_type_indices.len() as u32;
+    let mut appended_func_types: Vec<u32> = Vec::new();
+
+    let fn_mem_fill = if needs_mem_fill {
+        let idx = next_func_idx;
+        next_func_idx += 1;
+        appended_func_types.push(ty_i32x3_void.unwrap());
+        Some(idx)
+    } else {
+        None
+    };
+    let fn_mem_copy = if needs_mem_copy {
+        let idx = next_func_idx;
+        next_func_idx += 1;
+        appended_func_types.push(ty_i32x3_void.unwrap());
+        Some(idx)
+    } else {
+        None
+    };
+    let fn_mem_grow = if needs_mem_grow {
+        let idx = next_func_idx;
+        next_func_idx += 1;
+        appended_func_types.push(ty_i32_i32.unwrap());
+        Some(idx)
+    } else {
+        None
+    };
+    let mut fn_mem_inits: BTreeMap<u32, u32> = BTreeMap::new();
+    for &data_idx in &needed_mem_inits {
+        let idx = next_func_idx;
+        next_func_idx += 1;
+        appended_func_types.push(ty_i32x3_void.unwrap());
+        fn_mem_inits.insert(data_idx, idx);
+    }
+    let mut fn_table_grows: BTreeMap<u32, u32> = BTreeMap::new();
+    for &t in &needed_table_grows {
+        let idx = next_func_idx;
+        next_func_idx += 1;
+        appended_func_types.push(table_grow_type_indices[&t]);
+        fn_table_grows.insert(t, idx);
+    }
+
+    // Pass 2: re-encode the core module preserving exact canonical section ordering.
+    let mut module = wasm_encoder::Module::new();
+    let mut emitted_global_section = !inject_call_depth;
+    let mut code_section: Option<wasm_encoder::CodeSection> = None;
+    let mut cur_func_ordinal: usize = 0;
+
+    let emit_synthetic_global_if_needed =
+        |module: &mut wasm_encoder::Module, emitted: &mut bool| {
+            if !*emitted {
+                let mut globals = wasm_encoder::GlobalSection::new();
+                globals.global(
+                    wasm_encoder::GlobalType {
+                        val_type: wasm_encoder::ValType::I32,
+                        mutable: true,
+                        shared: false,
+                    },
+                    &wasm_encoder::ConstExpr::i32_const(0),
+                );
+                module.section(&globals);
+                *emitted = true;
+            }
+        };
+
+    for payload in Parser::new(0).parse_all(bytes) {
+        let payload = payload
+            .map_err(|e| SolidError::ChainValidation(format!("core reencode parse error: {e}")))?;
+        match payload {
+            Payload::Version { .. } | Payload::End(_) => {}
+            Payload::TypeSection(reader) => {
+                let mut ts = wasm_encoder::TypeSection::new();
+                RoundtripReencoder
+                    .parse_type_section(&mut ts, reader)
+                    .map_err(|e| SolidError::ChainValidation(format!("type reencode error: {e}")))?;
+                for (params, results) in &appended_types {
+                    ts.ty().function(params.iter().copied(), results.iter().copied());
+                }
+                module.section(&ts);
+            }
+            Payload::FunctionSection(reader) => {
+                let mut fs = wasm_encoder::FunctionSection::new();
+                for ty_idx in reader {
+                    let ty_idx = ty_idx.map_err(|e| {
+                        SolidError::ChainValidation(format!("func section reencode error: {e}"))
+                    })?;
+                    fs.function(ty_idx);
+                }
+                for &ty_idx in &appended_func_types {
+                    fs.function(ty_idx);
+                }
+                module.section(&fs);
+            }
+            Payload::GlobalSection(reader) => {
+                let mut gs = wasm_encoder::GlobalSection::new();
+                RoundtripReencoder
+                    .parse_global_section(&mut gs, reader)
+                    .map_err(|e| {
+                        SolidError::ChainValidation(format!("global section reencode error: {e}"))
+                    })?;
+                if inject_call_depth {
+                    gs.global(
+                        wasm_encoder::GlobalType {
+                            val_type: wasm_encoder::ValType::I32,
+                            mutable: true,
+                            shared: false,
+                        },
+                        &wasm_encoder::ConstExpr::i32_const(0),
+                    );
+                }
+                module.section(&gs);
+                emitted_global_section = true;
+            }
+            Payload::CodeSectionStart { .. } => {
+                emit_synthetic_global_if_needed(&mut module, &mut emitted_global_section);
+                code_section = Some(wasm_encoder::CodeSection::new());
+            }
+            Payload::CodeSectionEntry(body) => {
+                let ty_idx = func_type_indices[cur_func_ordinal];
+                cur_func_ordinal += 1;
+                let ft = &types[ty_idx as usize];
+
+                let mut locals = Vec::new();
+                let locals_reader = body.get_locals_reader().map_err(|e| {
+                    SolidError::ChainValidation(format!("locals reencode error: {e}"))
+                })?;
+                for l in locals_reader {
+                    let (count, vt) = l.map_err(|e| {
+                        SolidError::ChainValidation(format!("local item reencode error: {e}"))
+                    })?;
+                    locals.push((count, encode_val_type(vt)?));
+                }
+
+                let mut func = wasm_encoder::Function::new(locals);
+                if inject_call_depth {
+                    // Trap deterministically when call depth >= effective_call_depth (SOLID-007).
+                    func.instruction(&wasm_encoder::Instruction::GlobalGet(depth_global_idx));
+                    func.instruction(&wasm_encoder::Instruction::I32Const(
+                        effective_call_depth as i32,
+                    ));
+                    func.instruction(&wasm_encoder::Instruction::I32GeU);
+                    func.instruction(&wasm_encoder::Instruction::If(wasm_encoder::BlockType::Empty));
+                    func.instruction(&wasm_encoder::Instruction::Unreachable);
+                    func.instruction(&wasm_encoder::Instruction::End);
+
+                    func.instruction(&wasm_encoder::Instruction::GlobalGet(depth_global_idx));
+                    func.instruction(&wasm_encoder::Instruction::I32Const(1));
+                    func.instruction(&wasm_encoder::Instruction::I32Add);
+                    func.instruction(&wasm_encoder::Instruction::GlobalSet(depth_global_idx));
+
+                    // Wrap body in a block matching function result types so all `br` and
+                    // rewritten `return` (`br <block_depth>`) run our depth-decrement epilogue.
+                    let block_ty = match ft.results() {
+                        [] => wasm_encoder::BlockType::Empty,
+                        [single] => wasm_encoder::BlockType::Result(encode_val_type(*single)?),
+                        many => wasm_encoder::BlockType::FunctionType(
+                            multi_result_block_types[&many.to_vec()],
+                        ),
+                    };
+                    func.instruction(&wasm_encoder::Instruction::Block(block_ty));
+                }
+
+                let mut ops = body.get_operators_reader().map_err(|e| {
+                    SolidError::ChainValidation(format!("ops reencode error: {e}"))
+                })?;
+                let mut block_depth: u32 = 0;
+                while !ops.eof() {
+                    let op = ops.read().map_err(|e| {
+                        SolidError::ChainValidation(format!("op reencode error: {e}"))
+                    })?;
+                    match op {
+                        Operator::End => {
+                            if block_depth == 0 {
+                                break;
+                            }
+                            block_depth -= 1;
+                            func.instruction(&wasm_encoder::Instruction::End);
+                        }
+                        Operator::Block { .. } | Operator::Loop { .. } | Operator::If { .. } => {
+                            block_depth += 1;
+                            let ins = RoundtripReencoder.instruction(op).map_err(|e| {
+                                SolidError::ChainValidation(format!("block ins reencode error: {e}"))
+                            })?;
+                            func.instruction(&ins);
+                        }
+                        Operator::Return if inject_call_depth => {
+                            func.instruction(&wasm_encoder::Instruction::Br(block_depth));
+                        }
+                        Operator::MemoryFill { mem: 0 } if fn_mem_fill.is_some() => {
+                            func.instruction(&wasm_encoder::Instruction::Call(
+                                fn_mem_fill.unwrap(),
+                            ));
+                        }
+                        Operator::MemoryCopy {
+                            dst_mem: 0,
+                            src_mem: 0,
+                        } if fn_mem_copy.is_some() => {
+                            func.instruction(&wasm_encoder::Instruction::Call(
+                                fn_mem_copy.unwrap(),
+                            ));
+                        }
+                        Operator::MemoryInit { data_index, mem: 0 }
+                            if fn_mem_inits.contains_key(&data_index) =>
+                        {
+                            func.instruction(&wasm_encoder::Instruction::Call(
+                                fn_mem_inits[&data_index],
+                            ));
+                        }
+                        Operator::MemoryGrow { mem: 0 } if fn_mem_grow.is_some() => {
+                            func.instruction(&wasm_encoder::Instruction::Call(
+                                fn_mem_grow.unwrap(),
+                            ));
+                        }
+                        Operator::TableGrow { table }
+                            if fn_table_grows.contains_key(&table) =>
+                        {
+                            func.instruction(&wasm_encoder::Instruction::Call(
+                                fn_table_grows[&table],
+                            ));
+                        }
+                        other => {
+                            let ins = RoundtripReencoder.instruction(other).map_err(|e| {
+                                SolidError::ChainValidation(format!("ins reencode error: {e}"))
+                            })?;
+                            func.instruction(&ins);
+                        }
+                    }
+                }
+
+                if inject_call_depth {
+                    // Close wrapper block, decrement call depth, close function.
+                    func.instruction(&wasm_encoder::Instruction::End);
+                    func.instruction(&wasm_encoder::Instruction::GlobalGet(depth_global_idx));
+                    func.instruction(&wasm_encoder::Instruction::I32Const(1));
+                    func.instruction(&wasm_encoder::Instruction::I32Sub);
+                    func.instruction(&wasm_encoder::Instruction::GlobalSet(depth_global_idx));
+                }
+                func.instruction(&wasm_encoder::Instruction::End);
+
+                if let Some(ref mut cs) = code_section {
+                    cs.function(&func);
+                }
+
+                if cur_func_ordinal == func_type_indices.len() {
+                    if let Some(mut cs) = code_section.take() {
+                        // Append synthetic leaf helper bodies in exact allocated index order.
+                        if fn_mem_fill.is_some() {
+                            cs.function(&build_metered_mem_fill_helper());
+                        }
+                        if fn_mem_copy.is_some() {
+                            cs.function(&build_metered_mem_copy_helper());
+                        }
+                        if fn_mem_grow.is_some() {
+                            let max_pages = (config.max_memory_bytes / 65_536) as u32;
+                            cs.function(&build_metered_mem_grow_helper(max_pages));
+                        }
+                        for &data_idx in fn_mem_inits.keys() {
+                            cs.function(&build_metered_mem_init_helper(data_idx));
+                        }
+                        for &table_idx in fn_table_grows.keys() {
+                            let max_elems = config.max_table_elements as u32;
+                            cs.function(&build_metered_table_grow_helper(table_idx, max_elems));
+                        }
+                        module.section(&cs);
+                    }
+                }
+            }
+            Payload::ExportSection(s) => {
+                emit_synthetic_global_if_needed(&mut module, &mut emitted_global_section);
+                module.section(&wasm_encoder::RawSection {
+                    id: 7,
+                    data: &bytes[s.range()],
+                });
+            }
+            Payload::StartSection { range, .. } => {
+                emit_synthetic_global_if_needed(&mut module, &mut emitted_global_section);
+                module.section(&wasm_encoder::RawSection {
+                    id: 8,
+                    data: &bytes[range],
+                });
+            }
+            Payload::ElementSection(s) => {
+                emit_synthetic_global_if_needed(&mut module, &mut emitted_global_section);
+                module.section(&wasm_encoder::RawSection {
+                    id: 9,
+                    data: &bytes[s.range()],
+                });
+            }
+            Payload::DataCountSection { range, .. } => {
+                emit_synthetic_global_if_needed(&mut module, &mut emitted_global_section);
+                module.section(&wasm_encoder::RawSection {
+                    id: 12,
+                    data: &bytes[range],
+                });
+            }
+            Payload::DataSection(s) => {
+                emit_synthetic_global_if_needed(&mut module, &mut emitted_global_section);
+                module.section(&wasm_encoder::RawSection {
+                    id: 11,
+                    data: &bytes[s.range()],
+                });
+            }
+            Payload::CustomSection(reader) => {
+                module.section(&wasm_encoder::CustomSection {
+                    name: std::borrow::Cow::Borrowed(reader.name()),
+                    data: std::borrow::Cow::Borrowed(reader.data()),
+                });
+            }
+            other => {
+                if let Some((id, range)) = other.as_section() {
+                    module.section(&wasm_encoder::RawSection {
+                        id,
+                        data: &bytes[range],
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(module.finish())
+}
+
+/// Emits `(func (param $dst i32) (param $val i32) (param $len i32))` executing `memory.fill`
+/// in 512-byte metered chunks with Wasm-spec-exact OOB pre-check (`SOLID-008`).
+fn build_metered_mem_fill_helper() -> wasm_encoder::Function {
+    use wasm_encoder::{BlockType, Instruction as I, ValType};
+    let mut f = wasm_encoder::Function::new(vec![(1, ValType::I32)]); // local 3 = chunk
+
+    // Pre-check: (dst as u64) + (len as u64) > (memory.size << 16) -> trap before modifying memory.
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I64ExtendI32U);
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I64ExtendI32U);
+    f.instruction(&I::I64Add);
+    f.instruction(&I::MemorySize(0));
+    f.instruction(&I::I64ExtendI32U);
+    f.instruction(&I::I64Const(16));
+    f.instruction(&I::I64Shl);
+    f.instruction(&I::I64GtU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::Unreachable);
+    f.instruction(&I::End);
+
+    f.instruction(&I::Block(BlockType::Empty));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Eqz);
+    f.instruction(&I::BrIf(1));
+
+    // chunk = min(len, BULK_MEM_CHUNK_BYTES)
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Const(BULK_MEM_CHUNK_BYTES));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Const(BULK_MEM_CHUNK_BYTES));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::Select);
+    f.instruction(&I::LocalSet(3));
+
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::MemoryFill(0));
+
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(0));
+
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalSet(2));
+
+    f.instruction(&I::Br(0));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    f
+}
+
+/// Emits `(func (param $dst i32) (param $src i32) (param $len i32))` executing `memory.copy`
+/// in 512-byte metered chunks, copying backwards when `dst > src` so overlapping regions
+/// match Wasm spec `memory.copy` byte-for-byte (`SOLID-008`).
+fn build_metered_mem_copy_helper() -> wasm_encoder::Function {
+    use wasm_encoder::{BlockType, Instruction as I, ValType};
+    let mut f = wasm_encoder::Function::new(vec![(1, ValType::I32)]); // local 3 = chunk
+
+    // Pre-check dst + len <= mem_bytes
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I64ExtendI32U);
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I64ExtendI32U);
+    f.instruction(&I::I64Add);
+    f.instruction(&I::MemorySize(0));
+    f.instruction(&I::I64ExtendI32U);
+    f.instruction(&I::I64Const(16));
+    f.instruction(&I::I64Shl);
+    f.instruction(&I::I64GtU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::Unreachable);
+    f.instruction(&I::End);
+
+    // Pre-check src + len <= mem_bytes
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I64ExtendI32U);
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I64ExtendI32U);
+    f.instruction(&I::I64Add);
+    f.instruction(&I::MemorySize(0));
+    f.instruction(&I::I64ExtendI32U);
+    f.instruction(&I::I64Const(16));
+    f.instruction(&I::I64Shl);
+    f.instruction(&I::I64GtU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::Unreachable);
+    f.instruction(&I::End);
+
+    // If dst <= src: copy forward in chunks; else: copy backward from end in chunks.
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32LeU);
+    f.instruction(&I::If(BlockType::Empty));
+    {
+        f.instruction(&I::Block(BlockType::Empty));
+        f.instruction(&I::Loop(BlockType::Empty));
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::I32Eqz);
+        f.instruction(&I::BrIf(1));
+
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::I32Const(BULK_MEM_CHUNK_BYTES));
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::I32Const(BULK_MEM_CHUNK_BYTES));
+        f.instruction(&I::I32LtU);
+        f.instruction(&I::Select);
+        f.instruction(&I::LocalSet(3));
+
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::LocalGet(1));
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::MemoryCopy {
+            src_mem: 0,
+            dst_mem: 0,
+        });
+
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalSet(0));
+
+        f.instruction(&I::LocalGet(1));
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalSet(1));
+
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::I32Sub);
+        f.instruction(&I::LocalSet(2));
+
+        f.instruction(&I::Br(0));
+        f.instruction(&I::End);
+        f.instruction(&I::End);
+    }
+    f.instruction(&I::Else);
+    {
+        // Backward chunk loop: new_len = len - chunk; copy [src + new_len .. +chunk] -> [dst + new_len .. +chunk]
+        f.instruction(&I::Block(BlockType::Empty));
+        f.instruction(&I::Loop(BlockType::Empty));
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::I32Eqz);
+        f.instruction(&I::BrIf(1));
+
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::I32Const(BULK_MEM_CHUNK_BYTES));
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::I32Const(BULK_MEM_CHUNK_BYTES));
+        f.instruction(&I::I32LtU);
+        f.instruction(&I::Select);
+        f.instruction(&I::LocalSet(3));
+
+        // len = len - chunk
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::I32Sub);
+        f.instruction(&I::LocalSet(2));
+
+        // memory.copy(dst + len, src + len, chunk)
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalGet(1));
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::MemoryCopy {
+            src_mem: 0,
+            dst_mem: 0,
+        });
+
+        f.instruction(&I::Br(0));
+        f.instruction(&I::End);
+        f.instruction(&I::End);
+    }
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    f
+}
+
+/// Emits `(func (param $dst i32) (param $src i32) (param $len i32))` executing `memory.init`
+/// in 512-byte metered chunks with Wasm-spec-exact bounds/dropped-segment pre-check (`SOLID-008`).
+fn build_metered_mem_init_helper(data_index: u32) -> wasm_encoder::Function {
+    use wasm_encoder::{BlockType, Instruction as I, ValType};
+    let mut f = wasm_encoder::Function::new(vec![(1, ValType::I32)]); // local 3 = chunk
+
+    // Pre-check dst + len <= mem_bytes and src + len <= u32::MAX
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I64ExtendI32U);
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I64ExtendI32U);
+    f.instruction(&I::I64Add);
+    f.instruction(&I::MemorySize(0));
+    f.instruction(&I::I64ExtendI32U);
+    f.instruction(&I::I64Const(16));
+    f.instruction(&I::I64Shl);
+    f.instruction(&I::I64GtU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::Unreachable);
+    f.instruction(&I::End);
+
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I64ExtendI32U);
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I64ExtendI32U);
+    f.instruction(&I::I64Add);
+    f.instruction(&I::I64Const(u32::MAX as i64));
+    f.instruction(&I::I64GtU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::Unreachable);
+    f.instruction(&I::End);
+
+    // Zero-length probe at (dst + len, src + len, 0): traps immediately before mutating memory
+    // if data segment was dropped or src + len exceeds data segment length.
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::MemoryInit {
+        mem: 0,
+        data_index,
+    });
+
+    f.instruction(&I::Block(BlockType::Empty));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Eqz);
+    f.instruction(&I::BrIf(1));
+
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Const(BULK_MEM_CHUNK_BYTES));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Const(BULK_MEM_CHUNK_BYTES));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::Select);
+    f.instruction(&I::LocalSet(3));
+
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::MemoryInit {
+        mem: 0,
+        data_index,
+    });
+
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(0));
+
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(1));
+
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalSet(2));
+
+    f.instruction(&I::Br(0));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    f
+}
+
+/// Emits `(func (param $delta i32) (result i32))` charging `CHAIN_MEMORY_GROW_FUEL_PER_PAGE`
+/// Store fuel per 64 KiB page prior to executing `memory.grow` (`SOLID-008`).
+fn build_metered_mem_grow_helper(max_pages: u32) -> wasm_encoder::Function {
+    use wasm_encoder::{BlockType, Instruction as I, ValType};
+    let mut f = wasm_encoder::Function::new(vec![(1, ValType::I32)]); // local 1 = burn counter
+
+    // delta == 0 -> return current size immediately
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I32Eqz);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::MemorySize(0));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+
+    // If delta <= max_pages and (cur + delta) <= max_pages, burn proportional Store fuel first.
+    // Loop body is 5 Wasm instructions -> (CHAIN_MEMORY_GROW_FUEL_PER_PAGE / 5) iters per page.
+    let iters_per_page = (CHAIN_MEMORY_GROW_FUEL_PER_PAGE / 5).max(1) as i32;
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I32Const(max_pages as i32));
+    f.instruction(&I::I32LeU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::MemorySize(0));
+    f.instruction(&I::I64ExtendI32U);
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I64ExtendI32U);
+    f.instruction(&I::I64Add);
+    f.instruction(&I::I64Const(max_pages as i64));
+    f.instruction(&I::I64LeU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I32Const(iters_per_page));
+    f.instruction(&I::I32Mul);
+    f.instruction(&I::LocalSet(1));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalTee(1));
+    f.instruction(&I::BrIf(0));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::MemoryGrow(0));
+    f.instruction(&I::End);
+    f
+}
+
+/// Emits `(func (param $init ref) (param $delta i32) (result i32))` charging ~1 Store fuel per
+/// element prior to executing `table.grow` (`SOLID-008`).
+fn build_metered_table_grow_helper(table_idx: u32, max_elems: u32) -> wasm_encoder::Function {
+    use wasm_encoder::{BlockType, Instruction as I, ValType};
+    let mut f = wasm_encoder::Function::new(vec![(1, ValType::I32)]); // local 2 = burn counter
+
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32Eqz);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::TableSize(table_idx));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32Const(max_elems as i32));
+    f.instruction(&I::I32LeU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::TableSize(table_idx));
+    f.instruction(&I::I64ExtendI32U);
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I64ExtendI32U);
+    f.instruction(&I::I64Add);
+    f.instruction(&I::I64Const(max_elems as i64));
+    f.instruction(&I::I64LeU);
+    f.instruction(&I::If(BlockType::Empty));
+    // ceil(delta / 5) loop iterations * 5 ops/iter ≈ 1 fuel / element
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32Const(4));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::I32Const(5));
+    f.instruction(&I::I32DivU);
+    f.instruction(&I::LocalSet(2));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalTee(2));
+    f.instruction(&I::BrIf(0));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::TableGrow(table_idx));
+    f.instruction(&I::End);
+    f
 }
 
 #[cfg(test)]
@@ -1400,5 +2914,491 @@ mod tests {
             validate_chain_wasm(&imported_core_mod, &tight),
             Err(SolidError::ChainValidation(_))
         ));
+    }
+
+    #[test]
+    fn solid_009_rejects_outer_and_instance_export_alias_and_core_instance_cap_bypasses() {
+        let ceiling_16m = ChainConfig::default().with_max_memory_bytes(16 * 1024 * 1024);
+
+        // 1. ComponentAlias::Outer bypass: outer defines 16 MiB module and instantiates once,
+        //    nested component aliases it via `outer` and instantiates it again -> 32 MiB!
+        let outer_alias_comp = wat::parse_str(
+            r#"
+            (component $root
+              (core module $big (memory 256 256))
+              (core instance $i0 (instantiate $big))
+              (component $inner
+                (alias outer $root $big (core module $m_outer))
+                (core instance $i1 (instantiate $m_outer))
+              )
+              (instance $c0 (instantiate $inner))
+            )
+            "#,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&outer_alias_comp, &ceiling_16m),
+            Err(SolidError::ChainValidation(_))
+        ));
+
+        // 2. ComponentAlias::InstanceExport bypass: holder component exports 16 MiB core module;
+        //    outer instantiates holder, aliases exported module, and instantiates it twice -> 32 MiB!
+        let inst_export_comp = wat::parse_str(
+            r#"
+            (component
+              (component $holder
+                (core module $big (memory 256 256))
+                (export "m" (core module $big))
+              )
+              (instance $h (instantiate $holder))
+              (alias export $h "m" (core module $m_exp))
+              (core instance $i1 (instantiate $m_exp))
+              (core instance $i2 (instantiate $m_exp))
+            )
+            "#,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&inst_export_comp, &ceiling_16m),
+            Err(SolidError::ChainValidation(_))
+        ));
+
+        // 3. Static cap on total instantiated core instances per component (Grok SOLID-001 / SOLID-009):
+        //    5 core instances rejected when max_core_instances_per_component = 4.
+        let five_instances = wat::parse_str(
+            r#"
+            (component
+              (core module $tiny (memory 1 1))
+              (core instance (instantiate $tiny))
+              (core instance (instantiate $tiny))
+              (core instance (instantiate $tiny))
+              (core instance (instantiate $tiny))
+              (core instance (instantiate $tiny))
+            )
+            "#,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&five_instances, &ceiling_16m),
+            Err(SolidError::ChainValidation(_))
+        ));
+
+        // 4. Higher-order component import attack: nested component imports `(component)`
+        //    and instantiates it 5x with a 16 MiB core module -> MUST be rejected!
+        let imported_comp_attack = wat::parse_str(
+            r#"
+            (component
+              (component $leaf
+                (core module $big (memory 256 256))
+                (core instance (instantiate $big))
+              )
+              (component $multiplier
+                (import "target" (component $c))
+                (instance (instantiate $c))
+                (instance (instantiate $c))
+                (instance (instantiate $c))
+                (instance (instantiate $c))
+                (instance (instantiate $c))
+              )
+              (instance (instantiate $multiplier (with "target" (component $leaf))))
+            )
+            "#,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&imported_comp_attack, &ceiling_16m),
+            Err(SolidError::ChainValidation(_))
+        ));
+
+        // 5. Nested component importing `(instance (export "m" (core module)))` and instantiating
+        //    `"m"` 5x -> MUST be rejected!
+        let nested_inst_mod_attack = wat::parse_str(
+            r#"
+            (component
+              (core module $big (memory 256 256))
+              (instance $bag (export "m" (core module $big)))
+              (component $multiplier
+                (import "bag" (instance $b (export "m" (core module))))
+                (alias export $b "m" (core module $m))
+                (core instance (instantiate $m))
+                (core instance (instantiate $m))
+                (core instance (instantiate $m))
+                (core instance (instantiate $m))
+                (core instance (instantiate $m))
+              )
+              (instance (instantiate $multiplier (with "bag" (instance $bag))))
+            )
+            "#,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&nested_inst_mod_attack, &ceiling_16m),
+            Err(SolidError::ChainValidation(_))
+        ));
+
+        // 6. Root component importing `(instance (export "m" (core module)))` -> MUST be rejected!
+        let root_inst_mod_attack = wat::parse_str(
+            r#"
+            (component
+              (import "evil" (instance $b (export "m" (core module))))
+              (alias export $b "m" (core module $m))
+              (core instance (instantiate $m))
+            )
+            "#,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&root_inst_mod_attack, &ceiling_16m),
+            Err(SolidError::ChainValidation(_))
+        ));
+
+        // 7. Legitimate top-level Fortitude/WASI host interface import (functions & types only,
+        //    zero exported core modules/components) MUST remain accepted!
+        let legit_host_import = wat::parse_str(
+            r#"
+            (component
+              (import "fort:chain/host@0.1.0" (instance $host
+                (export "get-height" (func (result u64)))
+              ))
+              (core module $m
+                (memory 1 2)
+                (func (export "run") (result i32) i32.const 42)
+              )
+              (core instance $i (instantiate $m))
+              (func (export "run") (result s32) (canon lift (core func $i "run")))
+            )
+            "#,
+        )
+        .unwrap();
+        validate_chain_wasm(&legit_host_import, &ceiling_16m)
+            .expect("legitimate root host interface import must be allowed");
+    }
+
+    #[tokio::test]
+    async fn solid_007_deterministic_call_depth_and_no_backtrace_and_param_cap() {
+        use crate::{SolidEngine, Supervisor};
+
+        // 0. Verify worst-case multi-instance frame footprint invariant (< max_wasm_stack / 2).
+        let default_cfg = ChainConfig::default();
+        let worst_case_stack = (default_cfg.max_core_instances_per_component as u64)
+            * (default_cfg.effective_max_call_depth() as u64)
+            * ((MAX_CHAIN_LOCALS_PER_FUNC + default_cfg.max_params_per_func) as u64)
+            * 8;
+        assert!(
+            worst_case_stack < (default_cfg.max_wasm_stack as u64) / 2,
+            "worst-case stack footprint {worst_case_stack} must be strictly < max_wasm_stack/2 ({})",
+            default_cfg.max_wasm_stack / 2
+        );
+
+        // 1. Rejects > max_params_per_func params and > MAX_CHAIN_LOCALS_PER_FUNC locals.
+        let mut many_params = String::from("(module (memory 1 2) (func (export \"p\")");
+        for _ in 0..65 {
+            many_params.push_str(" (param i32)");
+        }
+        many_params.push_str("))");
+        let wasm_params = wat::parse_str(&many_params).unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&wasm_params, &ChainConfig::default()),
+            Err(SolidError::ChainValidation(_))
+        ));
+
+        let mut many_locals = String::from("(module (memory 1 2) (func (export \"l\")");
+        for _ in 0..(MAX_CHAIN_LOCALS_PER_FUNC + 1) {
+            many_locals.push_str(" (local i64)");
+        }
+        many_locals.push_str("))");
+        let wasm_locals = wat::parse_str(&many_locals).unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&wasm_locals, &ChainConfig::default()),
+            Err(SolidError::ChainValidation(_))
+        ));
+
+        // 2. 64-local recursive Wasm component: succeeds at exact max_call_depth (256),
+        //    traps deterministically at max_call_depth + 1 (257) with UnreachableCodeReached
+        //    (NOT native StackOverflow) and without Wasm backtrace frames (Grok SOLID-002).
+        let mut locals_decl = String::new();
+        for _ in 0..64 {
+            locals_decl.push_str("(local i64) ");
+        }
+        let comp_wat = format!(
+            r#"
+            (component
+              (core module $m
+                (memory 1 2)
+                (func $rec (export "rec") (param $n i32) (result i32)
+                  {locals_decl}
+                  local.get $n
+                  i32.const 1
+                  i32.le_s
+                  if
+                    i32.const 1
+                    return
+                  end
+                  local.get $n
+                  i32.const 1
+                  i32.sub
+                  call $rec
+                  i32.const 1
+                  i32.add)
+              )
+              (core instance $i (instantiate $m))
+              (func (export "rec") (param "n" s32) (result s32)
+                (canon lift (core func $i "rec")))
+            )
+            "#
+        );
+        let comp_bytes = wat::parse_str(&comp_wat).unwrap();
+
+        let cfg = ChainConfig::default().with_default_fuel(10_000_000);
+        let depth_limit = cfg.effective_max_call_depth() as i32;
+        assert_eq!(depth_limit, MAX_CHAIN_CALL_DEPTH as i32);
+        let engine = SolidEngine::new_chain_mode(cfg).unwrap();
+        let compiled = engine.compile_chain_component(&comp_bytes).unwrap();
+        let sup = Supervisor::new_chain(engine.clone()).unwrap();
+        let linker = sup.build_chain_linker().unwrap();
+
+        // Depth == 256 succeeds cleanly (including early `return` decrementing depth).
+        {
+            let mut store = sup.build_chain_store(10_000_000, |_| {}).unwrap();
+            let inst = linker.instantiate_async(&mut store, &compiled).await.unwrap();
+            let func = inst.get_typed_func::<(i32,), (i32,)>(&mut store, "rec").unwrap();
+            let (out,) = func.call_async(&mut store, (depth_limit,)).await.unwrap();
+            assert_eq!(out, depth_limit);
+            // Calling again in the same instance confirms depth returned cleanly to 0!
+            let (out2,) = func.call_async(&mut store, (depth_limit,)).await.unwrap();
+            assert_eq!(out2, depth_limit);
+        }
+
+        // Depth == 257 deterministically traps on Wasm call-depth guard (NOT StackOverflow),
+        // and Chain Mode disables Wasm backtraces (Grok SOLID-002).
+        {
+            let mut store = sup.build_chain_store(10_000_000, |_| {}).unwrap();
+            let inst = linker.instantiate_async(&mut store, &compiled).await.unwrap();
+            let func = inst.get_typed_func::<(i32,), (i32,)>(&mut store, "rec").unwrap();
+            let err = func.call_async(&mut store, (depth_limit + 1,)).await.unwrap_err();
+            let trap = err.downcast_ref::<wasmtime::Trap>().copied();
+            assert_eq!(trap, Some(wasmtime::Trap::UnreachableCodeReached));
+            assert!(
+                err.downcast_ref::<wasmtime::WasmBacktrace>().is_none(),
+                "Chain Mode must disable Wasm backtraces (Grok SOLID-002)"
+            );
+        }
+
+        // 3. Mutual recursion across 2 separate core instances (each with 200 i64 locals) still
+        //    hits deterministic UnreachableCodeReached well before native StackOverflow!
+        let mut big_locals = String::new();
+        for _ in 0..200 {
+            big_locals.push_str("(local i64) ");
+        }
+        let mutual_wat = format!(
+            r#"
+            (component
+              (core module $m_b
+                (memory 1 2)
+                (table (export "t") 1 1 funcref)
+                (type $fn (func (param i32) (result i32)))
+                (func (export "b") (param $n i32) (result i32)
+                  {big_locals}
+                  local.get $n
+                  i32.const 1
+                  i32.sub
+                  i32.const 0
+                  call_indirect (type $fn))
+              )
+              (core module $m_a
+                (import "b" "b" (func $call_b (param i32) (result i32)))
+                (import "b" "t" (table $t 1 1 funcref))
+                (memory 1 2)
+                (elem (table $t) (i32.const 0) func $a)
+                (func $a (export "a") (param $n i32) (result i32)
+                  {big_locals}
+                  local.get $n
+                  i32.const 0
+                  i32.le_s
+                  if (result i32)
+                    i32.const 0
+                  else
+                    local.get $n
+                    i32.const 1
+                    i32.sub
+                    call $call_b
+                  end)
+              )
+              (core instance $ib (instantiate $m_b))
+              (core instance $ia (instantiate $m_a (with "b" (instance $ib))))
+              (func (export "a") (param "n" s32) (result s32)
+                (canon lift (core func $ia "a")))
+            )
+            "#
+        );
+        let mutual_bytes = wat::parse_str(&mutual_wat).unwrap();
+        let compiled_mutual = engine.compile_chain_component(&mutual_bytes).unwrap();
+        {
+            let mut store = sup.build_chain_store(10_000_000, |_| {}).unwrap();
+            let inst = linker
+                .instantiate_async(&mut store, &compiled_mutual)
+                .await
+                .unwrap();
+            let func = inst.get_typed_func::<(i32,), (i32,)>(&mut store, "a").unwrap();
+            let err = func.call_async(&mut store, (1000,)).await.unwrap_err();
+            let trap = err.downcast_ref::<wasmtime::Trap>().copied();
+            assert_eq!(
+                trap,
+                Some(wasmtime::Trap::UnreachableCodeReached),
+                "mutual recursion across core instances must trap deterministically, not StackOverflow"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn solid_008_bulk_memory_and_grow_charge_proportional_fuel_and_preserve_overlap() {
+        use crate::{SolidEngine, Supervisor};
+        use std::time::Instant;
+
+        // 1. memory.fill(0, 0, 16_777_216) x 1,000 with 10M fuel traps OutOfFuel quickly (< 200ms).
+        let fill_bomb_wat = r#"
+            (component
+              (core module $m
+                (memory 256 256)
+                (func (export "bomb")
+                  (local $i i32)
+                  (loop $L
+                    i32.const 0
+                    i32.const 42
+                    i32.const 16777216
+                    memory.fill
+                    local.get $i
+                    i32.const 1
+                    i32.add
+                    local.tee $i
+                    i32.const 1000
+                    i32.lt_u
+                    br_if $L))
+              )
+              (core instance $i (instantiate $m))
+              (func (export "bomb") (canon lift (core func $i "bomb")))
+            )
+        "#;
+        let fill_bytes = wat::parse_str(fill_bomb_wat).unwrap();
+        let cfg = ChainConfig::default()
+            .with_allow_bulk_memory(true)
+            .with_default_fuel(10_000_000);
+        let engine = SolidEngine::new_chain_mode(cfg).unwrap();
+        let compiled = engine.compile_chain_component(&fill_bytes).unwrap();
+        let sup = Supervisor::new_chain(engine.clone()).unwrap();
+        let linker = sup.build_chain_linker().unwrap();
+
+        let mut store = sup.build_chain_store(10_000_000, |_| {}).unwrap();
+        let inst = linker.instantiate_async(&mut store, &compiled).await.unwrap();
+        let func = inst.get_typed_func::<(), ()>(&mut store, "bomb").unwrap();
+        let started = Instant::now();
+        let err = func.call_async(&mut store, ()).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(
+            err.downcast_ref::<wasmtime::Trap>(),
+            Some(&wasmtime::Trap::OutOfFuel)
+        );
+        assert!(
+            elapsed.as_millis() < 500,
+            "bulk memory gas bomb should trap fast, took {:?}",
+            elapsed
+        );
+
+        // 2. Overlapping backward memory.copy (dst > src) preserves exact bytes AND meters fuel.
+        let copy_wat = r#"
+            (component
+              (core module $m
+                (memory 1 2)
+                (func (export "test_overlap") (result i32)
+                  (local $i i32)
+                  ;; Fill bytes [0..1024) with pattern i & 0xff
+                  (loop $init
+                    local.get $i
+                    local.get $i
+                    i32.store8
+                    local.get $i
+                    i32.const 1
+                    i32.add
+                    local.tee $i
+                    i32.const 1024
+                    i32.lt_u
+                    br_if $init)
+                  ;; Overlapping copy: [0..1024) -> [100..1124)
+                  i32.const 100
+                  i32.const 0
+                  i32.const 1024
+                  memory.copy
+                  ;; Check byte at 100 + 700 == 700 & 0xff == 188, and 100 + 5 == 5
+                  i32.const 800
+                  i32.load8_u
+                  i32.const 188
+                  i32.eq
+                  i32.const 105
+                  i32.load8_u
+                  i32.const 5
+                  i32.eq
+                  i32.and)
+              )
+              (core instance $i (instantiate $m))
+              (func (export "test-overlap") (result s32)
+                (canon lift (core func $i "test_overlap")))
+            )
+        "#;
+        let copy_bytes = wat::parse_str(copy_wat).unwrap();
+        let copy_comp = engine.compile_chain_component(&copy_bytes).unwrap();
+        let mut store = sup.build_chain_store(1_000_000, |_| {}).unwrap();
+        let inst = linker.instantiate_async(&mut store, &copy_comp).await.unwrap();
+        let func = inst
+            .get_typed_func::<(), (i32,)>(&mut store, "test-overlap")
+            .unwrap();
+        let (ok,) = func.call_async(&mut store, ()).await.unwrap();
+        assert_eq!(ok, 1, "overlapping backward memory.copy must match memmove");
+
+        // 3. memory.grow charges >= 1,000 fuel per 64 KiB page directly from Store fuel.
+        let grow_wat = r#"
+            (component
+              (core module $m
+                (memory 1 64)
+                (func (export "grow10") (result i32)
+                  i32.const 10
+                  memory.grow)
+              )
+              (core instance $i (instantiate $m))
+              (func (export "grow10") (result s32)
+                (canon lift (core func $i "grow10")))
+            )
+        "#;
+        let grow_bytes = wat::parse_str(grow_wat).unwrap();
+        let grow_comp = engine.compile_chain_component(&grow_bytes).unwrap();
+        // Budget 5,000 fuel < 10 pages * 1,000 fuel/page -> traps OutOfFuel!
+        let mut store_low = sup.build_chain_store(5_000, |_| {}).unwrap();
+        let inst_low = linker
+            .instantiate_async(&mut store_low, &grow_comp)
+            .await
+            .unwrap();
+        let func_low = inst_low
+            .get_typed_func::<(), (i32,)>(&mut store_low, "grow10")
+            .unwrap();
+        let err = func_low.call_async(&mut store_low, ()).await.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<wasmtime::Trap>(),
+            Some(&wasmtime::Trap::OutOfFuel)
+        );
+        // Budget 50,000 fuel -> succeeds and consumes >= 10,000 fuel!
+        let mut store_ok = sup.build_chain_store(50_000, |_| {}).unwrap();
+        let inst_ok = linker
+            .instantiate_async(&mut store_ok, &grow_comp)
+            .await
+            .unwrap();
+        let func_ok = inst_ok
+            .get_typed_func::<(), (i32,)>(&mut store_ok, "grow10")
+            .unwrap();
+        let (prev_pages,) = func_ok.call_async(&mut store_ok, ()).await.unwrap();
+        assert_eq!(prev_pages, 1);
+        let consumed = 50_000 - store_ok.get_fuel().unwrap();
+        assert!(
+            consumed >= 10_000,
+            "growing 10 pages must consume >= 10,000 fuel, consumed {consumed}"
+        );
     }
 }

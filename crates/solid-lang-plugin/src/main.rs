@@ -79,6 +79,28 @@ fn compiled_language() -> Option<Language> {
     return Some(Language::VisualBasic);
     #[cfg(feature = "lang-ruby")]
     return Some(Language::Ruby);
+    #[cfg(feature = "lang-fortran")]
+    return Some(Language::Fortran);
+    #[cfg(feature = "lang-haskell")]
+    return Some(Language::Haskell);
+    #[cfg(feature = "lang-apl")]
+    return Some(Language::Apl);
+    #[cfg(feature = "lang-cobol")]
+    return Some(Language::Cobol);
+    #[cfg(feature = "lang-kotlin")]
+    return Some(Language::Kotlin);
+    #[cfg(feature = "lang-zig")]
+    return Some(Language::Zig);
+    #[cfg(feature = "lang-erlang")]
+    return Some(Language::Erlang);
+    #[cfg(feature = "lang-lua")]
+    return Some(Language::Lua);
+    #[cfg(feature = "lang-pascal")]
+    return Some(Language::Pascal);
+    #[cfg(feature = "lang-ada")]
+    return Some(Language::Ada);
+    #[cfg(feature = "lang-prolog")]
+    return Some(Language::Prolog);
     #[allow(unreachable_code)]
     None
 }

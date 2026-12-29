@@ -2,8 +2,8 @@
 //!
 //! One shared frontend trait (`LanguageFrontend`), one canonical type system (`IrType`),
 //! one canonical intermediate representation (`IrProgram`), one compact Wasm backend,
-//! one WASI Preview 2 component builder, and 11 Solid-focused language frontends:
-//! TypeScript, Rust, Go, C, C++, Swift, Java, Python, C#, Visual Basic, and Ruby.
+//! one WASI Preview 2 component builder, and 13 Solid-focused language frontends:
+//! TypeScript, Rust, Go, C, C++, Swift, Java, Python, C#, Visual Basic, Ruby, Fortran, and Haskell.
 
 pub mod codegen;
 pub mod component;

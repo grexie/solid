@@ -4066,7 +4066,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let res_vt = expr.ty.wasm_storage_type();
                 let tmp = self.alloc_temp(left.ty.wasm_storage_type());
                 self.emit_expr_value(left)?;
-                self.instr(Instruction::LocalTee(tmp));
+                self.instr(Instruction::LocalSet(tmp));
                 self.emit_truthy_of_local(tmp, &left.ty);
                 match op {
                     LogicalOp::And => {

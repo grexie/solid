@@ -13,9 +13,13 @@ use std::sync::Arc;
 
 pub const ARCHIVE_MAGIC: &[u8; 8] = b"SOLARC01";
 pub const ARCHIVE_MAGIC_V2: &[u8; 8] = b"SOLARC02";
+pub const PQ_TRAILER_MAGIC: &[u8; 8] = b"SOLIDPQS";
 pub const FOOTER_MAGIC: &[u8; 8] = b"SOLIDPKG";
 pub const FOOTER_VERSION: u32 = 1;
 pub const FOOTER_SIZE: usize = 128;
+pub const SIG_FLAG_ED25519: u32 = 1;
+pub const SIG_FLAG_MLDSA65: u32 = 2;
+pub const MAX_PQ_SIG_BYTES: usize = 16 * 1024;
 
 /// Hard upper bounds when decoding untrusted Solid package archives (anti-OOM / DoS).
 pub const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
@@ -93,6 +97,9 @@ pub struct PackedBundle {
     /// keyed by `<language>@<version>:<sha256>`.
     pub runtimes: BTreeMap<String, Vec<u8>>,
     pub footer: PackageFooter,
+    /// Optional NIST FIPS 204 ML-DSA-65 post-quantum signature over `footer.archive_sha256`
+    /// under `SOLID_PQ_SIG_CONTEXT` (`PQ-006`).
+    pub pq_signature: Option<Vec<u8>>,
 }
 
 impl PackedBundle {
@@ -157,15 +164,22 @@ impl PackedBundle {
     ///
     /// Fails closed if the bundle is signed (or declares `[signing].public_key`) and
     /// `expected_key` is `None` (self-signed manifest keys are NOT implicitly trusted).
-    /// Call [`Self::verify_with_options`] with `allow_self_signed = true` or
-    /// [`Self::verify_self_signed`] to explicitly opt into self-signed verification.
+    /// Call [`Self::verify_required`] or [`Self::verify_policy`] with `allow_unsigned = false`
+    /// to reject unsigned bundles as well, or [`Self::verify_self_signed`] to explicitly opt into
+    /// self-signed verification.
     pub fn verify(&self, expected_key: Option<&VerifyingKey>) -> Result<()> {
-        self.verify_with_options(expected_key, false)
+        self.verify_policy(expected_key, false, expected_key.is_none())
+    }
+
+    /// Strict fail-closed verification requiring a valid strict Ed25519 signature from
+    /// `expected_key` (rejects unsigned bundles as well, `SOLID-017` / `PQ-006`).
+    pub fn verify_required(&self, expected_key: &VerifyingKey) -> Result<()> {
+        self.verify_policy(Some(expected_key), false, false)
     }
 
     /// Explicitly verifies a self-signed bundle using its embedded `[signing].public_key`.
     pub fn verify_self_signed(&self) -> Result<()> {
-        self.verify_with_options(None, true)
+        self.verify_policy(None, true, true)
     }
 
     /// Verifies the bundle's Ed25519 signature with explicit self-signed policy control.
@@ -174,9 +188,26 @@ impl PackedBundle {
         expected_key: Option<&VerifyingKey>,
         allow_self_signed: bool,
     ) -> Result<()> {
+        self.verify_policy(expected_key, allow_self_signed, expected_key.is_none())
+    }
+
+    /// Full fail-closed signature verification policy (`SOLID-017` / `PQ-006`).
+    ///
+    /// When `allow_unsigned` is `false`, unsigned bundles are rejected even if `expected_key` is `None`.
+    pub fn verify_policy(
+        &self,
+        expected_key: Option<&VerifyingKey>,
+        allow_self_signed: bool,
+        allow_unsigned: bool,
+    ) -> Result<()> {
+        let unknown_flags = self.footer.sig_flags & !(SIG_FLAG_ED25519 | SIG_FLAG_MLDSA65);
+        if unknown_flags != 0 {
+            bail!("unsupported bundle signature flags {}", self.footer.sig_flags);
+        }
+        let has_ed25519 = (self.footer.sig_flags & SIG_FLAG_ED25519) != 0;
         let manifest_key = self.manifest.verifying_key()?;
         if let Some(vk) = expected_key {
-            if self.footer.sig_flags != 1 {
+            if !has_ed25519 {
                 bail!("bundle requires Ed25519 signature verification but archive is unsigned");
             }
             if let Some(ref mk) = manifest_key {
@@ -191,16 +222,13 @@ impl PackedBundle {
         }
 
         // No pinned expected_key was provided.
-        if self.footer.sig_flags != 0 || manifest_key.is_some() {
-            if self.footer.sig_flags != 0 && self.footer.sig_flags != 1 {
-                bail!("unsupported bundle signature flags {}", self.footer.sig_flags);
-            }
+        if has_ed25519 || manifest_key.is_some() {
             if !allow_self_signed {
                 bail!(
                     "signed bundle requires a pinned trusted verifying key (self-signed manifest key is not implicitly trusted)"
                 );
             }
-            if self.footer.sig_flags != 1 {
+            if !has_ed25519 {
                 bail!("bundle declares [signing].public_key but archive is unsigned");
             }
             let Some(mk) = manifest_key else {
@@ -212,7 +240,37 @@ impl PackedBundle {
                 .context("self-signed Ed25519 signature verification failed for packaged executable");
         }
 
+        if !allow_unsigned {
+            bail!("unsigned bundle rejected by strict signature verification policy (allow_unsigned = false)");
+        }
+
         Ok(())
+    }
+
+    /// Verifies the bundle's NIST FIPS 204 ML-DSA-65 post-quantum signature over
+    /// `footer.archive_sha256` against a pinned trusted `expected_pk` (`PQ-006`).
+    pub fn verify_mldsa65(&self, expected_pk: &[u8]) -> Result<()> {
+        if (self.footer.sig_flags & SIG_FLAG_MLDSA65) == 0 {
+            bail!("bundle requires ML-DSA-65 signature verification but has no PQ signature");
+        }
+        let Some(ref pq_sig) = self.pq_signature else {
+            bail!("bundle sig_flags declares ML-DSA-65 signature but PQ trailer is missing");
+        };
+        if let Some(manifest_pq_pk) = self.manifest.pq_verifying_key_bytes()? {
+            if manifest_pq_pk.as_slice() != expected_pk {
+                bail!("bundle manifest [signing].pq_public_key does not match trusted ML-DSA-65 key");
+            }
+        }
+        crate::manifest::verify_mldsa65(expected_pk, &self.footer.archive_sha256, pq_sig)
+    }
+
+    /// Explicitly verifies a self-signed ML-DSA-65 bundle signature against its embedded
+    /// `[signing].pq_public_key` (`PQ-006`).
+    pub fn verify_mldsa65_self_signed(&self) -> Result<()> {
+        let Some(pk) = self.manifest.pq_verifying_key_bytes()? else {
+            bail!("bundle has no [signing].pq_public_key for self-signed ML-DSA-65 verification");
+        };
+        self.verify_mldsa65(&pk)
     }
 }
 
@@ -224,15 +282,34 @@ pub fn package_bundle(
     output_path: impl AsRef<Path>,
     signing_key: Option<&SigningKey>,
 ) -> Result<PackageFooter> {
+    package_bundle_with_pq(manifest_path, output_path, signing_key, None)
+}
+
+/// Same as [`package_bundle`], with optional NIST FIPS 204 ML-DSA-65 post-quantum signing
+/// (supports pure Ed25519, pure ML-DSA-65, or hybrid Ed25519 + ML-DSA-65 bundles, `PQ-006`).
+pub fn package_bundle_with_pq(
+    manifest_path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    signing_key: Option<&SigningKey>,
+    pq_signing_seed: Option<&[u8; 32]>,
+) -> Result<PackageFooter> {
     let (archive_bytes, archive_sha256) =
-        build_archive_from_manifest(manifest_path.as_ref(), signing_key)?;
+        build_archive_from_manifest_with_pq(manifest_path.as_ref(), signing_key, pq_signing_seed)?;
     let archive_len = archive_bytes.len() as u64;
 
-    let (sig_flags, signature) = if let Some(sk) = signing_key {
+    let (mut sig_flags, signature) = if let Some(sk) = signing_key {
         let sig = sk.sign(&archive_sha256);
-        (1u32, sig.to_bytes())
+        (SIG_FLAG_ED25519, sig.to_bytes())
     } else {
         (0u32, [0u8; 64])
+    };
+
+    let pq_trailer = if let Some(seed) = pq_signing_seed {
+        let pq_sig = crate::manifest::sign_mldsa65(seed, &archive_sha256)?;
+        sig_flags |= SIG_FLAG_MLDSA65;
+        Some(encode_pq_trailer(&pq_sig))
+    } else {
+        None
     };
 
     let footer = PackageFooter {
@@ -254,9 +331,34 @@ pub fn package_bundle(
     let mut out = File::create(output_path)
         .with_context(|| format!("failed to create output '{}'", output_path.display()))?;
     out.write_all(&archive_bytes)?;
+    if let Some(trailer) = pq_trailer {
+        out.write_all(&trailer)?;
+    }
     out.write_all(&footer.to_bytes())?;
     out.flush()?;
     Ok(footer)
+}
+
+fn encode_pq_trailer(pq_sig: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(8 + 4 + pq_sig.len());
+    buf.extend_from_slice(PQ_TRAILER_MAGIC);
+    buf.extend_from_slice(&(pq_sig.len() as u32).to_le_bytes());
+    buf.extend_from_slice(pq_sig);
+    buf
+}
+
+fn decode_pq_trailer(slice: &[u8]) -> Result<Vec<u8>> {
+    if slice.len() < 12 || &slice[0..8] != PQ_TRAILER_MAGIC {
+        bail!("corrupt ML-DSA-65 bundle signature trailer magic");
+    }
+    let sig_len = u32::from_le_bytes(slice[8..12].try_into().unwrap()) as usize;
+    if sig_len > MAX_PQ_SIG_BYTES || 12 + sig_len != slice.len() {
+        bail!(
+            "corrupt ML-DSA-65 bundle signature trailer length (declared {sig_len}, available {})",
+            slice.len().saturating_sub(12)
+        );
+    }
+    Ok(slice[12..].to_vec())
 }
 
 /// Packages a `SolidManifest`, in-memory `.solid` modules, and pre-built in-memory VFS mounts
@@ -506,6 +608,7 @@ pub fn bundle_solids(
 
     let signing = signing_key.map(|sk| crate::manifest::SigningSection {
         public_key: Some(crate::manifest::format_ed25519_public_key(&sk.verifying_key())),
+        pq_public_key: None,
     });
 
     let manifest = SolidManifest {
@@ -586,12 +689,21 @@ pub fn load_solid_bundle_bytes(bytes: &[u8]) -> Result<Option<PackedBundle>> {
     }
     let start = usize::try_from(footer.archive_offset)
         .map_err(|_| anyhow::anyhow!("Solid bundle archive offset exceeds usize::MAX"))?;
+    let footer_start = bytes.len() - FOOTER_SIZE;
     let end = start
         .checked_add(archive_len)
         .ok_or_else(|| anyhow::anyhow!("corrupt Solid bundle footer: offset overflow"))?;
-    if start != 0 || end != bytes.len() - FOOTER_SIZE {
+    if start != 0 || end > footer_start {
         bail!("corrupt Solid bundle footer: archive bounds are not contiguous with footer");
     }
+    let pq_signature = if (footer.sig_flags & SIG_FLAG_MLDSA65) != 0 {
+        Some(decode_pq_trailer(&bytes[end..footer_start])?)
+    } else {
+        if end != footer_start {
+            bail!("corrupt Solid bundle footer: archive bounds are not contiguous with footer");
+        }
+        None
+    };
     let archive_bytes = &bytes[start..end];
     let actual_sha: [u8; 32] = Sha256::digest(archive_bytes).into();
     if actual_sha != footer.archive_sha256 {
@@ -606,6 +718,7 @@ pub fn load_solid_bundle_bytes(bytes: &[u8]) -> Result<Option<PackedBundle>> {
         mounts,
         runtimes,
         footer,
+        pq_signature,
     }))
 }
 
@@ -614,28 +727,54 @@ fn ensure_manifest_signing_key(
     manifest: &mut SolidManifest,
     signing_key: Option<&SigningKey>,
 ) -> Result<String> {
-    let Some(sk) = signing_key else {
-        return Ok(manifest_raw.to_string());
-    };
-    let derived_vk = sk.verifying_key();
-    if let Some(existing_vk) = manifest.verifying_key()? {
-        if existing_vk.to_bytes() != derived_vk.to_bytes() {
-            bail!(
-                "manifest [signing].public_key does not match the provided --sign-key (expected {})",
-                crate::manifest::format_ed25519_public_key(&derived_vk)
-            );
-        }
-        return Ok(manifest_raw.to_string());
-    }
-    manifest.signing = Some(crate::manifest::SigningSection {
-        public_key: Some(crate::manifest::format_ed25519_public_key(&derived_vk)),
-    });
-    Ok(toml::to_string_pretty(manifest)?)
+    ensure_manifest_signing_keys(manifest_raw, manifest, signing_key, None)
 }
 
-fn build_archive_from_manifest(
+fn ensure_manifest_signing_keys(
+    manifest_raw: &str,
+    manifest: &mut SolidManifest,
+    signing_key: Option<&SigningKey>,
+    pq_signing_seed: Option<&[u8; 32]>,
+) -> Result<String> {
+    let mut modified = false;
+    if let Some(sk) = signing_key {
+        let derived_vk = sk.verifying_key();
+        if let Some(existing_vk) = manifest.verifying_key()? {
+            if existing_vk.to_bytes() != derived_vk.to_bytes() {
+                bail!(
+                    "manifest [signing].public_key does not match the provided --sign-key (expected {})",
+                    crate::manifest::format_ed25519_public_key(&derived_vk)
+                );
+            }
+        } else {
+            let entry = manifest.signing.get_or_insert_with(Default::default);
+            entry.public_key = Some(crate::manifest::format_ed25519_public_key(&derived_vk));
+            modified = true;
+        }
+    }
+    if let Some(seed) = pq_signing_seed {
+        let derived_pq_pk = crate::manifest::derive_mldsa65_public_key(seed);
+        if let Some(existing_pq_pk) = manifest.pq_verifying_key_bytes()? {
+            if existing_pq_pk != derived_pq_pk {
+                bail!("manifest [signing].pq_public_key does not match the provided ML-DSA-65 signing seed");
+            }
+        } else {
+            let entry = manifest.signing.get_or_insert_with(Default::default);
+            entry.pq_public_key = Some(crate::manifest::format_mldsa65_public_key(&derived_pq_pk));
+            modified = true;
+        }
+    }
+    if modified {
+        Ok(toml::to_string_pretty(manifest)?)
+    } else {
+        Ok(manifest_raw.to_string())
+    }
+}
+
+fn build_archive_from_manifest_with_pq(
     manifest_path: &Path,
     signing_key: Option<&SigningKey>,
+    pq_signing_seed: Option<&[u8; 32]>,
 ) -> Result<(Vec<u8>, [u8; 32])> {
     let base_dir = manifest_path
         .parent()
@@ -645,7 +784,8 @@ fn build_archive_from_manifest(
     let initial_raw = fs::read_to_string(manifest_path)
         .with_context(|| format!("failed to read {}", manifest_path.display()))?;
     let mut manifest = SolidManifest::from_toml_str(&initial_raw)?;
-    let manifest_raw = ensure_manifest_signing_key(&initial_raw, &mut manifest, signing_key)?;
+    let manifest_raw =
+        ensure_manifest_signing_keys(&initial_raw, &mut manifest, signing_key, pq_signing_seed)?;
 
     // Collect entry module + embed.modules.
     let mut modules = BTreeMap::<String, Vec<u8>>::new();
@@ -712,8 +852,19 @@ pub fn package_executable(
     output_path: impl AsRef<Path>,
     signing_key: Option<&SigningKey>,
 ) -> Result<PackageFooter> {
+    package_executable_with_pq(manifest_path, stub_path, output_path, signing_key, None)
+}
+
+/// Same as [`package_executable`], with optional NIST FIPS 204 ML-DSA-65 post-quantum signing (`PQ-006`).
+pub fn package_executable_with_pq(
+    manifest_path: impl AsRef<Path>,
+    stub_path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    signing_key: Option<&SigningKey>,
+    pq_signing_seed: Option<&[u8; 32]>,
+) -> Result<PackageFooter> {
     let (archive_bytes, archive_sha256) =
-        build_archive_from_manifest(manifest_path.as_ref(), signing_key)?;
+        build_archive_from_manifest_with_pq(manifest_path.as_ref(), signing_key, pq_signing_seed)?;
 
     // Read stub binary (stripping any existing trailer if stub was itself packaged).
     let raw_stub = fs::read(stub_path.as_ref())
@@ -724,11 +875,19 @@ pub fn package_executable(
     let archive_offset = stub_bytes.len() as u64;
     let archive_len = archive_bytes.len() as u64;
 
-    let (sig_flags, signature) = if let Some(sk) = signing_key {
+    let (mut sig_flags, signature) = if let Some(sk) = signing_key {
         let sig = sk.sign(&archive_sha256);
-        (1u32, sig.to_bytes())
+        (SIG_FLAG_ED25519, sig.to_bytes())
     } else {
         (0u32, [0u8; 64])
+    };
+
+    let pq_trailer = if let Some(seed) = pq_signing_seed {
+        let pq_sig = crate::manifest::sign_mldsa65(seed, &archive_sha256)?;
+        sig_flags |= SIG_FLAG_MLDSA65;
+        Some(encode_pq_trailer(&pq_sig))
+    } else {
+        None
     };
 
     let footer = PackageFooter {
@@ -751,6 +910,9 @@ pub fn package_executable(
         .with_context(|| format!("failed to create output '{}'", output_path.display()))?;
     out.write_all(stub_bytes)?;
     out.write_all(&archive_bytes)?;
+    if let Some(trailer) = pq_trailer {
+        out.write_all(&trailer)?;
+    }
     out.write_all(&footer.to_bytes())?;
     out.flush()?;
     drop(out);
@@ -812,13 +974,29 @@ pub fn load_embedded_bundle(exe_path: impl AsRef<Path>) -> Result<Option<PackedB
         .archive_offset
         .checked_add(footer.archive_len)
         .ok_or_else(|| anyhow::anyhow!("corrupt Solid package footer: offset overflow"))?;
-    if archive_end != footer_offset {
+    if archive_end > footer_offset {
         bail!("corrupt Solid package footer: archive bounds are not contiguous with footer");
     }
 
     file.seek(SeekFrom::Start(footer.archive_offset))?;
     let mut archive_bytes = vec![0u8; archive_len];
     file.read_exact(&mut archive_bytes)?;
+
+    let pq_signature = if (footer.sig_flags & SIG_FLAG_MLDSA65) != 0 {
+        let trailer_len = usize::try_from(footer_offset - archive_end)
+            .map_err(|_| anyhow::anyhow!("PQ trailer length overflow"))?;
+        if trailer_len > 12 + MAX_PQ_SIG_BYTES {
+            bail!("ML-DSA-65 bundle trailer exceeds maximum size");
+        }
+        let mut trailer = vec![0u8; trailer_len];
+        file.read_exact(&mut trailer)?;
+        Some(decode_pq_trailer(&trailer)?)
+    } else {
+        if archive_end != footer_offset {
+            bail!("corrupt Solid package footer: archive bounds are not contiguous with footer");
+        }
+        None
+    };
 
     let actual_sha: [u8; 32] = Sha256::digest(&archive_bytes).into();
     if actual_sha != footer.archive_sha256 {
@@ -835,6 +1013,7 @@ pub fn load_embedded_bundle(exe_path: impl AsRef<Path>) -> Result<Option<PackedB
         mounts,
         runtimes,
         footer,
+        pq_signature,
     }))
 }
 
@@ -1334,11 +1513,20 @@ mod tests {
                 sig_flags: 0,
                 signature: [0u8; 64],
             },
+            pq_signature: None,
         };
         assert!(
             bundle.entry_artifact().is_err(),
             "tampered deduplicated runtime stub must be rejected"
         );
+
+        // Unsigned bundle MUST be rejected when allow_unsigned == false (`SOLID-017`).
+        assert!(
+            bundle.verify_policy(None, false, false).is_err(),
+            "unsigned bundle must be rejected when allow_unsigned == false"
+        );
+        // Unsigned bundle permitted only when allow_unsigned == true.
+        bundle.verify_policy(None, false, true).unwrap();
 
         // Footer whose archive_offset + archive_len overlaps the footer itself must be rejected!
         let mut fake = vec![0u8; 32 + FOOTER_SIZE];
@@ -1352,5 +1540,56 @@ mod tests {
         };
         fake[32..].copy_from_slice(&bad_footer.to_bytes());
         assert!(load_solid_bundle_bytes(&fake).is_err());
+    }
+
+    #[test]
+    fn pq_006_bundle_hybrid_ed25519_and_mldsa65_signing_and_verification() {
+        let tmp = std::env::temp_dir().join(format!("solid-pkg-pq-bundle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let art = SolidArtifact::build_from_bytes(
+            b"(module (func (export \"run\") (nop)))",
+            "entry",
+            None,
+            None,
+        )
+        .unwrap();
+        fs::write(tmp.join("entry.solid"), art.to_bytes().unwrap()).unwrap();
+        let manifest_path = tmp.join("solid.toml");
+        fs::write(
+            &manifest_path,
+            "[app]\nname = \"pq-hybrid\"\nentry = \"entry.solid\"\n",
+        )
+        .unwrap();
+
+        let ed_sk = SigningKey::from_bytes(&[17u8; 32]);
+        let pq_seed = [88u8; 32];
+        let pq_pk = crate::manifest::derive_mldsa65_public_key(&pq_seed);
+        let wrong_pq_pk = crate::manifest::derive_mldsa65_public_key(&[99u8; 32]);
+
+        let out_path = tmp.join("pq-hybrid.solid");
+        let footer = package_bundle_with_pq(&manifest_path, &out_path, Some(&ed_sk), Some(&pq_seed))
+            .unwrap();
+        assert_eq!(footer.sig_flags, SIG_FLAG_ED25519 | SIG_FLAG_MLDSA65);
+
+        let bytes = fs::read(&out_path).unwrap();
+        let loaded = load_solid_bundle_bytes(&bytes).unwrap().unwrap();
+        assert!(loaded.pq_signature.is_some());
+        loaded.verify_required(&ed_sk.verifying_key()).unwrap();
+        loaded.verify_mldsa65(&pq_pk).unwrap();
+        loaded.verify_mldsa65_self_signed().unwrap();
+
+        // Wrong ML-DSA-65 public key MUST fail!
+        assert!(loaded.verify_mldsa65(&wrong_pq_pk).is_err());
+
+        // Flip 1 bit in ML-DSA-65 signature trailer -> verify_mldsa65 MUST fail!
+        let mut tampered = bytes.clone();
+        let sig_byte_pos = tampered.len() - FOOTER_SIZE - 5;
+        tampered[sig_byte_pos] ^= 0x01;
+        let loaded_tampered = load_solid_bundle_bytes(&tampered).unwrap().unwrap();
+        assert!(loaded_tampered.verify_mldsa65(&pq_pk).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

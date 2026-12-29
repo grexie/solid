@@ -1,0 +1,30 @@
+# syntax=docker/dockerfile:1.7
+# Cross-platform Linux builder for `solid` standalone runtime stub binaries.
+# Produces `/solid` ELF binary for `--platform linux/arm64` or `--platform linux/amd64`.
+
+FROM rust:1-bookworm AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      pkg-config libssl-dev cmake clang \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+COPY Cargo.toml Cargo.lock /build/
+COPY wit /build/wit
+COPY crates /build/crates
+RUN mkdir -p /build/tests/integration/src \
+    && printf '[package]\nname="solid-integration-tests"\nversion="0.1.0"\nedition="2021"\n' > /build/tests/integration/Cargo.toml \
+    && touch /build/tests/integration/src/lib.rs
+
+ARG TARGETARCH
+RUN --mount=type=cache,id=cargo-reg,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=solid-cli-target-${TARGETARCH},target=/build/target \
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=2 \
+    CARGO_PROFILE_RELEASE_LTO=false \
+    CARGO_PROFILE_RELEASE_DEBUG=0 \
+    cargo build --release -p solid-cli --bin solid \
+    && strip /build/target/release/solid || true \
+    && cp /build/target/release/solid /solid
+
+FROM scratch AS export
+COPY --from=builder /solid /solid

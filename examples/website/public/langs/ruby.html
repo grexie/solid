@@ -4,9 +4,19 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Ruby (`solid build --ruby`) · Solid</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Solid Runtime">
+  <meta property="og:title" content="Ruby (`solid build --ruby`) · Solid">
+  <meta property="og:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://solid.grexie.com/og-image.png?v=20261224d">
   <link rel="alternate" type="text/markdown" href="/langs/ruby.md?raw=1">
-  <link rel="stylesheet" href="/styles.css">
-  <link rel="stylesheet" href="/reader.css">
+  <link rel="stylesheet" href="/styles.css?v=20261224c">
+  <link rel="stylesheet" href="/reader.css?v=20261224d">
   <script defer src="/lang-runner.js"></script>
 </head>
 <body class="reader">
@@ -14,7 +24,7 @@
   <header class="nav">
     <div class="nav-inner">
       <a class="brand" href="/">
-        <span class="brand-mark">S</span>
+        <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24">
         <span>Solid</span>
       </a>
       <a class="catalog" href="/langs/">Language Compilers</a>
@@ -48,7 +58,7 @@
     <div class="measure layout">
       <aside>
         <details open><summary>On this page</summary><nav aria-label="Contents"><a href="#overview">Overview</a><a href="#packaging-standard-bundler-gemfile-gemspec">Packaging Standard (Bundler Gemfile + *.gemspec)</a><a href="#type-mapping">Type Mapping</a><a href="#cli-usage">CLI Usage</a><a href="#runnable-examples">Runnable Examples</a><a href="#differences-from-official-ruby-cruby-yarv">Differences from Official Ruby (CRuby / YARV)</a></nav></details>
-        <div class="aside-links"><a class="back" href="/langs/">← All 11 Languages</a><a class="back" href="/">← Solid Runtime Home</a></div>
+        <div class="aside-links"><a class="back" href="/langs/">← All 22 Languages</a><a class="back" href="/runtime/">← Solid Runtime Home</a></div>
       </aside>
       <article id="article">
         <dl class="metadata"><dt>CLI Flag</dt><dd><code>--ruby</code></dd><dt>Packaging Standard</dt><dd>Bundler (<code>Gemfile</code> with local <code>path:</code> gems, <code>*.gemspec</code>, <code>lib/**/*.rb</code>, <code>bin/*</code> / <code>main.rb</code>)</dd><dt>Solid Manifest Integration</dt><dd>Sibling <code>solid.toml</code> in gem/app root</dd><dt>Compiler Backend</dt><dd>Pure-Rust Solid frontend -&gt; Canonical <code>IrProgram</code> -&gt; Compact WASI P2 (Zero CRuby / mruby VM)</dd><dt>Browser Wasm Compiler</dt><dd><code>/compilers/solid-ruby.wasm</code> (lazy-loaded on demand — ~900 KiB uncompressed, zero TypeScript/C++ weight!)</dd></dl>

@@ -1,0 +1,31 @@
+[package]
+name = "solid-pkg-plugin"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[[bin]]
+name = "solid-pkg-plugin"
+path = "src/main.rs"
+
+[features]
+default = []
+platform-darwin-arm64 = ["solid-native-asm/arch-arm64"]
+platform-darwin-amd64 = ["solid-native-asm/arch-x86"]
+platform-linux-arm64 = ["solid-native-asm/arch-arm64"]
+platform-linux-amd64 = ["solid-native-asm/arch-x86"]
+platform-windows-amd64 = ["solid-native-asm/arch-x86"]
+platform-windows-arm64 = ["solid-native-asm/arch-arm64"]
+
+[dependencies]
+solid-native-asm = { path = "../solid-native-asm", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

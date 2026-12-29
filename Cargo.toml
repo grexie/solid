@@ -3,9 +3,13 @@ resolver = "2"
 members = [
     "crates/solid-core",
     "crates/solid-pkg",
+    "crates/solid-native-abi",
+    "crates/solid-native-host",
+    "crates/solid-native-asm",
     "crates/solid-compiler",
     "crates/solid-crypto",
     "crates/solid-db",
+    "crates/solid-gpu",
     "crates/solid-onnx",
     "crates/solid-ui",
     "crates/solid-cli",
@@ -77,21 +81,30 @@ sha2 = "0.10"
 sha3 = "0.10"
 blake3 = "1.8"
 ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
+ml-dsa = "0.1.3"
 k256 = { version = "0.13", features = ["ecdsa"] }
 hex = "0.4"
 base64 = "0.22"
+flate2 = "1.1"
+tar = "0.4"
 
 # CLI
 clap = { version = "4.5", features = ["derive"] }
 
-# ONNX (optional)
+# ONNX & Native Plugins / GPU (optional)
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
+libloading = "0.9"
+wgpu = "31.0.1"
 
 # Internal workspace crates
 solid-core = { path = "crates/solid-core" }
 solid-pkg = { path = "crates/solid-pkg" }
+solid-native-abi = { path = "crates/solid-native-abi" }
+solid-native-host = { path = "crates/solid-native-host" }
+solid-native-asm = { path = "crates/solid-native-asm" }
 solid-compiler = { path = "crates/solid-compiler" }
 solid-crypto = { path = "crates/solid-crypto" }
-solid-db = { path = "crates/solid-db" }
-solid-onnx = { path = "crates/solid-onnx" }
-solid-ui = { path = "crates/solid-ui" }
+solid-db = { path = "crates/solid-db", default-features = false }
+solid-gpu = { path = "crates/solid-gpu", default-features = false }
+solid-onnx = { path = "crates/solid-onnx", default-features = false }
+solid-ui = { path = "crates/solid-ui", default-features = false, features = ["wasmtime-host", "native-os"] }

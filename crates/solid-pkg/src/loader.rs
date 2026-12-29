@@ -12,6 +12,7 @@ use crate::envelope::SolidArtifact;
 use crate::manifest::SolidManifest;
 use crate::packer::{
     is_solid_bundle, load_solid_bundle_bytes, resolve_confined_path, PackedBundle,
+    SIG_FLAG_ED25519, SIG_FLAG_MLDSA65,
 };
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::VerifyingKey;
@@ -88,9 +89,13 @@ pub struct ExecuteSolidOptions {
     pub capture_stdio: bool,
     /// Optional pinned trusted Ed25519 key used to verify signed `.solid` bundles/artifacts.
     pub trusted_verifying_key: Option<VerifyingKey>,
+    /// Optional pinned trusted NIST FIPS 204 ML-DSA-65 verifying key bytes (`PQ-006`).
+    pub trusted_pq_verifying_key: Option<Vec<u8>>,
     /// Explicitly allow verifying a signed bundle against its own self-declared `[signing].public_key`.
     /// Defaults to `false` (fail-closed unless `trusted_verifying_key` is pinned or bundle is unsigned).
     pub allow_self_signed: bool,
+    /// When `true`, unsigned `.solid` bundles/artifacts are rejected fail-closed (`SOLID-017`).
+    pub require_signature: bool,
 }
 
 impl Default for ExecuteSolidOptions {
@@ -107,7 +112,9 @@ impl Default for ExecuteSolidOptions {
             max_memory_bytes: None,
             capture_stdio: false,
             trusted_verifying_key: None,
+            trusted_pq_verifying_key: None,
             allow_self_signed: false,
+            require_signature: false,
         }
     }
 }
@@ -233,7 +240,13 @@ impl LoadedSolid {
     /// Verifies the Ed25519 signature against a pinned trusted `verifying_key`.
     /// Fails closed on signed bundles/artifacts when `verifying_key` is `None`.
     pub fn verify(&self, verifying_key: Option<&VerifyingKey>) -> Result<()> {
-        self.verify_with_options(verifying_key, false)
+        self.verify_policy(verifying_key, false, verifying_key.is_none())
+    }
+
+    /// Strict fail-closed verification requiring a valid strict Ed25519 signature from
+    /// `verifying_key` (rejects unsigned bundles/artifacts, `SOLID-017` / `PQ-006`).
+    pub fn verify_required(&self, verifying_key: &VerifyingKey) -> Result<()> {
+        self.verify_policy(Some(verifying_key), false, false)
     }
 
     /// Verifies the Ed25519 signature with explicit self-signed policy control.
@@ -242,20 +255,49 @@ impl LoadedSolid {
         verifying_key: Option<&VerifyingKey>,
         allow_self_signed: bool,
     ) -> Result<()> {
+        self.verify_policy(verifying_key, allow_self_signed, verifying_key.is_none())
+    }
+
+    /// Full fail-closed Ed25519 verification policy (`SOLID-017` / `PQ-006`).
+    pub fn verify_policy(
+        &self,
+        verifying_key: Option<&VerifyingKey>,
+        allow_self_signed: bool,
+        allow_unsigned: bool,
+    ) -> Result<()> {
         match self {
             Self::Single(art) => {
                 if let Some(vk) = verifying_key {
                     art.verify_signature(vk)
-                } else if art.signature.is_some() && !allow_self_signed {
+                } else if art.signature.is_some() {
+                    if !allow_self_signed {
+                        bail!(
+                            "signed .solid artifact '{}' requires a pinned trusted verifying key",
+                            art.metadata.name
+                        )
+                    } else {
+                        Ok(())
+                    }
+                } else if !allow_unsigned {
                     bail!(
-                        "signed .solid artifact '{}' requires a pinned trusted verifying key",
+                        "unsigned .solid artifact '{}' rejected by strict verification policy (allow_unsigned = false)",
                         art.metadata.name
                     )
                 } else {
                     Ok(())
                 }
             }
-            Self::Bundle(bundle) => bundle.verify_with_options(verifying_key, allow_self_signed),
+            Self::Bundle(bundle) => {
+                bundle.verify_policy(verifying_key, allow_self_signed, allow_unsigned)
+            }
+        }
+    }
+
+    /// Verifies the NIST FIPS 204 ML-DSA-65 post-quantum signature against `pq_public_key` (`PQ-006`).
+    pub fn verify_mldsa65(&self, pq_public_key: &[u8]) -> Result<()> {
+        match self {
+            Self::Single(art) => art.verify_mldsa65_signature(pq_public_key),
+            Self::Bundle(bundle) => bundle.verify_mldsa65(pq_public_key),
         }
     }
 
@@ -295,7 +337,7 @@ impl LoadedSolid {
                     modules: vec![art.metadata.name.clone()],
                     manifest_toml: None,
                     vfs_mounts: Vec::new(),
-                    signed: art.signature.is_some(),
+                    signed: art.signature.is_some() || art.metadata.pq_signature.is_some(),
                 })
             }
             Self::Bundle(bundle) => {
@@ -319,7 +361,7 @@ impl LoadedSolid {
                     modules,
                     manifest_toml: Some(bundle.manifest_raw.clone()),
                     vfs_mounts,
-                    signed: bundle.footer.sig_flags == 1,
+                    signed: (bundle.footer.sig_flags & (SIG_FLAG_ED25519 | SIG_FLAG_MLDSA65)) != 0,
                 })
             }
         }
@@ -346,7 +388,19 @@ impl LoadedSolid {
         opts: ExecuteSolidOptions,
         state_init: Option<Arc<dyn Fn(&mut WorkerState) + Send + Sync>>,
     ) -> Result<WorkerHandle> {
-        self.verify_with_options(opts.trusted_verifying_key.as_ref(), opts.allow_self_signed)?;
+        let allow_unsigned = !opts.require_signature
+            && opts.trusted_verifying_key.is_none()
+            && opts.trusted_pq_verifying_key.is_none();
+        if opts.trusted_verifying_key.is_some() || opts.trusted_pq_verifying_key.is_none() {
+            self.verify_policy(
+                opts.trusted_verifying_key.as_ref(),
+                opts.allow_self_signed,
+                allow_unsigned,
+            )?;
+        }
+        if let Some(ref pq_pk) = opts.trusted_pq_verifying_key {
+            self.verify_mldsa65(pq_pk)?;
+        }
 
         // Always spawn on an isolated child supervisor so bundled sub-modules cannot pollute
         // or overwrite the parent supervisor's module registry.
@@ -509,14 +563,46 @@ impl WorkerLoadedRegistry {
 
 /// `HostExtension` wiring `solid:supervisor/loader@0.1.0` so Wasm supervisor components can
 /// load `.solid` files from their own filesystem (VFS or confined host dir), inspect
-/// entrypoints/manifest/VFS, and execute them with attenuated permissions and optional
-/// embedded VFS exposure!
+/// entrypoints/manifest/VFS, and execute them with attenuated permissions, optional
+/// embedded VFS exposure, and fail-closed signature verification (`SOLID-017` / `PQ-006`)!
 #[derive(Clone, Default)]
-pub struct SolidLoaderExtension;
+pub struct SolidLoaderExtension {
+    /// Optional pinned trusted Ed25519 verifying key required on `execute-solid`.
+    pub trusted_verifying_key: Option<VerifyingKey>,
+    /// Optional pinned trusted ML-DSA-65 post-quantum verifying key required on `execute-solid`.
+    pub trusted_pq_verifying_key: Option<Vec<u8>>,
+    /// When `true` (or whenever a trusted key is pinned), unsigned `.solid` artifacts/bundles
+    /// are rejected fail-closed (`SOLID-017`).
+    pub require_signature: bool,
+    /// Explicitly allow self-signed `.solid` verification when no pinned key is configured.
+    pub allow_self_signed: bool,
+}
 
 impl SolidLoaderExtension {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Configures a pinned trusted Ed25519 verifying key and enables `require_signature = true`
+    /// so `execute-solid` enforces fail-closed `verify_required` (`SOLID-017` / `PQ-006`).
+    pub fn with_trusted_key(mut self, verifying_key: VerifyingKey) -> Self {
+        self.trusted_verifying_key = Some(verifying_key);
+        self.require_signature = true;
+        self
+    }
+
+    /// Configures a pinned trusted ML-DSA-65 post-quantum verifying key and enables
+    /// `require_signature = true` (`PQ-006`).
+    pub fn with_trusted_pq_key(mut self, pq_public_key: Vec<u8>) -> Self {
+        self.trusted_pq_verifying_key = Some(pq_public_key);
+        self.require_signature = true;
+        self
+    }
+
+    /// Enforces or relaxes mandatory signature verification on `execute-solid` (`SOLID-017`).
+    pub fn require_signed(mut self, require: bool) -> Self {
+        self.require_signature = require;
+        self
     }
 }
 
@@ -590,9 +676,14 @@ impl HostExtension for SolidLoaderExtension {
         )?;
 
         // execute-solid(solid-id: u64, opts: execute-solid-options) -> result<u64, string>
+        let ext_trusted_vk = self.trusted_verifying_key;
+        let ext_trusted_pq_pk = self.trusted_pq_verifying_key.clone();
+        let ext_require_sig = self.require_signature;
+        let ext_allow_self_signed = self.allow_self_signed;
         inst.func_wrap_async(
             "execute-solid",
             move |mut store, (solid_id, wit_opts): (u64, WitExecuteSolidOptions)| {
+                let ext_trusted_pq_pk = ext_trusted_pq_pk.clone();
                 Box::new(async move {
                     let Some(sup) = store.data().supervisor.clone() else {
                         return Ok((Err("supervisor context unavailable".to_string()),));
@@ -649,8 +740,10 @@ impl HostExtension for SolidLoaderExtension {
                             .max_memory_bytes
                             .map(|b| usize::try_from(b).unwrap_or(usize::MAX)),
                         capture_stdio: false,
-                        trusted_verifying_key: None,
-                        allow_self_signed: false,
+                        trusted_verifying_key: ext_trusted_vk,
+                        trusted_pq_verifying_key: ext_trusted_pq_pk,
+                        allow_self_signed: ext_allow_self_signed,
+                        require_signature: ext_require_sig,
                     };
 
                     // Offload potentially expensive Wasmtime component compilation to spawn_blocking.
@@ -675,5 +768,97 @@ impl HostExtension for SolidLoaderExtension {
         )?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::derive_mldsa65_public_key;
+    use crate::packer::package_bundle_with_pq;
+    use ed25519_dalek::SigningKey;
+    use solid_core::{CapabilityCeiling, MeteringConfig, SolidEngine};
+
+    #[tokio::test]
+    async fn solid_017_and_pq_006_loader_strict_verification_and_mldsa65() {
+        let tmp = std::env::temp_dir().join(format!("solid-loader-pq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let art = SolidArtifact::build_from_bytes(
+            b"(module (func (export \"run\") (nop)))",
+            "entry",
+            None,
+            None,
+        )
+        .unwrap();
+        std::fs::write(tmp.join("entry.solid"), art.to_bytes().unwrap()).unwrap();
+        let manifest_path = tmp.join("solid.toml");
+        std::fs::write(
+            &manifest_path,
+            "[app]\nname = \"loader-test\"\nentry = \"entry.solid\"\n",
+        )
+        .unwrap();
+
+        // 1. Unsigned bundle rejected when require_signature == true or allow_unsigned == false.
+        let unsigned_path = tmp.join("unsigned.solid");
+        package_bundle_with_pq(&manifest_path, &unsigned_path, None, None).unwrap();
+        let unsigned = LoadedSolid::from_path(&unsigned_path).unwrap();
+        assert!(unsigned.verify_policy(None, false, false).is_err());
+
+        let engine = SolidEngine::new(MeteringConfig::default().with_fuel(1_000_000)).unwrap();
+        let sup = Supervisor::new_with_ceiling(engine, CapabilityCeiling::sandboxed());
+        let strict_opts = ExecuteSolidOptions {
+            require_signature: true,
+            ..Default::default()
+        };
+        assert!(
+            unsigned.spawn_on(&sup, strict_opts).is_err(),
+            "unsigned bundle must be rejected when ExecuteSolidOptions.require_signature == true"
+        );
+
+        // 2. Hybrid Ed25519 + ML-DSA-65 signed bundle verified by LoadedSolid & ExecuteSolidOptions.
+        let ed_sk = SigningKey::from_bytes(&[55u8; 32]);
+        let pq_seed = [77u8; 32];
+        let pq_pk = derive_mldsa65_public_key(&pq_seed);
+        let wrong_pq_pk = derive_mldsa65_public_key(&[11u8; 32]);
+
+        let signed_path = tmp.join("hybrid.solid");
+        package_bundle_with_pq(&manifest_path, &signed_path, Some(&ed_sk), Some(&pq_seed))
+            .unwrap();
+        let signed = LoadedSolid::from_path(&signed_path).unwrap();
+        assert!(signed.inspect().unwrap().signed);
+        signed.verify_required(&ed_sk.verifying_key()).unwrap();
+        signed.verify_mldsa65(&pq_pk).unwrap();
+        assert!(signed.verify_mldsa65(&wrong_pq_pk).is_err());
+
+        // Spawn succeeds with matching pinned Ed25519 + ML-DSA-65 keys.
+        let good_opts = ExecuteSolidOptions {
+            trusted_verifying_key: Some(ed_sk.verifying_key()),
+            trusted_pq_verifying_key: Some(pq_pk.clone()),
+            require_signature: true,
+            ..Default::default()
+        };
+        let rep = signed.run_on(&sup, good_opts).await.unwrap();
+        assert_eq!(rep.outcome, solid_core::WorkerOutcome::Completed);
+
+        // Spawn fails closed with wrong PQ key!
+        let bad_pq_opts = ExecuteSolidOptions {
+            trusted_verifying_key: Some(ed_sk.verifying_key()),
+            trusted_pq_verifying_key: Some(wrong_pq_pk),
+            require_signature: true,
+            ..Default::default()
+        };
+        assert!(signed.spawn_on(&sup, bad_pq_opts).is_err());
+
+        // 3. SolidLoaderExtension builders enforce require_signature = true automatically.
+        let ext = SolidLoaderExtension::new()
+            .with_trusted_key(ed_sk.verifying_key())
+            .with_trusted_pq_key(pq_pk);
+        assert!(ext.require_signature);
+        assert!(ext.trusted_verifying_key.is_some());
+        assert!(ext.trusted_pq_verifying_key.is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

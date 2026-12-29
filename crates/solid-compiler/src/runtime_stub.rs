@@ -43,6 +43,17 @@ pub fn language_runtime_stub_bytes(language: Language) -> Vec<u8> {
         Language::CSharp => 9,
         Language::VisualBasic => 10,
         Language::Ruby => 11,
+        Language::Fortran => 13,
+        Language::Haskell => 14,
+        Language::Apl => 15,
+        Language::Cobol => 16,
+        Language::Kotlin => 17,
+        Language::Zig => 18,
+        Language::Erlang => 19,
+        Language::Lua => 20,
+        Language::Pascal => 21,
+        Language::Ada => 22,
+        Language::Prolog => 23,
     };
 
     let mut code = CodeSection::new();
