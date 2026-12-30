@@ -192,22 +192,38 @@ impl ml_dsa::signature::rand_core::TryRng for OsGetrandomRng {
 
 impl ml_dsa::signature::rand_core::TryCryptoRng for OsGetrandomRng {}
 
+#[inline]
+fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+
 /// Derives the encoded NIST FIPS 204 ML-DSA-65 verifying key (1952 bytes) from a 32-byte seed.
+/// Secret key material is zeroized on drop via `ml-dsa/zeroize` + `Zeroizing` (`SOLID-003`).
 pub fn derive_mldsa65_public_key(seed: &[u8; 32]) -> Vec<u8> {
     use ml_dsa::Keypair;
-    let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&(*seed).into());
-    sk.verifying_key().encode().to_vec()
+    let seed_buf = zeroize::Zeroizing::new(*seed);
+    let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&(*seed_buf).into());
+    assert_zeroize_on_drop(&sk);
+    let pk = sk.verifying_key().encode().to_vec();
+    drop(sk);
+    drop(seed_buf);
+    pk
 }
 
 /// Signs `msg` with NIST FIPS 204 ML-DSA-65 hedged signing under `SOLID_PQ_SIG_CONTEXT` (`PQ-006`).
+/// Both `SigningKey` and ~4 KiB `ExpandedSigningKey` are zeroized on drop (`SOLID-003`).
 pub fn sign_mldsa65(seed: &[u8; 32], msg: &[u8]) -> Result<Vec<u8>> {
-    let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&(*seed).into());
+    let seed_buf = zeroize::Zeroizing::new(*seed);
+    let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&(*seed_buf).into());
+    assert_zeroize_on_drop(&sk);
+    let expanded = sk.expanded_key();
+    assert_zeroize_on_drop(expanded);
     let mut rng = OsGetrandomRng;
-    let sig = sk
-        .expanded_key()
+    let sig = expanded
         .sign_randomized(msg, SOLID_PQ_SIG_CONTEXT, &mut rng)
         .map_err(|e| anyhow::anyhow!("ML-DSA-65 signing failed: {e}"))?;
-    Ok(sig.encode().to_vec())
+    let out = sig.encode().to_vec();
+    drop(sk);
+    drop(seed_buf);
+    Ok(out)
 }
 
 /// Verifies a NIST FIPS 204 ML-DSA-65 signature over `msg` under `SOLID_PQ_SIG_CONTEXT` (`PQ-006`).

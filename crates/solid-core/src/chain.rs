@@ -43,6 +43,12 @@ pub const MAX_CHAIN_CORE_MODULES: usize = 64;
 pub const MAX_CHAIN_NESTED_COMPONENTS: usize = 16;
 /// Maximum core/component instances permitted in a chain-mode component (anti-instantiation-bomb).
 pub const MAX_CHAIN_INSTANCES: usize = 64;
+/// Conservative cross-architecture (`x86_64` & `aarch64`) stack bytes budgeted per Wasm
+/// local/parameter slot (8 B slot + 8 B worst-case Cranelift spill/alignment margin, `SOLID-004`).
+const CRANELIFT_BYTES_PER_SLOT: u64 = 16;
+/// Conservative per-frame fixed Cranelift native prologue/epilogue, callee-saved register,
+/// VMContext, and 16-byte stack-alignment overhead (`SOLID-004`).
+const CRANELIFT_FIXED_FRAME_OVERHEAD_BYTES: u64 = 512;
 /// Maximum nesting depth when recursively validating component types.
 const MAX_COMPONENT_TYPE_DEPTH: usize = 64;
 
@@ -229,26 +235,41 @@ impl ChainConfig {
         self
     }
 
-    /// Returns the deterministic call-depth limit clamped so that even if every core instance in
-    /// the component (`max_core_instances_per_component`) mutually recurses with maximum locals
-    /// (`MAX_CHAIN_LOCALS_PER_FUNC`) and parameters (`max_params_per_func`), worst-case native
-    /// stack usage remains strictly below `max_wasm_stack / 2` across both `x86_64` and `aarch64`
-    /// (`SOLID-007`).
+    /// Returns the component-wide deterministic call-depth ceiling clamped so that even if every
+    /// frame uses maximum locals (`MAX_CHAIN_LOCALS_PER_FUNC`) and parameters (`max_params_per_func`),
+    /// worst-case native Cranelift stack usage (16 B/slot + 512 B fixed frame overhead) stays
+    /// strictly below `max_wasm_stack / 4` (4x cross-arch headroom on `x86_64` and `aarch64`, `SOLID-004`).
     pub fn effective_max_call_depth(&self) -> u32 {
         if self.max_call_depth == 0 {
             return 0;
         }
-        let max_instances = self.max_core_instances_per_component.max(1) as u64;
         let slots_per_frame = (MAX_CHAIN_LOCALS_PER_FUNC as u64)
             .saturating_add(self.max_params_per_func as u64)
             .max(1);
-        let worst_bytes_per_depth = max_instances
-            .saturating_mul(slots_per_frame)
-            .saturating_mul(8);
-        let half_stack = (self.max_wasm_stack as u64) / 2;
-        let safe_depth = (half_stack / worst_bytes_per_depth.max(1)).max(1);
+        let worst_bytes_per_frame = slots_per_frame
+            .saturating_mul(CRANELIFT_BYTES_PER_SLOT)
+            .saturating_add(CRANELIFT_FIXED_FRAME_OVERHEAD_BYTES);
+        let quarter_stack = (self.max_wasm_stack as u64) / 4;
+        let safe_depth = (quarter_stack / worst_bytes_per_frame.max(1)).max(1);
         self.max_call_depth
             .min(safe_depth.min(u32::MAX as u64) as u32)
+    }
+
+    /// Returns the per-core-instance call-depth cap for a component instantiating
+    /// `core_instance_count` core instances (`SOLID-004`, `SOLID-007`).
+    ///
+    /// Guarantees two strict component-wide invariants across both `x86_64` and `aarch64`:
+    /// 1. `per_instance_cap * k <= effective_max_call_depth()`, so even worst-case mutual
+    ///    recursion across all `k` core instances can NEVER exceed the component-wide depth cap.
+    /// 2. Worst-case combined Cranelift native stack usage across all `k` instances stays
+    ///    strictly below `max_wasm_stack / 4` (4x headroom against spill/callee-saved frames).
+    pub fn effective_max_call_depth_for_instances(&self, core_instance_count: u32) -> u32 {
+        let total_budget = self.effective_max_call_depth();
+        if total_budget == 0 {
+            return 0;
+        }
+        let k = core_instance_count.max(1);
+        (total_budget / k).max(1)
     }
 }
 
@@ -1689,13 +1710,56 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
 /// Component canonical lift/lower bindings and contract `code_hash`es remain completely intact.
 pub fn instrument_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<Vec<u8>> {
     if Parser::is_component(bytes) {
-        instrument_component(bytes, config)
+        let core_instances = count_component_core_instances(bytes)?;
+        let per_instance_depth = config.effective_max_call_depth_for_instances(core_instances);
+        instrument_component_with_depth(bytes, config, per_instance_depth)
     } else {
-        instrument_core_module(bytes, config)
+        instrument_core_module_with_depth(bytes, config, config.effective_max_call_depth())
     }
 }
 
-fn instrument_component(bytes: &[u8], config: &ChainConfig) -> SolidResult<Vec<u8>> {
+/// Counts total instantiated core instances (`core instance (instantiate ...)`) across a
+/// component and any nested components (`SOLID-004`). Returns at least `1`.
+fn count_component_core_instances(bytes: &[u8]) -> SolidResult<u32> {
+    let mut count: u32 = 0;
+    let mut module_depth: usize = 0;
+    for payload in Parser::new(0).parse_all(bytes) {
+        let payload = payload.map_err(|e| {
+            SolidError::ChainValidation(format!("component instance count error: {e}"))
+        })?;
+        if module_depth > 0 {
+            match payload {
+                Payload::ModuleSection { .. } => module_depth += 1,
+                Payload::End(_) => module_depth -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        match payload {
+            Payload::ModuleSection { .. } => {
+                module_depth += 1;
+            }
+            Payload::InstanceSection(reader) => {
+                for inst in reader {
+                    let inst = inst.map_err(|e| {
+                        SolidError::ChainValidation(format!("core instance scan error: {e}"))
+                    })?;
+                    if matches!(inst, wasmparser::Instance::Instantiate { .. }) {
+                        count = count.saturating_add(1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(count.max(1))
+}
+
+fn instrument_component_with_depth(
+    bytes: &[u8],
+    config: &ChainConfig,
+    per_instance_call_depth: u32,
+) -> SolidResult<Vec<u8>> {
     let mut out = wasm_encoder::Component::new();
     let mut depth: usize = 0;
 
@@ -1719,14 +1783,22 @@ fn instrument_component(bytes: &[u8], config: &ChainConfig) -> SolidResult<Vec<u
             Payload::ModuleSection {
                 unchecked_range, ..
             } => {
-                let core = instrument_core_module(&bytes[unchecked_range], config)?;
+                let core = instrument_core_module_with_depth(
+                    &bytes[unchecked_range],
+                    config,
+                    per_instance_call_depth,
+                )?;
                 out.section(&wasm_encoder::RawSection { id: 1, data: &core });
                 depth += 1;
             }
             Payload::ComponentSection {
                 unchecked_range, ..
             } => {
-                let nested = instrument_component(&bytes[unchecked_range], config)?;
+                let nested = instrument_component_with_depth(
+                    &bytes[unchecked_range],
+                    config,
+                    per_instance_call_depth,
+                )?;
                 out.section(&wasm_encoder::RawSection {
                     id: 4,
                     data: &nested,
@@ -1765,7 +1837,11 @@ fn encode_ref_type(rt: wasmparser::RefType) -> SolidResult<wasm_encoder::RefType
         .map_err(|e| SolidError::ChainValidation(format!("ref_type reencode error: {e}")))
 }
 
-fn instrument_core_module(bytes: &[u8], config: &ChainConfig) -> SolidResult<Vec<u8>> {
+fn instrument_core_module_with_depth(
+    bytes: &[u8],
+    config: &ChainConfig,
+    effective_call_depth: u32,
+) -> SolidResult<Vec<u8>> {
     // Pass 1: collect metadata and determine which synthetic helpers / block types are needed.
     let mut types: Vec<wasmparser::FuncType> = Vec::new();
     let mut imported_func_count: u32 = 0;
@@ -1867,7 +1943,6 @@ fn instrument_core_module(bytes: &[u8], config: &ChainConfig) -> SolidResult<Vec
         return Ok(bytes.to_vec());
     }
 
-    let effective_call_depth = config.effective_max_call_depth();
     let inject_call_depth = effective_call_depth > 0;
     let depth_global_idx = imported_global_count + defined_global_count;
 
@@ -3078,17 +3153,25 @@ mod tests {
     async fn solid_007_deterministic_call_depth_and_no_backtrace_and_param_cap() {
         use crate::{SolidEngine, Supervisor};
 
-        // 0. Verify worst-case multi-instance frame footprint invariant (< max_wasm_stack / 2).
+        // 0. Verify worst-case multi-instance Cranelift frame footprint invariant (< max_wasm_stack / 4, SOLID-004).
         let default_cfg = ChainConfig::default();
-        let worst_case_stack = (default_cfg.max_core_instances_per_component as u64)
-            * (default_cfg.effective_max_call_depth() as u64)
-            * ((MAX_CHAIN_LOCALS_PER_FUNC + default_cfg.max_params_per_func) as u64)
-            * 8;
-        assert!(
-            worst_case_stack < (default_cfg.max_wasm_stack as u64) / 2,
-            "worst-case stack footprint {worst_case_stack} must be strictly < max_wasm_stack/2 ({})",
-            default_cfg.max_wasm_stack / 2
-        );
+        let worst_frame_bytes = ((MAX_CHAIN_LOCALS_PER_FUNC + default_cfg.max_params_per_func) as u64)
+            * CRANELIFT_BYTES_PER_SLOT
+            + CRANELIFT_FIXED_FRAME_OVERHEAD_BYTES;
+        for k in 1..=default_cfg.max_core_instances_per_component {
+            let per_inst = default_cfg.effective_max_call_depth_for_instances(k);
+            assert!(
+                per_inst * k <= default_cfg.effective_max_call_depth(),
+                "component-wide depth cap violated for k={k}: {per_inst} * {k} > {}",
+                default_cfg.effective_max_call_depth()
+            );
+            let worst_case_stack = (k as u64) * (per_inst as u64) * worst_frame_bytes;
+            assert!(
+                worst_case_stack <= (default_cfg.max_wasm_stack as u64) / 4,
+                "worst-case Cranelift stack footprint {worst_case_stack} for k={k} must be <= max_wasm_stack/4 ({})",
+                default_cfg.max_wasm_stack / 4
+            );
+        }
 
         // 1. Rejects > max_params_per_func params and > MAX_CHAIN_LOCALS_PER_FUNC locals.
         let mut many_params = String::from("(module (memory 1 2) (func (export \"p\")");
@@ -3400,5 +3483,113 @@ mod tests {
             consumed >= 10_000,
             "growing 10 pages must consume >= 10,000 fuel, consumed {consumed}"
         );
+    }
+
+    #[tokio::test]
+    async fn solid_004_multi_instance_mutual_recursion_enforces_component_wide_depth_cap() {
+        use crate::{SolidEngine, Supervisor};
+
+        // Two mutually-recursive core instances (via a shared funcref table) with max 256 locals
+        // per function. Total component-wide call depth across both instances MUST stay bounded
+        // by `effective_max_call_depth()` (256 -> 128 per instance) and trap deterministically
+        // with `UnreachableCodeReached` (never native `StackOverflow`) across x86_64 & aarch64.
+        let mut max_locals = String::new();
+        for _ in 0..MAX_CHAIN_LOCALS_PER_FUNC {
+            max_locals.push_str("(local i64) ");
+        }
+        let comp_wat = format!(
+            r#"
+            (component
+              (core module $tbl_mod
+                (table (export "t") 2 2 funcref)
+              )
+              (core module $a
+                (import "env" "t" (table $t 2 2 funcref))
+                (type $sig (func (param i32) (result i32)))
+                (memory 1 2)
+                (func $ping (export "ping") (param $n i32) (result i32)
+                  {max_locals}
+                  local.get $n
+                  i32.const 1
+                  i32.le_s
+                  if
+                    i32.const 1
+                    return
+                  end
+                  local.get $n
+                  i32.const 1
+                  i32.sub
+                  i32.const 1
+                  call_indirect $t (type $sig)
+                  i32.const 1
+                  i32.add)
+              )
+              (core module $b
+                (import "env" "t" (table $t 2 2 funcref))
+                (import "a" "ping" (func $ping (param i32) (result i32)))
+                (type $sig (func (param i32) (result i32)))
+                (memory 1 2)
+                (func $pong (export "pong") (param $n i32) (result i32)
+                  {max_locals}
+                  local.get $n
+                  i32.const 1
+                  i32.le_s
+                  if
+                    i32.const 1
+                    return
+                  end
+                  local.get $n
+                  i32.const 1
+                  i32.sub
+                  call $ping
+                  i32.const 1
+                  i32.add)
+                (elem (table $t) (i32.const 1) func $pong)
+              )
+              (core instance $ti (instantiate $tbl_mod))
+              (core instance $ai (instantiate $a (with "env" (instance $ti))))
+              (core instance $bi (instantiate $b (with "env" (instance $ti)) (with "a" (instance $ai))))
+              (func (export "ping") (param "n" s32) (result s32)
+                (canon lift (core func $ai "ping")))
+            )
+            "#
+        );
+        let comp_bytes = wat::parse_str(&comp_wat).unwrap();
+        let cfg = ChainConfig::default().with_default_fuel(50_000_000);
+        // 3 core instances ($ti, $ai, $bi) -> per-instance cap = 256 / 3 = 85 -> combined max 170 <= 256
+        let per_inst = cfg.effective_max_call_depth_for_instances(3) as i32;
+        assert_eq!(per_inst, 85);
+        assert!(per_inst * 3 <= cfg.effective_max_call_depth() as i32);
+
+        let engine = SolidEngine::new_chain_mode(cfg).unwrap();
+        let compiled = engine.compile_chain_component(&comp_bytes).unwrap();
+        let sup = Supervisor::new_chain(engine.clone()).unwrap();
+        let linker = sup.build_chain_linker().unwrap();
+
+        // Alternating ping->pong depth == 2 * per_inst (170 total frames, 85 in $ai + 85 in $bi) succeeds!
+        {
+            let mut store = sup.build_chain_store(50_000_000, |_| {}).unwrap();
+            let inst = linker.instantiate_async(&mut store, &compiled).await.unwrap();
+            let func = inst.get_typed_func::<(i32,), (i32,)>(&mut store, "ping").unwrap();
+            let (out,) = func.call_async(&mut store, (per_inst * 2,)).await.unwrap();
+            assert_eq!(out, per_inst * 2);
+        }
+
+        // Depth == 2 * per_inst + 1 (171 total frames -> 86th frame in $ai) deterministically traps
+        // with UnreachableCodeReached (NEVER StackOverflow) even with MAX_CHAIN_LOCALS_PER_FUNC locals!
+        {
+            let mut store = sup.build_chain_store(50_000_000, |_| {}).unwrap();
+            let inst = linker.instantiate_async(&mut store, &compiled).await.unwrap();
+            let func = inst.get_typed_func::<(i32,), (i32,)>(&mut store, "ping").unwrap();
+            let err = func
+                .call_async(&mut store, (per_inst * 2 + 1,))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<wasmtime::Trap>().copied(),
+                Some(wasmtime::Trap::UnreachableCodeReached)
+            );
+            assert!(err.downcast_ref::<wasmtime::WasmBacktrace>().is_none());
+        }
     }
 }
