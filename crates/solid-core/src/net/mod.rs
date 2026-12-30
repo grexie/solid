@@ -92,11 +92,15 @@ fn is_blocked_ipv4(v4: Ipv4Addr) -> bool {
         || a >= 240 // 240.0.0.0/4 reserved
 }
 
-fn is_blocked_ipv6(v6: Ipv6Addr) -> bool {
+pub fn is_blocked_ipv6(v6: Ipv6Addr) -> bool {
     if let Some(v4) = v6.to_ipv4_mapped() {
         return is_blocked_ipv4(v4);
     }
     let segs = v6.segments();
+    // SIIT IPv4-translated prefix ::ffff:0:0/96 (RFC 2765 / RFC 6145)
+    if segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return true;
+    }
     // NAT64 well-known prefix 64:ff9b::/96 -> check embedded IPv4
     if segs[0] == 0x0064
         && segs[1] == 0xff9b
@@ -300,12 +304,17 @@ mod tests {
             "fd12:3456::1",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:169.254.169.254",
             "64:ff9b:1::127.0.0.1",
             "2002:7f00:0001::1",
             "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
         ] {
             let ip: IpAddr = blocked.parse().unwrap();
             assert!(is_blocked_ssrf_ip(ip), "expected {blocked} to be blocked");
+            if let IpAddr::V6(v6) = ip {
+                assert!(is_blocked_ipv6(v6), "expected IPv6 {blocked} to be blocked");
+            }
         }
         for public in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111"] {
             let ip: IpAddr = public.parse().unwrap();

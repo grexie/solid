@@ -17,8 +17,8 @@ use crate::packer::{
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::VerifyingKey;
 use solid_core::{
-    consume_host_fuel, ExecutionReport, FsPolicy, HostExtension, MountEntry, MountTable, NetPolicy,
-    OpenFlags, Supervisor, WorkerHandle, WorkerSpec, WorkerState,
+    consume_host_fuel, refund_host_fuel, ExecutionReport, FsPolicy, HostExtension, MountEntry,
+    MountTable, NetPolicy, OpenFlags, Supervisor, WorkerHandle, WorkerSpec, WorkerState,
 };
 use std::collections::HashMap;
 use std::io::Read;
@@ -258,37 +258,76 @@ impl LoadedSolid {
         self.verify_policy(verifying_key, allow_self_signed, verifying_key.is_none())
     }
 
-    /// Full fail-closed Ed25519 verification policy (`SOLID-017` / `PQ-006`).
+    /// Full fail-closed Ed25519 + ML-DSA-65 verification policy (`SOLID-017` / `PQ-006` / `SOLID-014`).
     pub fn verify_policy(
         &self,
         verifying_key: Option<&VerifyingKey>,
         allow_self_signed: bool,
         allow_unsigned: bool,
     ) -> Result<()> {
+        self.verify_policy_with_pq(verifying_key, None, allow_self_signed, allow_unsigned)
+    }
+
+    /// Full fail-closed verification policy inspecting both Ed25519 and ML-DSA-65 keys/signatures (`SOLID-014`).
+    pub fn verify_policy_with_pq(
+        &self,
+        verifying_key: Option<&VerifyingKey>,
+        pq_verifying_key: Option<&[u8]>,
+        allow_self_signed: bool,
+        allow_unsigned: bool,
+    ) -> Result<()> {
         match self {
             Self::Single(art) => {
                 if let Some(vk) = verifying_key {
-                    art.verify_signature(vk)
-                } else if art.signature.is_some() {
-                    if !allow_self_signed {
-                        bail!(
-                            "signed .solid artifact '{}' requires a pinned trusted verifying key",
-                            art.metadata.name
-                        )
-                    } else {
-                        Ok(())
-                    }
-                } else if !allow_unsigned {
-                    bail!(
-                        "unsigned .solid artifact '{}' rejected by strict verification policy (allow_unsigned = false)",
-                        art.metadata.name
-                    )
-                } else {
-                    Ok(())
+                    art.verify_signature(vk)?;
                 }
+                if let Some(pq_pk) = pq_verifying_key {
+                    art.verify_mldsa65_signature(pq_pk)?;
+                }
+                let has_ed = art.signature.is_some();
+                let has_pq = art.metadata.pq_signature.is_some();
+                if verifying_key.is_none() && has_ed {
+                    if pq_verifying_key.is_none() || allow_self_signed {
+                        if !allow_self_signed {
+                            bail!(
+                                "signed .solid artifact '{}' requires a pinned trusted verifying key",
+                                art.metadata.name
+                            );
+                        }
+                        art.verify_payload_hashes()?;
+                    }
+                }
+                if pq_verifying_key.is_none() && has_pq {
+                    if verifying_key.is_none() {
+                        bail!(
+                            "ML-DSA-65 signed .solid artifact '{}' requires a pinned trusted PQ verifying key",
+                            art.metadata.name
+                        );
+                    }
+                }
+                if !has_ed && !has_pq {
+                    if verifying_key.is_some() || pq_verifying_key.is_some() {
+                        bail!(
+                            "unsigned .solid artifact '{}' rejected when trusted verifying key was specified",
+                            art.metadata.name
+                        );
+                    }
+                    if !allow_unsigned {
+                        bail!(
+                            "unsigned .solid artifact '{}' rejected by strict verification policy (allow_unsigned = false)",
+                            art.metadata.name
+                        );
+                    }
+                }
+                Ok(())
             }
             Self::Bundle(bundle) => {
-                bundle.verify_policy(verifying_key, allow_self_signed, allow_unsigned)
+                bundle.verify_policy_with_pq(
+                    verifying_key,
+                    pq_verifying_key,
+                    allow_self_signed,
+                    allow_unsigned,
+                )
             }
         }
     }
@@ -391,16 +430,12 @@ impl LoadedSolid {
         let allow_unsigned = !opts.require_signature
             && opts.trusted_verifying_key.is_none()
             && opts.trusted_pq_verifying_key.is_none();
-        if opts.trusted_verifying_key.is_some() || opts.trusted_pq_verifying_key.is_none() {
-            self.verify_policy(
-                opts.trusted_verifying_key.as_ref(),
-                opts.allow_self_signed,
-                allow_unsigned,
-            )?;
-        }
-        if let Some(ref pq_pk) = opts.trusted_pq_verifying_key {
-            self.verify_mldsa65(pq_pk)?;
-        }
+        self.verify_policy_with_pq(
+            opts.trusted_verifying_key.as_ref(),
+            opts.trusted_pq_verifying_key.as_deref(),
+            opts.allow_self_signed,
+            allow_unsigned,
+        )?;
 
         // Always spawn on an isolated child supervisor so bundled sub-modules cannot pollute
         // or overwrite the parent supervisor's module registry.
@@ -722,9 +757,111 @@ impl HostExtension for SolidLoaderExtension {
                     };
 
                     let net_policy = if wit_opts.allow_network {
+                        if !matches!(store.data().http_hooks.policy, NetPolicy::InheritRaw)
+                            || !sup.ceiling().allow_raw_net
+                        {
+                            return Ok((Err(
+                                "cannot grant allow-network: parent worker does not hold NetPolicy::InheritRaw"
+                                    .to_string(),
+                            ),));
+                        }
                         NetPolicy::InheritRaw
                     } else {
                         NetPolicy::Deny
+                    };
+
+                    // Enforce monotonic budget attenuation and debit child fuel upfront from parent (`SOLID-009`).
+                    let min_opt_u64 = |a: Option<u64>, b: Option<u64>| match (a, b) {
+                        (Some(x), Some(y)) => Some(x.min(y)),
+                        (x, y) => x.or(y),
+                    };
+                    let min_opt_usize = |a: Option<usize>, b: Option<usize>| match (a, b) {
+                        (Some(x), Some(y)) => Some(x.min(y)),
+                        (x, y) => x.or(y),
+                    };
+                    let min_opt_dur = |a: Option<Duration>, b: Option<Duration>| match (a, b) {
+                        (Some(x), Some(y)) => Some(x.min(y)),
+                        (x, y) => x.or(y),
+                    };
+
+                    let child_fuel = if sup.engine().metering().fuel.is_some() {
+                        let parent_rem = store.get_fuel().unwrap_or(0);
+                        let policy_cap =
+                            min_opt_u64(sup.ceiling().max_fuel, sup.engine().metering().fuel);
+                        let eff_fuel = match (wit_opts.fuel, policy_cap) {
+                            (Some(req), Some(cap)) => {
+                                let clamped = req.min(cap);
+                                if clamped > parent_rem {
+                                    return Ok((Err(format!(
+                                        "insufficient parent fuel ({parent_rem}) to grant child {clamped} fuel"
+                                    )),));
+                                }
+                                Some(clamped)
+                            }
+                            (Some(req), None) => {
+                                if req > parent_rem {
+                                    return Ok((Err(format!(
+                                        "insufficient parent fuel ({parent_rem}) to grant child {req} fuel"
+                                    )),));
+                                }
+                                Some(req)
+                            }
+                            (None, Some(cap)) => {
+                                let grant = cap.min(parent_rem / 2);
+                                if grant == 0 {
+                                    return Ok((Err(
+                                        "insufficient parent fuel to execute solid".to_string(),
+                                    ),));
+                                }
+                                Some(grant)
+                            }
+                            (None, None) => None,
+                        };
+                        if let Some(cf) = eff_fuel {
+                            if consume_host_fuel(&mut store, cf).is_err() {
+                                return Ok((Err(
+                                    "insufficient parent fuel to execute solid".to_string(),
+                                ),));
+                            }
+                        }
+                        eff_fuel
+                    } else {
+                        wit_opts.fuel
+                    };
+
+                    let eff_mem = {
+                        let mem_cap = min_opt_usize(
+                            min_opt_usize(
+                                sup.ceiling().max_memory_bytes,
+                                sup.engine().metering().max_memory_bytes,
+                            ),
+                            store.data().limiter.max_memory_bytes,
+                        );
+                        match (
+                            wit_opts
+                                .max_memory_bytes
+                                .map(|b| usize::try_from(b).unwrap_or(usize::MAX)),
+                            mem_cap,
+                        ) {
+                            (Some(req), Some(cap)) => Some(req.min(cap)),
+                            (None, Some(cap)) => Some(cap),
+                            (Some(req), None) => Some(req),
+                            (None, None) => None,
+                        }
+                    };
+
+                    let eff_timeout = if sup.engine().metering().epoch_interval.is_some() {
+                        let parent_rem_timeout = store.data().remaining_timeout(&sup);
+                        let timeout_cap =
+                            min_opt_dur(sup.ceiling().max_timeout, parent_rem_timeout);
+                        match (wit_opts.timeout_ms.map(Duration::from_millis), timeout_cap) {
+                            (Some(req), Some(cap)) => Some(req.min(cap)),
+                            (None, Some(cap)) => Some(cap),
+                            (Some(req), None) => Some(req),
+                            (None, None) => None,
+                        }
+                    } else {
+                        wit_opts.timeout_ms.map(Duration::from_millis)
                     };
 
                     let opts = ExecuteSolidOptions {
@@ -734,11 +871,9 @@ impl HostExtension for SolidLoaderExtension {
                         expose_embedded_vfs,
                         extra_mounts: Vec::new(),
                         expose_child_modules: true,
-                        fuel: wit_opts.fuel,
-                        timeout: wit_opts.timeout_ms.map(Duration::from_millis),
-                        max_memory_bytes: wit_opts
-                            .max_memory_bytes
-                            .map(|b| usize::try_from(b).unwrap_or(usize::MAX)),
+                        fuel: child_fuel,
+                        timeout: eff_timeout,
+                        max_memory_bytes: eff_mem,
                         capture_stdio: false,
                         trusted_verifying_key: ext_trusted_vk,
                         trusted_pq_verifying_key: ext_trusted_pq_pk,
@@ -760,8 +895,18 @@ impl HostExtension for SolidLoaderExtension {
                             let id = sup.register_child_worker(handle);
                             Ok((Ok(id),))
                         }
-                        Ok(Err(e)) => Ok((Err(e.to_string()),)),
-                        Err(e) => Ok((Err(format!("execute-solid compilation task failed: {e}")),)),
+                        Ok(Err(e)) => {
+                            if let Some(cf) = child_fuel {
+                                refund_host_fuel(&mut store, cf);
+                            }
+                            Ok((Err(e.to_string()),))
+                        }
+                        Err(e) => {
+                            if let Some(cf) = child_fuel {
+                                refund_host_fuel(&mut store, cf);
+                            }
+                            Ok((Err(format!("execute-solid compilation task failed: {e}")),))
+                        }
                     }
                 })
             },
@@ -858,6 +1003,205 @@ mod tests {
         assert!(ext.require_signature);
         assert!(ext.trusted_verifying_key.is_some());
         assert!(ext.trusted_pq_verifying_key.is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn solid_014_loaded_solid_pure_pq_corrupted_sig_fails_closed() {
+        let tmp = std::env::temp_dir().join(format!("solid-loader-pure-pq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let art = SolidArtifact::build_from_bytes(
+            b"(module (func (export \"run\") (nop)))",
+            "entry",
+            None,
+            None,
+        )
+        .unwrap();
+        std::fs::write(tmp.join("entry.solid"), art.to_bytes().unwrap()).unwrap();
+        let manifest_path = tmp.join("solid.toml");
+        std::fs::write(
+            &manifest_path,
+            "[app]\nname = \"loader-pure-pq\"\nentry = \"entry.solid\"\n",
+        )
+        .unwrap();
+
+        let pq_seed = [44u8; 32];
+        let pq_pk = derive_mldsa65_public_key(&pq_seed);
+        let out_path = tmp.join("pure-pq.solid");
+        package_bundle_with_pq(&manifest_path, &out_path, None, Some(&pq_seed)).unwrap();
+
+        let bytes = std::fs::read(&out_path).unwrap();
+        let loaded = LoadedSolid::from_bytes(&bytes).unwrap();
+        assert!(loaded.verify(None).is_err());
+        loaded
+            .verify_policy_with_pq(None, Some(&pq_pk), false, false)
+            .unwrap();
+
+        let mut tampered = bytes;
+        let pos = tampered.len() - crate::packer::FOOTER_SIZE - 4;
+        tampered[pos] ^= 0x01;
+        let loaded_tampered = LoadedSolid::from_bytes(&tampered).unwrap();
+        assert!(loaded_tampered.verify(None).is_err());
+        assert!(loaded_tampered.verify_policy(None, true, true).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn solid_009_execute_solid_enforces_network_attenuation_and_fuel_debit() {
+        use solid_core::{MountEntry, MemFs, FsPolicy};
+
+        let tmp = std::env::temp_dir().join(format!("solid-loader-atten-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let child_art = SolidArtifact::build_from_bytes(
+            b"(module (func (export \"run\") (nop)))",
+            "child",
+            None,
+            None,
+        )
+        .unwrap();
+        let child_solid_bytes = child_art.to_bytes().unwrap();
+
+        let mem_fs = Arc::new(MemFs::new());
+        mem_fs.insert_file("child.solid", child_solid_bytes);
+
+        let engine = SolidEngine::new(
+            MeteringConfig::default()
+                .with_fuel(200_000)
+                .with_epoch_interval(Duration::from_millis(10)),
+        )
+        .unwrap();
+        let sup = Supervisor::new_with_ceiling(engine, CapabilityCeiling::sandboxed())
+            .with_supervisor_control(true);
+        sup.add_extension(Arc::new(SolidLoaderExtension::new()));
+
+        // Parent holds NetPolicy::Deny and 100k fuel:
+        // 1. execute-solid(allow_network: true) MUST return Err!
+        // 2. execute-solid(fuel: Some(90_000), allow_network: false) MUST fail (after ~15k load+compile fuel, parent has < 90k left)!
+        // 3. execute-solid(fuel: Some(20_000), allow_network: false) MUST succeed and debit 20k from parent!
+        let parent_wat = wat::parse_str(
+            r#"
+            (component
+              (import "solid:supervisor/loader@0.1.0" (instance $ldr
+                (type $opts_def (record
+                  (field "args" (list string))
+                  (field "fuel" (option u64))
+                  (field "timeout-ms" (option u64))
+                  (field "max-memory-bytes" (option u64))
+                  (field "allow-network" bool)
+                  (field "expose-embedded-vfs" bool)
+                  (field "expose-vfs-targets" (option (list string)))))
+                (export "execute-solid-options" (type $opts (eq $opts_def)))
+                (export "load-solid" (func (param "path" string) (result (result u64 (error string)))))
+                (export "execute-solid" (func (param "solid-id" u64) (param "opts" $opts) (result (result u64 (error string)))))
+              ))
+              (core module $mem_mod
+                (memory (export "memory") 1 2)
+                (global $bump (mut i32) (i32.const 1024))
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+                  (local $p i32)
+                  global.get $bump
+                  local.tee $p
+                  local.get 3
+                  i32.add
+                  i32.const 16
+                  i32.add
+                  global.set $bump
+                  local.get $p)
+              )
+              (core instance $mm (instantiate $mem_mod))
+              (alias core export $mm "memory" (core memory $mem))
+              (alias core export $mm "realloc" (core func $realloc))
+              (alias export $ldr "load-solid" (func $load_fn))
+              (alias export $ldr "execute-solid" (func $exec_fn))
+              (core func $c_load (canon lower (func $load_fn) (memory $mem) (realloc $realloc)))
+              (core func $c_exec (canon lower (func $exec_fn) (memory $mem) (realloc $realloc)))
+              (core instance $env
+                (export "memory" (memory $mem))
+                (export "load" (func $c_load))
+                (export "exec" (func $c_exec)))
+              (core module $main
+                (import "env" "memory" (memory 1 2))
+                (import "env" "load" (func $load (param i32 i32 i32)))
+                (import "env" "exec" (func $exec (param i64 i32 i32 i32 i64 i32 i64 i32 i64 i32 i32 i32 i32 i32 i32)))
+                (data (i32.const 16) "/child.solid")
+                (func (export "run")
+                  (local $sid i64)
+                  ;; 1. load-solid("/child.solid") -> Ok
+                  (call $load (i32.const 16) (i32.const 12) (i32.const 64))
+                  (if (i32.ne (i32.load8_u (i32.const 64)) (i32.const 0)) (then unreachable))
+                  (local.set $sid (i64.load (i32.const 72)))
+
+                  ;; 2. execute-solid(allow_network = 1, fuel = 1000) -> MUST fail (tag == 1)!
+                  (call $exec
+                    (local.get $sid)
+                    (i32.const 0) (i32.const 0)
+                    (i32.const 1) (i64.const 1000)
+                    (i32.const 0) (i64.const 0)
+                    (i32.const 0) (i64.const 0)
+                    (i32.const 1) ;; allow_network = true
+                    (i32.const 0)
+                    (i32.const 0) (i32.const 0) (i32.const 0)
+                    (i32.const 128))
+                  (if (i32.eqz (i32.load8_u (i32.const 128))) (then unreachable))
+
+                  ;; 3. execute-solid(allow_network = 0, fuel = 90_000) -> MUST fail (insufficient parent fuel)!
+                  (call $exec
+                    (local.get $sid)
+                    (i32.const 0) (i32.const 0)
+                    (i32.const 1) (i64.const 90000)
+                    (i32.const 0) (i64.const 0)
+                    (i32.const 0) (i64.const 0)
+                    (i32.const 0)
+                    (i32.const 0)
+                    (i32.const 0) (i32.const 0) (i32.const 0)
+                    (i32.const 160))
+                  (if (i32.eqz (i32.load8_u (i32.const 160))) (then unreachable))
+
+                  ;; 4. execute-solid(allow_network = 0, fuel = 20_000) -> MUST succeed (tag == 0)!
+                  (call $exec
+                    (local.get $sid)
+                    (i32.const 0) (i32.const 0)
+                    (i32.const 1) (i64.const 20000)
+                    (i32.const 0) (i64.const 0)
+                    (i32.const 0) (i64.const 0)
+                    (i32.const 0)
+                    (i32.const 0)
+                    (i32.const 0) (i32.const 0) (i32.const 0)
+                    (i32.const 192))
+                  (if (i32.ne (i32.load8_u (i32.const 192)) (i32.const 0)) (then unreachable)))
+              )
+              (core instance $ri (instantiate $main (with "env" (instance $env))))
+              (func (export "run") (canon lift (core func $ri "run")))
+            )
+            "#,
+        )
+        .unwrap();
+
+        let rep = sup
+            .run_component(
+                WorkerSpec::from_bytes(parent_wat)
+                    .with_fs_policy(FsPolicy::MountTable(vec![MountEntry::new(
+                        "/",
+                        mem_fs,
+                        true,
+                    )]))
+                    .with_net_policy(NetPolicy::Deny)
+                    .with_fuel(100_000),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep.outcome, solid_core::WorkerOutcome::Completed);
+        assert!(
+            rep.fuel_consumed.unwrap_or(0) >= 60_000,
+            "expected >= 60k fuel consumed (load + 3x compile + 20k child grant), got {:?}",
+            rep.fuel_consumed
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

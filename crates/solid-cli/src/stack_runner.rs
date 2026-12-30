@@ -391,7 +391,7 @@ pub async fn cmd_run_stack(
         let env_map = manifest.resolve_service_env(svc_name, base_dir)?;
 
         let supervisor = Supervisor::new_root(engine.clone());
-        attach_optional_extensions(&supervisor, ui);
+        attach_optional_extensions(&supervisor, ui, sandbox);
 
         let (component_bytes, mut mounts) = if is_solid_bundle(&solid_bytes) {
             let bundle: PackedBundle = load_solid_bundle_bytes(&solid_bytes)?

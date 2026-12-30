@@ -212,16 +212,21 @@ impl WorkerNativePolicy {
 }
 
 /// Cryptographic verification policy enforced BEFORE calling `dlopen` / `LoadLibrary` on a native plugin.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub enum NativeVerificationPolicy {
-    /// Permit unsigned local native libraries (local development default).
-    #[default]
+    /// Permit unsigned local native libraries (explicit opt-in only).
     AllowUnsigned,
     /// Require the library's SHA-256 digest to match an entry keyed by filename or plugin stem.
     RequireSha256(HashMap<String, String>),
     /// Require a valid Ed25519 signature over the exact library file bytes in `<lib>.sig`
     /// (64 raw bytes or 128 hex chars) verifiable by at least one trusted public key.
     RequireEd25519(Vec<VerifyingKey>),
+}
+
+impl Default for NativeVerificationPolicy {
+    fn default() -> Self {
+        Self::RequireEd25519(Vec::new())
+    }
 }
 
 impl NativeVerificationPolicy {
@@ -310,11 +315,6 @@ impl NativeVerificationPolicy {
     pub fn verify_file(&self, path: &Path) -> Result<String> {
         let (sha256_hex, _) = self.verify_and_read(path)?;
         Ok(sha256_hex)
-    }
-
-    /// Returns true if this policy forbids unverified `dlopen` probing during directory discovery.
-    fn is_strict(&self) -> bool {
-        !matches!(self, Self::AllowUnsigned)
     }
 }
 
@@ -782,10 +782,12 @@ impl NativePluginHost {
     }
 
     /// Discovers candidate native plugins in `SOLID_NATIVE_PLUGIN_DIR`, `<exe_dir>`,
-    /// `<exe_dir>/native`, and `~/.solid/native` without eagerly initializing them.
+    /// `<exe_dir>/native`, and `~/.solid/native` without eagerly initializing or calling `dlopen`.
     ///
-    /// Reads `<lib>.solid-native.json` sidecar manifests when available so CLI startup
-    /// stays instantaneous without calling `dlopen`.
+    /// Defaults to fail-closed `NativeVerificationPolicy::RequireEd25519` (reading optional
+    /// trusted keys from `SOLID_NATIVE_TRUSTED_KEYS` / `SOLID_TRUSTED_KEY`, `SOLID-015`) and
+    /// requires `<lib>.solid-native.json` sidecar manifests without ever invoking `dlopen` during
+    /// discovery.
     pub fn discover_default(assets: NativeAssetRegistry) -> Result<Self> {
         let mut dirs = Vec::new();
         if let Ok(custom) = std::env::var("SOLID_NATIVE_PLUGIN_DIR") {
@@ -794,18 +796,26 @@ impl NativePluginHost {
                 dirs.push(p);
             }
         }
+        if let Ok(exe) = std::fs::canonicalize(std::env::current_exe().unwrap_or_default()) {
+            if let Some(dir) = exe.parent() {
+                if !dirs.contains(&dir.to_path_buf()) {
+                    dirs.push(dir.to_path_buf());
+                }
+                let native_sub = dir.join("native");
+                if native_sub.is_dir() && !dirs.contains(&native_sub) {
+                    dirs.push(native_sub);
+                }
+            }
+        }
         if let Ok(exe) = std::env::current_exe() {
-            let resolved = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
-            for cand in [&resolved, &exe] {
-                if let Some(dir) = cand.parent() {
-                    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-                    if !dirs.contains(&canon) {
-                        dirs.push(canon.clone());
-                    }
-                    let native_sub = canon.join("native");
-                    if native_sub.is_dir() && !dirs.contains(&native_sub) {
-                        dirs.push(native_sub);
-                    }
+            if let Some(dir) = exe.parent() {
+                let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+                if !dirs.contains(&canon) {
+                    dirs.push(canon.clone());
+                }
+                let native_sub = canon.join("native");
+                if native_sub.is_dir() && !dirs.contains(&native_sub) {
+                    dirs.push(native_sub);
                 }
             }
         }
@@ -820,7 +830,21 @@ impl NativePluginHost {
                 }
             }
         }
-        Self::discover_in_dirs(dirs, assets, NativeVerificationPolicy::AllowUnsigned)
+        let mut trusted_keys = Vec::new();
+        for env_name in ["SOLID_NATIVE_TRUSTED_KEYS", "SOLID_TRUSTED_KEY"] {
+            if let Ok(raw) = std::env::var(env_name) {
+                for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Ok(vk) = parse_ed25519_key_str(tok) {
+                        trusted_keys.push(vk);
+                    }
+                }
+            }
+        }
+        Self::discover_in_dirs(
+            dirs,
+            assets,
+            NativeVerificationPolicy::RequireEd25519(trusted_keys),
+        )
     }
 
     /// Scans `dirs` for candidate native plugins.
@@ -849,18 +873,13 @@ impl NativePluginHost {
         for path in candidates {
             // Verify signature / SHA-256 BEFORE any sidecar or dlopen probe (`SOLID-005`).
             let Ok((sha256_hex, verified_bytes)) = host.verification.verify_and_read(&path) else {
-                tracing::warn!(
-                    "solid-native: rejecting unverified plugin during discovery: '{}'",
+                tracing::debug!(
+                    "solid-native: skipping unverified plugin during discovery: '{}'",
                     path.display()
                 );
                 continue;
             };
-            if let Ok(desc) = probe_descriptor(
-                &path,
-                sha256_hex,
-                &verified_bytes,
-                !host.verification.is_strict(),
-            ) {
+            if let Ok(desc) = probe_descriptor(&path, sha256_hex, &verified_bytes) {
                 host.discovered
                     .write()
                     .unwrap()
@@ -1112,13 +1131,11 @@ impl NativePluginHost {
 }
 
 /// Probes a native plugin descriptor after cryptographic verification has already passed:
-/// prefers a zero-`dlopen` `<lib>.solid-native.json` sidecar; only falls back to a staged
-/// read-only `dlopen` probe when `allow_dlopen_fallback` is true (never under strict policies, `SOLID-005`).
+/// strictly requires a zero-`dlopen` `<lib>.solid-native.json` sidecar manifest (`RequireManifest`, `SOLID-015`).
 fn probe_descriptor(
     path: &Path,
     sha256_hex: String,
     verified_bytes: &[u8],
-    allow_dlopen_fallback: bool,
 ) -> Result<NativePluginDescriptor> {
     let file_bytes = verified_bytes.len() as u64;
 
@@ -1137,36 +1154,19 @@ fn probe_descriptor(
         }
     }
 
-    if !allow_dlopen_fallback {
-        bail!(
-            "refusing to dlopen '{}' during discovery under strict verification policy without a valid .solid-native.json sidecar",
-            path.display()
-        );
-    }
+    bail!(
+        "refusing to dlopen '{}' during discovery without a valid .solid-native.json sidecar",
+        path.display()
+    )
+}
 
-    // Fallback (AllowUnsigned only): read-only manifest probe from an isolated staged copy.
-    let staged = StagedLibraryTemp::stage(path, verified_bytes)?;
-    let library = unsafe { Library::new(&staged.file) }?;
-    let manifest = unsafe {
-        let ver_sym: libloading::Symbol<'_, AbiVersionFn> =
-            library.get(b"solid_native_abi_version\0")?;
-        if ver_sym() != SOLID_NATIVE_ABI_VERSION {
-            bail!("unsupported ABI version");
-        }
-        let man_sym: libloading::Symbol<'_, ManifestFn> =
-            library.get(b"solid_native_manifest\0")?;
-        let raw = man_sym().into_vec();
-        serde_json::from_slice::<NativePluginManifest>(&raw)?
-    };
-    drop(library);
-    drop(staged);
-    Ok(NativePluginDescriptor {
-        name: manifest.name.clone(),
-        path: path.to_path_buf(),
-        sha256_hex,
-        file_bytes,
-        manifest,
-    })
+fn parse_ed25519_key_str(s: &str) -> Result<VerifyingKey> {
+    let raw = s.strip_prefix("ed25519:").unwrap_or(s).trim();
+    let bytes = hex::decode(raw).context("expected hex-encoded 32-byte Ed25519 verifying key")?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow!("Ed25519 verifying key must be 32 bytes"))?;
+    VerifyingKey::from_bytes(&arr).context("invalid Ed25519 verifying key")
 }
 
 /// Writes a `<lib>.solid-native.json` sidecar manifest next to `lib_path` so future startup
@@ -1745,6 +1745,20 @@ mod tests {
             100,
         );
         assert_eq!(rc, SOLID_ERR_TRAP);
+
+        // 6. NativePluginHost::discover_default skips unsigned .so/.dylib without dlopen (`SOLID-015`).
+        std::env::set_var("SOLID_NATIVE_PLUGIN_DIR", &dir);
+        let unsigned_lib = dir.join(format!("libsolid_unsigned_test.{ext}"));
+        std::fs::write(&unsigned_lib, b"not-a-valid-dylib").unwrap();
+        let default_host = NativePluginHost::discover_default(NativeAssetRegistry::new()).unwrap();
+        assert!(
+            default_host
+                .list_discovered()
+                .iter()
+                .all(|d| d.path != unsigned_lib),
+            "discover_default must skip unsigned plugins without dlopen"
+        );
+        std::env::remove_var("SOLID_NATIVE_PLUGIN_DIR");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

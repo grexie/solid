@@ -38,6 +38,9 @@ const MAX_INPUT_LEN: usize = 256;
 const RATE_LIMIT_MAX_REQ: usize = 45;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_TRACKED_IPS: usize = 4096;
+const MAX_INNER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const INNER_FORWARD_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_PLAYGROUND_HTTP_CONNS: usize = 256;
 
 #[derive(Debug, Deserialize)]
 pub struct PlaygroundCompileRequest {
@@ -825,6 +828,7 @@ pub async fn serve_http_with_playground(
 
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
+    let conn_sem = Arc::new(Semaphore::new(MAX_PLAYGROUND_HTTP_CONNS));
 
     loop {
         tokio::select! {
@@ -837,9 +841,14 @@ pub async fn serve_http_with_playground(
                         continue;
                     }
                 };
+                let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let pg = playground.clone();
                 let peer_ip = peer.ip();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let io = TokioIo::new(stream);
                     let svc = hyper::service::service_fn(move |req| {
                         let pg = pg.clone();
@@ -847,11 +856,11 @@ pub async fn serve_http_with_playground(
                             handle_gateway_request(req, peer_ip, pg, inner_addr).await
                         }
                     });
-                    if let Err(e) = hyper::server::conn::http1::Builder::new()
-                        .keep_alive(true)
-                        .serve_connection(io, svc)
-                        .await
-                    {
+                    let conn_fut = hyper::server::conn::http1::Builder::new()
+                        .header_read_timeout(Duration::from_secs(15))
+                        .keep_alive(false)
+                        .serve_connection(io, svc);
+                    if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(60), conn_fut).await {
                         tracing::debug!("gateway connection ended: {e}");
                     }
                 });
@@ -873,14 +882,8 @@ async fn handle_gateway_request(
     let method = req.method().clone();
 
     if path == "/api/playground/run" && method == hyper::Method::POST {
-        // Extract real client IP from X-Forwarded-For (Traefik) or peer IP for rate limiting.
-        let client_ip = req
-            .headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-            .unwrap_or(peer_ip);
+        // Rate limit strictly on peer socket IP (untrusted X-Forwarded-For cannot spoof client IP, `SOLID-015`).
+        let client_ip = peer_ip;
 
         if !pg.rate_limiter.allow(client_ip) {
             return Ok(json_response(
@@ -919,13 +922,7 @@ async fn handle_gateway_request(
     }
 
     if path == "/api/playground/compile" && method == hyper::Method::POST {
-        let client_ip = req
-            .headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-            .unwrap_or(peer_ip);
+        let client_ip = peer_ip;
 
         if !pg.rate_limiter.allow(client_ip) {
             return Ok(json_response(
@@ -1017,11 +1014,26 @@ async fn forward_to_inner(
     inner_addr: SocketAddr,
 ) -> Result<(u16, String, Vec<u8>)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::TcpStream::connect(inner_addr).await?;
-    let raw = format!("{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    stream.write_all(raw.as_bytes()).await?;
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await?;
+    let buf = tokio::time::timeout(INNER_FORWARD_TIMEOUT, async {
+        let mut stream = tokio::net::TcpStream::connect(inner_addr).await?;
+        let raw = format!(
+            "{method} {path_and_query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(raw.as_bytes()).await?;
+        let mut buf = Vec::new();
+        (&mut stream)
+            .take((MAX_INNER_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .await?;
+        if buf.len() > MAX_INNER_RESPONSE_BYTES {
+            anyhow::bail!(
+                "site component response exceeded {MAX_INNER_RESPONSE_BYTES} bytes limit"
+            );
+        }
+        Ok::<Vec<u8>, anyhow::Error>(buf)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("site component request timed out after {INNER_FORWARD_TIMEOUT:?}"))??;
 
     let split_pos = buf
         .windows(4)
@@ -1116,4 +1128,47 @@ fn json_response(status: u16, body: &str) -> hyper::Response<Full<Bytes>> {
 fn _keep_types(_: Option<(Scheme, ProxyPre<solid_core::WorkerState>)>) {
     fn _assert_view<T: WasiHttpView>() {}
     _assert_view::<solid_core::WorkerState>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn solid_015_playground_rate_limiter_uses_peer_ip() {
+        let rl = IpRateLimiter::new();
+        let peer: IpAddr = "203.0.113.10".parse().unwrap();
+        for _ in 0..RATE_LIMIT_MAX_REQ {
+            assert!(rl.allow(peer));
+        }
+        assert!(!rl.allow(peer));
+    }
+
+    #[tokio::test]
+    async fn solid_015_playground_forward_to_inner_enforces_response_size_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20000000\r\n\r\n")
+                    .await;
+                let chunk = vec![b'A'; 1024 * 1024];
+                for _ in 0..17 {
+                    if stream.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let err = forward_to_inner(hyper::Method::GET, "/", addr)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("exceeded"),
+            "expected size limit error, got: {err}"
+        );
+        let _ = srv.await;
+    }
 }

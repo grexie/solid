@@ -735,6 +735,15 @@ impl UiBroker {
             .await
     }
 
+    pub(crate) fn close_window_sync(&self, window_id: u64) {
+        if let Some(b) = &self.direct_backend {
+            let _ = b.close_window(window_id);
+        } else if let Some(tx) = &self.cmd_tx {
+            let (reply, _) = oneshot::channel();
+            let _ = tx.try_send(UiCommand::CloseWindow { window_id, reply });
+        }
+    }
+
     pub async fn set_tree(
         &self,
         window_id: u64,
@@ -857,8 +866,9 @@ impl Default for UiFuelCosts {
 }
 
 /// Per-worker UI resource tracker stored inside `WorkerState`.
-/// Enforces per-worker surface ownership, byte/count caps, and automatic cleanup on worker drop.
+/// Enforces per-worker surface & window ownership, byte/count caps, and automatic cleanup on worker drop.
 struct WorkerUiState {
+    broker: UiBroker,
     surface_backend: Arc<dyn SurfaceBackend>,
     /// surface_id -> allocated RGBA byte length
     surfaces: HashMap<u64, usize>,
@@ -866,8 +876,9 @@ struct WorkerUiState {
 }
 
 impl WorkerUiState {
-    fn new(surface_backend: Arc<dyn SurfaceBackend>) -> Self {
+    fn new(broker: UiBroker, surface_backend: Arc<dyn SurfaceBackend>) -> Self {
         Self {
+            broker,
             surface_backend,
             surfaces: HashMap::new(),
             windows: HashSet::new(),
@@ -884,6 +895,9 @@ impl Drop for WorkerUiState {
         for surface_id in self.surfaces.keys().copied() {
             let _ = self.surface_backend.destroy_surface(surface_id);
         }
+        for window_id in self.windows.iter().copied() {
+            self.broker.close_window_sync(window_id);
+        }
     }
 }
 
@@ -894,6 +908,8 @@ pub struct UiExtension {
     pub surface: Arc<dyn SurfaceBackend>,
     pub surface_limits: SurfaceLimits,
     pub allow_surface: bool,
+    /// Explicit host capability controlling guest access to `get-clipboard` / `set-clipboard` (`SOLID-016`).
+    pub allow_clipboard: bool,
     pub fuel_costs: UiFuelCosts,
 }
 
@@ -906,6 +922,7 @@ impl UiExtension {
             surface: create_surface_backend(headless),
             surface_limits: SurfaceLimits::default(),
             allow_surface,
+            allow_clipboard: false,
             fuel_costs: UiFuelCosts::default(),
         }
     }
@@ -925,6 +942,12 @@ impl UiExtension {
         self
     }
 
+    /// Explicitly grants or denies guest access to the host clipboard (`SOLID-016`).
+    pub fn with_clipboard_enabled(mut self, enabled: bool) -> Self {
+        self.allow_clipboard = enabled;
+        self
+    }
+
     pub fn with_fuel_costs(mut self, costs: UiFuelCosts) -> Self {
         self.fuel_costs = costs;
         self
@@ -937,10 +960,11 @@ impl UiExtension {
 
 fn ensure_worker_ui_state<'a>(
     state: &'a mut WorkerState,
+    broker: &UiBroker,
     surface: &Arc<dyn SurfaceBackend>,
 ) -> &'a mut WorkerUiState {
     if state.get_extension::<WorkerUiState>().is_none() {
-        state.insert_extension(WorkerUiState::new(surface.clone()));
+        state.insert_extension(WorkerUiState::new(broker.clone(), surface.clone()));
     }
     state.get_extension_mut::<WorkerUiState>().unwrap()
 }
@@ -974,7 +998,7 @@ impl HostExtension for UiExtension {
                     consume_host_fuel(&mut store, costs.create_window)?;
                     let res = broker.create_window(title, width, height).await;
                     if let Ok(win_id) = res {
-                        ensure_worker_ui_state(store.data_mut(), &surface_ref)
+                        ensure_worker_ui_state(store.data_mut(), &broker, &surface_ref)
                             .windows
                             .insert(win_id);
                     }
@@ -990,7 +1014,7 @@ impl HostExtension for UiExtension {
             let surface_ref = surface_ref.clone();
             Box::new(async move {
                 consume_host_fuel(&mut store, costs.poll_event)?;
-                let owns = ensure_worker_ui_state(store.data_mut(), &surface_ref)
+                let owns = ensure_worker_ui_state(store.data_mut(), &broker, &surface_ref)
                     .windows
                     .remove(&window_id);
                 if !owns {
@@ -1096,8 +1120,10 @@ impl HostExtension for UiExtension {
         let mut sinst = linker.instance("solid:ui/surface@0.1.0")?;
         let limits = self.surface_limits;
         let allow_surface = self.allow_surface;
+        let allow_clipboard = self.allow_clipboard;
 
         let surface = self.surface.clone();
+        let broker_ref = self.broker.clone();
         sinst.func_wrap(
             "create-surface",
             move |mut store, (title, width, height, _headless): (String, u32, u32, bool)| -> wasmtime::Result<(Result<u64, String>,)> {
@@ -1123,7 +1149,7 @@ impl HostExtension for UiExtension {
                 consume_host_fuel(&mut store, kib.saturating_mul(costs.surface_per_kib))?;
 
                 {
-                    let ui = ensure_worker_ui_state(store.data_mut(), &surface);
+                    let ui = ensure_worker_ui_state(store.data_mut(), &broker_ref, &surface);
                     if ui.surfaces.len() >= limits.max_surfaces {
                         return Ok((Err(format!(
                             "worker surface limit ({}) exceeded",
@@ -1141,7 +1167,7 @@ impl HostExtension for UiExtension {
 
                 match surface.create_surface(&title, w, h) {
                     Ok(id) => {
-                        ensure_worker_ui_state(store.data_mut(), &surface)
+                        ensure_worker_ui_state(store.data_mut(), &broker_ref, &surface)
                             .surfaces
                             .insert(id, byte_len);
                         Ok((Ok(id),))
@@ -1343,6 +1369,9 @@ impl HostExtension for UiExtension {
                 if !allow_surface {
                     return Ok((Err("solid:ui/surface is disabled by host configuration".to_string()),));
                 }
+                if !allow_clipboard {
+                    return Ok((Err("solid:ui/surface clipboard access is disabled by host capability policy".to_string()),));
+                }
                 Ok((surface.get_clipboard(),))
             },
         )?;
@@ -1358,6 +1387,9 @@ impl HostExtension for UiExtension {
                 )?;
                 if !allow_surface {
                     return Ok((Err("solid:ui/surface is disabled by host configuration".to_string()),));
+                }
+                if !allow_clipboard {
+                    return Ok((Err("solid:ui/surface clipboard access is disabled by host capability policy".to_string()),));
                 }
                 if text.len() > limits.max_clipboard_bytes {
                     return Ok((Err(format!(
@@ -1631,5 +1663,139 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rep_oof.outcome, WorkerOutcome::OutOfFuel);
+    }
+
+    #[cfg(feature = "wasmtime-host")]
+    #[tokio::test]
+    async fn solid_016_window_cleanup_on_drop_and_clipboard_capability_gate() {
+        use solid_core::{CapabilityCeiling, MeteringConfig, SolidEngine, Supervisor, WorkerOutcome, WorkerSpec};
+        use std::sync::Arc;
+
+        // 1. 20 sequential create-window workers succeed without leaking DomLimits::max_windows (16) slots!
+        let win_comp = wat::parse_str(
+            r#"
+            (component
+                (import "solid:ui/widgets@0.1.0" (instance $ui
+                    (export "create-window" (func
+                        (param "title" string)
+                        (param "width" u32)
+                        (param "height" u32)
+                        (result (result u64 (error string)))
+                    ))
+                ))
+                (alias export $ui "create-window" (func $cw))
+                (core module $mem_mod
+                    (memory (export "memory") 1)
+                    (data (i32.const 0) "w")
+                    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024)
+                )
+                (core instance $mi (instantiate $mem_mod))
+                (alias core export $mi "memory" (core memory $mem))
+                (alias core export $mi "realloc" (core func $realloc))
+                (core func $c_cw (canon lower (func $cw) (memory $mem) (realloc $realloc)))
+                (core module $main
+                    (import "env" "memory" (memory 1))
+                    (import "env" "cw" (func $cw (param i32 i32 i32 i32 i32)))
+                    (func (export "run")
+                        (call $cw (i32.const 0) (i32.const 1) (i32.const 100) (i32.const 100) (i32.const 256))
+                        (if (i32.ne (i32.load8_u (i32.const 256)) (i32.const 0)) (then unreachable)))
+                )
+                (core instance $ri (instantiate $main (with "env" (instance (export "memory" (memory $mem)) (export "cw" (func $c_cw))))))
+                (func (export "run") (canon lift (core func $ri "run")))
+            )
+            "#,
+        )
+        .unwrap();
+
+        let engine = SolidEngine::new(MeteringConfig::default().with_fuel(1_000_000)).unwrap();
+        let sup = Supervisor::new_with_ceiling(engine.clone(), CapabilityCeiling::sandboxed());
+        let dom = Arc::new(DomBackend::new());
+        let ui_ext = UiExtension::new(UiBroker::direct(dom.clone()));
+        assert!(!ui_ext.allow_clipboard);
+        sup.add_extension(Arc::new(ui_ext));
+
+        for i in 0..20 {
+            let rep = sup
+                .run_component(WorkerSpec::from_bytes(win_comp.clone()).with_fuel(1_000_000))
+                .await
+                .unwrap();
+            assert_eq!(
+                rep.outcome,
+                WorkerOutcome::Completed,
+                "worker #{i} failed create-window (window leak?): {:?}",
+                rep.outcome
+            );
+        }
+
+        // 2. Clipboard access is denied by default and succeeds only when explicitly enabled!
+        let clip_comp = wat::parse_str(
+            r#"
+            (component
+                (import "solid:ui/surface@0.1.0" (instance $surf
+                    (export "set-clipboard" (func (param "text" string) (result (result (error string)))))
+                    (export "get-clipboard" (func (result (result string (error string)))))
+                ))
+                (alias export $surf "set-clipboard" (func $setc))
+                (alias export $surf "get-clipboard" (func $getc))
+                (core module $mem_mod
+                    (memory (export "memory") 1)
+                    (data (i32.const 0) "secret")
+                    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024)
+                )
+                (core instance $mi (instantiate $mem_mod))
+                (alias core export $mi "memory" (core memory $mem))
+                (alias core export $mi "realloc" (core func $realloc))
+                (core func $c_set (canon lower (func $setc) (memory $mem) (realloc $realloc)))
+                (core func $c_get (canon lower (func $getc) (memory $mem) (realloc $realloc)))
+                (core module $main
+                    (import "env" "memory" (memory 1))
+                    (import "env" "setc" (func $setc (param i32 i32 i32)))
+                    (import "env" "getc" (func $getc (param i32)))
+                    (func (export "run")
+                        (call $setc (i32.const 0) (i32.const 6) (i32.const 256))
+                        (if (i32.ne (i32.load8_u (i32.const 256)) (i32.const 0))
+                            (then unreachable))
+                        (call $getc (i32.const 512))
+                        (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0))
+                            (then unreachable)))
+                )
+                (core instance $ri (instantiate $main (with "env" (instance (export "memory" (memory $mem)) (export "setc" (func $c_set)) (export "getc" (func $c_get))))))
+                (func (export "run") (canon lift (core func $ri "run")))
+            )
+            "#,
+        )
+        .unwrap();
+        let shared_surf = Arc::new(HeadlessSurfaceBackend::new());
+        let sup_deny2 = Supervisor::new_with_ceiling(engine.clone(), CapabilityCeiling::sandboxed());
+        sup_deny2.add_extension(Arc::new(
+            UiExtension::new(UiBroker::direct(dom.clone())).with_surface(shared_surf.clone()),
+        ));
+        let rep_deny = sup_deny2
+            .run_component(WorkerSpec::from_bytes(clip_comp.clone()).with_fuel(1_000_000))
+            .await
+            .unwrap();
+        assert!(
+            matches!(rep_deny.outcome, WorkerOutcome::Trapped(_)),
+            "clipboard must be denied when clipboard capability is disabled: {:?}",
+            rep_deny.outcome
+        );
+        assert_eq!(
+            shared_surf.get_clipboard().unwrap(),
+            "",
+            "clipboard must remain empty when clipboard capability is disabled"
+        );
+
+        let sup_allow = Supervisor::new_with_ceiling(engine, CapabilityCeiling::sandboxed());
+        sup_allow.add_extension(Arc::new(
+            UiExtension::new(UiBroker::direct(dom))
+                .with_surface(shared_surf.clone())
+                .with_clipboard_enabled(true),
+        ));
+        let rep_allow = sup_allow
+            .run_component(WorkerSpec::from_bytes(clip_comp).with_fuel(1_000_000))
+            .await
+            .unwrap();
+        assert_eq!(rep_allow.outcome, WorkerOutcome::Completed);
+        assert_eq!(shared_surf.get_clipboard().unwrap(), "secret");
     }
 }

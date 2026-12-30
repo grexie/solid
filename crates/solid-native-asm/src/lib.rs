@@ -35,13 +35,21 @@ pub fn extract_core_wasm(input: &[u8]) -> Result<Vec<u8>> {
     // 1. Unwrap `SOLID01\0` envelope if present (`magic(8) + meta_len(4) + meta_json + comp_len(8) + comp_bytes`)
     let wasm_or_comp = if input.len() >= 20 && &input[..8] == SOLID_MAGIC {
         let meta_len = u32::from_le_bytes(input[8..12].try_into()?) as usize;
-        let comp_len_off = 12 + meta_len;
-        if comp_len_off + 8 > input.len() {
+        let comp_len_off = 12usize
+            .checked_add(meta_len)
+            .ok_or_else(|| anyhow::anyhow!("corrupt .solid envelope header offset overflow"))?;
+        let comp_start = comp_len_off
+            .checked_add(8)
+            .ok_or_else(|| anyhow::anyhow!("corrupt .solid envelope header offset overflow"))?;
+        if comp_start > input.len() {
             bail!("corrupt .solid envelope header");
         }
-        let comp_len = u64::from_le_bytes(input[comp_len_off..comp_len_off + 8].try_into()?) as usize;
-        let comp_start = comp_len_off + 8;
-        let comp_end = comp_start + comp_len;
+        let comp_len_u64 = u64::from_le_bytes(input[comp_len_off..comp_start].try_into()?);
+        let comp_len = usize::try_from(comp_len_u64)
+            .map_err(|_| anyhow::anyhow!("corrupt .solid envelope component length overflow"))?;
+        let comp_end = comp_start
+            .checked_add(comp_len)
+            .ok_or_else(|| anyhow::anyhow!("corrupt .solid envelope component length overflow"))?;
         if comp_end > input.len() {
             bail!("corrupt .solid envelope component payload");
         }
@@ -229,6 +237,36 @@ mod tests {
         )
         .unwrap();
         assert!(parse_core_wasm(&oob_data).is_err());
+    }
+
+    #[test]
+    fn solid_016_rejects_comp_len_overflow_and_imported_globals_cleanly() {
+        // 1. comp_len = u64::MAX in SOLID01 envelope must return clean Err without overflow/panic.
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(SOLID_MAGIC);
+        crafted.extend_from_slice(&(2u32).to_le_bytes()); // meta_len = 2
+        crafted.extend_from_slice(b"{}");
+        crafted.extend_from_slice(&u64::MAX.to_le_bytes()); // comp_len = u64::MAX
+        crafted.extend_from_slice(b"\0asm\x01\x00\x00\x00");
+        assert!(extract_core_wasm(&crafted).is_err());
+
+        // 2. Imported globals (non-function imports) must return clean Err without OOB panic.
+        let imp_global_wat = wat::parse_str(
+            r#"
+            (module
+              (import "env" "g" (global i32))
+              (func (export "main") (result i32)
+                global.get 0))
+            "#,
+        )
+        .unwrap();
+        assert!(parse_core_wasm(&imp_global_wat).is_err());
+        assert!(assemble_native_executable(
+            &imp_global_wat,
+            NativePlatform::LinuxAmd64,
+            "imp-global"
+        )
+        .is_err());
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

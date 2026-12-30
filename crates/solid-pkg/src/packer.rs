@@ -26,6 +26,7 @@ pub const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_ARCHIVE_MODULES: usize = 512;
 pub const MAX_ARCHIVE_MOUNTS: usize = 64;
 pub const MAX_ARCHIVE_FILES_PER_MOUNT: usize = 16_384;
+pub const MAX_ARCHIVE_TOTAL_VFS_FILES: usize = 2_048;
 pub const MAX_ARCHIVE_RUNTIMES: usize = 32;
 
 /// Fixed-size 128-byte trailer footer appended to self-contained Solid executables.
@@ -191,12 +192,23 @@ impl PackedBundle {
         self.verify_policy(expected_key, allow_self_signed, expected_key.is_none())
     }
 
-    /// Full fail-closed signature verification policy (`SOLID-017` / `PQ-006`).
+    /// Full fail-closed signature verification policy (`SOLID-017` / `PQ-006` / `SOLID-014`).
     ///
-    /// When `allow_unsigned` is `false`, unsigned bundles are rejected even if `expected_key` is `None`.
+    /// When `allow_unsigned` is `false`, unsigned bundles are rejected even if no pinned keys are provided.
     pub fn verify_policy(
         &self,
         expected_key: Option<&VerifyingKey>,
+        allow_self_signed: bool,
+        allow_unsigned: bool,
+    ) -> Result<()> {
+        self.verify_policy_with_pq(expected_key, None, allow_self_signed, allow_unsigned)
+    }
+
+    /// Full fail-closed signature verification policy checking both Ed25519 and ML-DSA-65 (`SOLID-014`).
+    pub fn verify_policy_with_pq(
+        &self,
+        expected_key: Option<&VerifyingKey>,
+        expected_pq_key: Option<&[u8]>,
         allow_self_signed: bool,
         allow_unsigned: bool,
     ) -> Result<()> {
@@ -205,10 +217,15 @@ impl PackedBundle {
             bail!("unsupported bundle signature flags {}", self.footer.sig_flags);
         }
         let has_ed25519 = (self.footer.sig_flags & SIG_FLAG_ED25519) != 0;
+        let has_mldsa65 = (self.footer.sig_flags & SIG_FLAG_MLDSA65) != 0;
         let manifest_key = self.manifest.verifying_key()?;
+        let manifest_pq_key = self.manifest.pq_verifying_key_bytes()?;
+        let has_ed = has_ed25519 || manifest_key.is_some();
+        let has_pq = has_mldsa65 || self.pq_signature.is_some() || manifest_pq_key.is_some();
+
         if let Some(vk) = expected_key {
             if !has_ed25519 {
-                bail!("bundle requires Ed25519 signature verification but archive is unsigned");
+                bail!("bundle requires Ed25519 signature verification but archive has no Ed25519 signature");
             }
             if let Some(ref mk) = manifest_key {
                 if mk.to_bytes() != vk.to_bytes() {
@@ -216,32 +233,51 @@ impl PackedBundle {
                 }
             }
             let sig = Signature::from_bytes(&self.footer.signature);
-            return vk
-                .verify_strict(&self.footer.archive_sha256, &sig)
-                .context("Ed25519 signature verification failed for packaged executable");
+            vk.verify_strict(&self.footer.archive_sha256, &sig)
+                .context("Ed25519 signature verification failed for packaged executable")?;
         }
 
-        // No pinned expected_key was provided.
-        if has_ed25519 || manifest_key.is_some() {
-            if !allow_self_signed {
-                bail!(
-                    "signed bundle requires a pinned trusted verifying key (self-signed manifest key is not implicitly trusted)"
-                );
-            }
-            if !has_ed25519 {
-                bail!("bundle declares [signing].public_key but archive is unsigned");
-            }
-            let Some(mk) = manifest_key else {
-                bail!("signed bundle has no trusted verifying key and no [signing].public_key");
-            };
-            let sig = Signature::from_bytes(&self.footer.signature);
-            return mk
-                .verify_strict(&self.footer.archive_sha256, &sig)
-                .context("self-signed Ed25519 signature verification failed for packaged executable");
+        if let Some(pq_pk) = expected_pq_key {
+            self.verify_mldsa65(pq_pk)?;
         }
 
-        if !allow_unsigned {
-            bail!("unsigned bundle rejected by strict signature verification policy (allow_unsigned = false)");
+        if expected_key.is_none() && has_ed {
+            if expected_pq_key.is_none() || allow_self_signed {
+                if !allow_self_signed {
+                    bail!(
+                        "signed bundle requires a pinned trusted verifying key (self-signed manifest key is not implicitly trusted)"
+                    );
+                }
+                if !has_ed25519 {
+                    bail!("bundle declares [signing].public_key but archive has no Ed25519 signature");
+                }
+                let Some(mk) = manifest_key else {
+                    bail!("signed bundle has no trusted verifying key and no [signing].public_key");
+                };
+                let sig = Signature::from_bytes(&self.footer.signature);
+                mk.verify_strict(&self.footer.archive_sha256, &sig)
+                    .context("self-signed Ed25519 signature verification failed for packaged executable")?;
+            }
+        }
+
+        if expected_pq_key.is_none() && has_pq {
+            if expected_key.is_none() || allow_self_signed {
+                if !allow_self_signed {
+                    bail!(
+                        "ML-DSA-65 signed bundle requires a pinned trusted PQ verifying key (self-signed manifest key is not implicitly trusted)"
+                    );
+                }
+                self.verify_mldsa65_self_signed()?;
+            }
+        }
+
+        if !has_ed && !has_pq {
+            if expected_key.is_some() || expected_pq_key.is_some() {
+                bail!("bundle is unsigned but a trusted key was required");
+            }
+            if !allow_unsigned {
+                bail!("unsigned bundle rejected by strict signature verification policy (allow_unsigned = false)");
+            }
         }
 
         Ok(())
@@ -1227,6 +1263,36 @@ fn encode_archive_with_runtimes(
     buf
 }
 
+fn validate_mount_target(target: &str) -> Result<()> {
+    if target.is_empty() {
+        bail!("archive mount target must not be empty");
+    }
+    if target.contains('\\') || target.contains('\0') || target.chars().any(|c| c.is_control()) {
+        bail!("archive mount target '{target}' contains forbidden characters");
+    }
+    for seg in target.split('/') {
+        if seg == "." || seg == ".." {
+            bail!("archive mount target '{target}' contains forbidden path traversal segment '{seg}'");
+        }
+    }
+    Ok(())
+}
+
+fn validate_vfs_rel_path(rel: &str) -> Result<()> {
+    if rel.is_empty() || rel.starts_with('/') {
+        bail!("archive VFS file key '{rel}' must be a non-empty relative path without leading '/'");
+    }
+    if rel.contains('\\') || rel.contains('\0') || rel.chars().any(|c| c.is_control()) {
+        bail!("archive VFS file key '{rel}' contains forbidden characters");
+    }
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            bail!("archive VFS file key '{rel}' contains invalid path segment '{seg}'");
+        }
+    }
+    Ok(())
+}
+
 fn decode_archive(
     bytes: &[u8],
 ) -> Result<(
@@ -1278,9 +1344,11 @@ fn decode_archive(
         bail!("archive mount count {mount_count} exceeds maximum {MAX_ARCHIVE_MOUNTS}");
     }
     let mut mounts = Vec::with_capacity(mount_count);
+    let mut total_vfs_files: usize = 0;
     for _ in 0..mount_count {
         let tlen = read_u32(bytes, &mut cur)? as usize;
         let target = String::from_utf8(read_slice(bytes, &mut cur, tlen)?.to_vec())?;
+        validate_mount_target(&target)?;
         let readonly = read_slice(bytes, &mut cur, 1)?[0] != 0;
         let fcount = read_u32(bytes, &mut cur)? as usize;
         if fcount > MAX_ARCHIVE_FILES_PER_MOUNT {
@@ -1288,10 +1356,19 @@ fn decode_archive(
                 "archive mount '{target}' file count {fcount} exceeds maximum {MAX_ARCHIVE_FILES_PER_MOUNT}"
             );
         }
+        total_vfs_files = total_vfs_files
+            .checked_add(fcount)
+            .ok_or_else(|| anyhow::anyhow!("archive total VFS file count overflow"))?;
+        if total_vfs_files > MAX_ARCHIVE_TOTAL_VFS_FILES {
+            bail!(
+                "archive total VFS file count {total_vfs_files} exceeds maximum {MAX_ARCHIVE_TOTAL_VFS_FILES}"
+            );
+        }
         let mut files = BTreeMap::new();
         for _ in 0..fcount {
             let rlen = read_u32(bytes, &mut cur)? as usize;
             let rel = String::from_utf8(read_slice(bytes, &mut cur, rlen)?.to_vec())?;
+            validate_vfs_rel_path(&rel)?;
             let dlen = usize::try_from(read_u64(bytes, &mut cur)?)
                 .map_err(|_| anyhow::anyhow!("mount file length exceeds usize::MAX"))?;
             let data = Bytes::copy_from_slice(read_slice(bytes, &mut cur, dlen)?);
@@ -1589,6 +1666,144 @@ mod tests {
         tampered[sig_byte_pos] ^= 0x01;
         let loaded_tampered = load_solid_bundle_bytes(&tampered).unwrap().unwrap();
         assert!(loaded_tampered.verify_mldsa65(&pq_pk).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn solid_004_decode_archive_rejects_traversal_control_chars_and_excess_vfs_files() {
+        let mut modules = BTreeMap::new();
+        modules.insert("entry.solid".to_string(), b"dummy".to_vec());
+        let manifest_raw = "[app]\nname = \"vfs-sec\"\nentry = \"entry.solid\"\n";
+
+        // 1. Invalid `rel` keys
+        for bad_rel in [
+            "../entry.wasm",
+            "a/../b",
+            "./ok.txt",
+            "/leading.txt",
+            "win\\path.txt",
+            "nul\0byte",
+            "ctrl\nchar",
+            "",
+        ] {
+            let mut files = BTreeMap::new();
+            files.insert(bad_rel.to_string(), Bytes::from_static(b"x"));
+            let archive = encode_archive_with_runtimes(
+                manifest_raw,
+                &modules,
+                &[PackedMount {
+                    target: "/public".to_string(),
+                    readonly: true,
+                    files,
+                }],
+                &BTreeMap::new(),
+            );
+            assert!(
+                decode_archive(&archive).is_err(),
+                "decode_archive must reject bad rel '{bad_rel:?}'"
+            );
+        }
+
+        // 2. Invalid `target` paths
+        for bad_target in ["", "/../etc", "/./pub", "a\\b", "bad\0target", "bad\ntarget"] {
+            let archive = encode_archive_with_runtimes(
+                manifest_raw,
+                &modules,
+                &[PackedMount {
+                    target: bad_target.to_string(),
+                    readonly: true,
+                    files: BTreeMap::new(),
+                }],
+                &BTreeMap::new(),
+            );
+            assert!(
+                decode_archive(&archive).is_err(),
+                "decode_archive must reject bad target '{bad_target:?}'"
+            );
+        }
+
+        // 3. > 2,048 total VFS files across mounts rejected
+        let mut f1 = BTreeMap::new();
+        for i in 0..1025 {
+            f1.insert(format!("f_{i}.txt"), Bytes::from_static(b"a"));
+        }
+        let mut f2 = BTreeMap::new();
+        for i in 0..1024 {
+            f2.insert(format!("g_{i}.txt"), Bytes::from_static(b"b"));
+        }
+        let archive_too_many = encode_archive_with_runtimes(
+            manifest_raw,
+            &modules,
+            &[
+                PackedMount {
+                    target: "/m1".to_string(),
+                    readonly: true,
+                    files: f1,
+                },
+                PackedMount {
+                    target: "/m2".to_string(),
+                    readonly: true,
+                    files: f2,
+                },
+            ],
+            &BTreeMap::new(),
+        );
+        assert!(
+            decode_archive(&archive_too_many).is_err(),
+            "decode_archive must reject > 2,048 total VFS files"
+        );
+    }
+
+    #[test]
+    fn solid_014_pure_mldsa65_bundle_fails_closed_on_verify_none_and_corrupted_sig() {
+        let tmp = std::env::temp_dir().join(format!("solid-pkg-pure-pq-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let art = SolidArtifact::build_from_bytes(
+            b"(module (func (export \"run\") (nop)))",
+            "entry",
+            None,
+            None,
+        )
+        .unwrap();
+        fs::write(tmp.join("entry.solid"), art.to_bytes().unwrap()).unwrap();
+        let manifest_path = tmp.join("solid.toml");
+        fs::write(
+            &manifest_path,
+            "[app]\nname = \"pure-pq\"\nentry = \"entry.solid\"\n",
+        )
+        .unwrap();
+
+        let pq_seed = [33u8; 32];
+        let pq_pk = crate::manifest::derive_mldsa65_public_key(&pq_seed);
+        let out_path = tmp.join("pure-pq.solid");
+        let footer = package_bundle_with_pq(&manifest_path, &out_path, None, Some(&pq_seed)).unwrap();
+        assert_eq!(footer.sig_flags, SIG_FLAG_MLDSA65);
+
+        let bytes = fs::read(&out_path).unwrap();
+        let bundle = load_solid_bundle_bytes(&bytes).unwrap().unwrap();
+
+        // verify(None) MUST fail closed for pure ML-DSA-65 signed bundle!
+        assert!(bundle.verify(None).is_err());
+        // verify_policy_with_pq with pinned PQ key succeeds!
+        bundle
+            .verify_policy_with_pq(None, Some(&pq_pk), false, false)
+            .unwrap();
+        // Self-signed verification succeeds for valid signature!
+        bundle.verify_self_signed().unwrap();
+
+        // Corrupt 1 byte in pure ML-DSA-65 signature trailer -> BOTH verify(None) and verify_self_signed() fail!
+        let mut tampered = bytes.clone();
+        let sig_byte_pos = tampered.len() - FOOTER_SIZE - 5;
+        tampered[sig_byte_pos] ^= 0x01;
+        let bundle_tampered = load_solid_bundle_bytes(&tampered).unwrap().unwrap();
+        assert!(bundle_tampered.verify(None).is_err());
+        assert!(bundle_tampered.verify_self_signed().is_err());
+        assert!(bundle_tampered
+            .verify_policy_with_pq(None, Some(&pq_pk), false, false)
+            .is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

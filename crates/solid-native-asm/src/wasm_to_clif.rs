@@ -162,14 +162,23 @@ pub fn parse_core_wasm(wasm: &[u8]) -> Result<ParsedWasmModule> {
             Payload::ImportSection(reader) => {
                 for imp in reader {
                     let imp = imp?;
-                    if let wasmparser::TypeRef::Func(type_idx) = imp.ty {
-                        let shim = classify_wasi_import(imp.module, imp.name);
-                        imports.push(ParsedImport {
-                            module: imp.module.to_string(),
-                            name: imp.name.to_string(),
-                            type_idx,
-                            shim,
-                        });
+                    match imp.ty {
+                        wasmparser::TypeRef::Func(type_idx) => {
+                            let shim = classify_wasi_import(imp.module, imp.name);
+                            imports.push(ParsedImport {
+                                module: imp.module.to_string(),
+                                name: imp.name.to_string(),
+                                type_idx,
+                                shim,
+                            });
+                        }
+                        other => {
+                            bail!(
+                                "non-function import '{}::{}' ({other:?}) is unsupported in solid-native-asm",
+                                imp.module,
+                                imp.name
+                            );
+                        }
                     }
                 }
             }
@@ -1281,7 +1290,10 @@ fn compile_wasm_function(
                 b.def_var(locals[local_index as usize], v);
             }
             Operator::GlobalGet { global_index } => {
-                let gty = wasm_valtype_to_clif(parsed.globals_init[global_index as usize].0)?;
+                let (vt, _) = parsed.globals_init.get(global_index as usize).ok_or_else(|| {
+                    anyhow!("global index {global_index} out of bounds in GlobalGet")
+                })?;
+                let gty = wasm_valtype_to_clif(*vt)?;
                 let mft = mf_trusted(&mut b);
                 let gptr = b.ins().load(types::I64, mft, vmctx, VMCTX_GLOBALS_PTR_OFF as i32);
                 let off = (global_index as i32) * 8;
@@ -1289,6 +1301,9 @@ fn compile_wasm_function(
                 stack.push(v);
             }
             Operator::GlobalSet { global_index } => {
+                if (global_index as usize) >= parsed.globals_init.len() {
+                    bail!("global index {global_index} out of bounds in GlobalSet");
+                }
                 let v = stack.pop().unwrap();
                 let mft = mf_trusted(&mut b);
                 let gptr = b.ins().load(types::I64, mft, vmctx, VMCTX_GLOBALS_PTR_OFF as i32);

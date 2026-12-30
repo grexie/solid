@@ -412,6 +412,7 @@ pub(crate) enum UiModeArg {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
@@ -422,7 +423,7 @@ async fn main() -> Result<()> {
     if let Ok(exe_path) = std::env::current_exe() {
         if let Ok(Some(bundle)) = load_embedded_bundle(&exe_path) {
             let cli_args: Vec<String> = std::env::args().skip(1).collect();
-            return boot_embedded_bundle(bundle, true, cli_args).await;
+            return boot_embedded_bundle(bundle, true, cli_args, false).await;
         }
     }
 
@@ -571,24 +572,31 @@ fn resolve_hosted_endpoint(explicit: Option<String>) -> String {
         .unwrap_or_else(|| deploy::DEFAULT_HOSTED_ENDPOINT.to_string())
 }
 
-pub(crate) fn attach_optional_extensions(supervisor: &Supervisor, ui_mode: UiModeArg) {
+pub(crate) fn attach_optional_extensions(
+    supervisor: &Supervisor,
+    ui_mode: UiModeArg,
+    sandbox: bool,
+) {
     supervisor.add_extension(Arc::new(solid_pkg::SolidLoaderExtension::new()));
     #[cfg(feature = "crypto")]
     {
         supervisor.add_extension(Arc::new(solid_crypto::CryptoExtension::default()));
     }
 
-    let prefer_native = std::env::var("SOLID_PREFER_NATIVE_PLUGINS")
-        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
-        .unwrap_or(false);
+    let prefer_native = !sandbox
+        && std::env::var("SOLID_PREFER_NATIVE_PLUGINS")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+            .unwrap_or(false);
 
     // Discover & lazily initialize native DLL plugins (.dylib / .so / .dll) alongside static built-ins.
     let assets = solid_native_host::NativeAssetRegistry::new();
-    if let Ok(raw_assets) = std::env::var("SOLID_NATIVE_ASSETS") {
-        for entry in raw_assets.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some((id, path)) = entry.split_once('=') {
-                if let Ok(bytes) = std::fs::read(path.trim()) {
-                    assets.register(id.trim(), bytes);
+    if !sandbox {
+        if let Ok(raw_assets) = std::env::var("SOLID_NATIVE_ASSETS") {
+            for entry in raw_assets.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some((id, path)) = entry.split_once('=') {
+                    if let Ok(bytes) = std::fs::read(path.trim()) {
+                        assets.register(id.trim(), bytes);
+                    }
                 }
             }
         }
@@ -596,48 +604,54 @@ pub(crate) fn attach_optional_extensions(supervisor: &Supervisor, ui_mode: UiMod
 
     let mut native_configs: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
-    if let Ok(db_path) = std::env::var("SOLID_DB_PATH") {
-        if !db_path.trim().is_empty() {
-            native_configs.insert(
-                "solid-db".to_string(),
-                serde_json::json!({ "path": db_path }).to_string(),
-            );
+    if !sandbox {
+        if let Ok(db_path) = std::env::var("SOLID_DB_PATH") {
+            if !db_path.trim().is_empty() {
+                native_configs.insert(
+                    "solid-db".to_string(),
+                    serde_json::json!({ "path": db_path }).to_string(),
+                );
+            }
         }
-    }
-    let ui_mode_str = match ui_mode {
-        UiModeArg::Cli => "cli",
-        UiModeArg::Dom => "dom",
-        UiModeArg::Mock => "mock",
-    };
-    native_configs.insert(
-        "solid-ui".to_string(),
-        serde_json::json!({ "mode": ui_mode_str }).to_string(),
-    );
-    if let Ok(gpu_backend) = std::env::var("SOLID_GPU_BACKEND") {
-        if !gpu_backend.trim().is_empty() {
-            native_configs.insert(
-                "solid-gpu".to_string(),
-                serde_json::json!({ "backend": gpu_backend }).to_string(),
-            );
+        let ui_mode_str = match ui_mode {
+            UiModeArg::Cli => "cli",
+            UiModeArg::Dom => "dom",
+            UiModeArg::Mock => "mock",
+        };
+        native_configs.insert(
+            "solid-ui".to_string(),
+            serde_json::json!({ "mode": ui_mode_str }).to_string(),
+        );
+        if let Ok(gpu_backend) = std::env::var("SOLID_GPU_BACKEND") {
+            if !gpu_backend.trim().is_empty() {
+                native_configs.insert(
+                    "solid-gpu".to_string(),
+                    serde_json::json!({ "backend": gpu_backend }).to_string(),
+                );
+            }
         }
-    }
-    if let Ok(allow_models) = std::env::var("SOLID_ONNX_ALLOW_MODELS") {
-        let models: Vec<String> = allow_models
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect();
-        if !models.is_empty() {
-            native_configs.insert(
-                "solid-onnx".to_string(),
-                serde_json::json!({ "allow_models": models }).to_string(),
-            );
+        if let Ok(allow_models) = std::env::var("SOLID_ONNX_ALLOW_MODELS") {
+            let models: Vec<String> = allow_models
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            if !models.is_empty() {
+                native_configs.insert(
+                    "solid-onnx".to_string(),
+                    serde_json::json!({ "allow_models": models }).to_string(),
+                );
+            }
         }
     }
 
     let mut static_interfaces: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let native_host = solid_native_host::NativePluginHost::discover_default(assets).ok();
+    let native_host = if sandbox {
+        None
+    } else {
+        solid_native_host::NativePluginHost::discover_default(assets).ok()
+    };
 
     if let Some(ref nh) = native_host {
         if let Ok(explicit) = std::env::var("SOLID_NATIVE_PLUGINS") {
@@ -713,10 +727,102 @@ pub(crate) fn attach_optional_extensions(supervisor: &Supervisor, ui_mode: UiMod
     }
 }
 
+fn build_cli_supervisor(engine: SolidEngine, sandbox: bool) -> Supervisor {
+    if sandbox {
+        Supervisor::new_with_ceiling(engine, solid_core::CapabilityCeiling::sandboxed())
+    } else {
+        Supervisor::new_root(engine)
+    }
+}
+
+fn build_cli_metering(
+    fuel: Option<u64>,
+    timeout_ms: Option<u64>,
+    epoch_ms: Option<u64>,
+    max_memory: Option<usize>,
+    sandbox: bool,
+) -> MeteringConfig {
+    if sandbox {
+        let ceiling = solid_core::CapabilityCeiling::sandboxed();
+        MeteringConfig {
+            fuel: Some(
+                fuel.map(|f| f.min(ceiling.max_fuel.unwrap_or(f)))
+                    .unwrap_or_else(|| {
+                        ceiling
+                            .max_fuel
+                            .unwrap_or(solid_core::supervisor::DEFAULT_SANDBOXED_MAX_FUEL)
+                    }),
+            ),
+            epoch_interval: Some(Duration::from_millis(epoch_ms.unwrap_or(10))),
+            max_memory_bytes: Some(
+                max_memory
+                    .map(|m| m.min(ceiling.max_memory_bytes.unwrap_or(m)))
+                    .unwrap_or_else(|| {
+                        ceiling
+                            .max_memory_bytes
+                            .unwrap_or(solid_core::supervisor::DEFAULT_SANDBOXED_MAX_MEMORY_BYTES)
+                    }),
+            ),
+        }
+    } else {
+        let epoch_interval = epoch_ms
+            .or_else(|| timeout_ms.map(|_| 10))
+            .map(Duration::from_millis);
+        MeteringConfig {
+            fuel,
+            epoch_interval,
+            max_memory_bytes: max_memory,
+        }
+    }
+}
+
+fn build_cli_run_spec(
+    component: wasmtime::component::Component,
+    guest_args: Vec<String>,
+    sandbox: bool,
+    fuel: Option<u64>,
+    timeout_ms: Option<u64>,
+    max_memory: Option<usize>,
+) -> Result<WorkerSpec> {
+    let (fs_policy, net_policy, env_vars) = if sandbox {
+        (FsPolicy::Deny, NetPolicy::Deny, Vec::new())
+    } else {
+        (
+            FsPolicy::inherit_cwd()?,
+            NetPolicy::InheritRaw,
+            std::env::vars().collect(),
+        )
+    };
+
+    let mut spec = WorkerSpec::from_component(component)
+        .with_args(guest_args)
+        .with_env(env_vars)
+        .with_fs_policy(fs_policy)
+        .with_net_policy(net_policy);
+    if sandbox {
+        spec = spec.with_state_init(|st| {
+            st.insert_extension(solid_native_host::WorkerNativePolicy::new(
+                solid_native_host::NativePolicy::Deny,
+            ));
+        });
+    }
+    if let Some(f) = fuel {
+        spec = spec.with_fuel(f);
+    }
+    if let Some(ms) = timeout_ms {
+        spec = spec.with_timeout(Duration::from_millis(ms));
+    }
+    if let Some(mem) = max_memory {
+        spec = spec.with_max_memory_bytes(mem);
+    }
+    Ok(spec)
+}
+
 async fn boot_embedded_bundle(
     bundle: PackedBundle,
     verify_sig: bool,
     extra_args: Vec<String>,
+    sandbox: bool,
 ) -> Result<()> {
     if verify_sig {
         let mut verified_any = false;
@@ -739,9 +845,19 @@ async fn boot_embedded_bundle(
         }
     }
 
-    let metering = bundle.manifest.metering_config();
+    let mut metering = bundle.manifest.metering_config();
+    if sandbox {
+        let sb = build_cli_metering(
+            metering.fuel,
+            None,
+            metering.epoch_interval.map(|d| d.as_millis() as u64),
+            metering.max_memory_bytes,
+            true,
+        );
+        metering = sb;
+    }
     let engine = SolidEngine::new(metering)?;
-    let supervisor = Supervisor::new_root(engine.clone());
+    let supervisor = build_cli_supervisor(engine.clone(), sandbox);
     let _debug_srv = maybe_start_debug_server(&supervisor, None, None).await?;
 
     let ui_mode = match bundle.manifest.app.mode {
@@ -750,7 +866,7 @@ async fn boot_embedded_bundle(
         AppMode::Gui => UiModeArg::Mock,
         AppMode::Auto => UiModeArg::Cli,
     };
-    attach_optional_extensions(&supervisor, ui_mode);
+    attach_optional_extensions(&supervisor, ui_mode, sandbox);
 
     // Register all embedded child modules.
     for (name, raw) in &bundle.modules {
@@ -767,7 +883,11 @@ async fn boot_embedded_bundle(
 
     let mounts = bundle.build_mount_entries();
     let fs_policy = if mounts.is_empty() {
-        FsPolicy::inherit_cwd()?
+        if sandbox {
+            FsPolicy::Deny
+        } else {
+            FsPolicy::inherit_cwd()?
+        }
     } else {
         FsPolicy::MountTable(mounts)
     };
@@ -775,13 +895,24 @@ async fn boot_embedded_bundle(
     let mut guest_args = vec![bundle.manifest.app.name.clone()];
     guest_args.extend(extra_args);
 
-    let env_vars: Vec<(String, String)> = std::env::vars().collect();
+    let (env_vars, net_policy) = if sandbox {
+        (Vec::new(), NetPolicy::Deny)
+    } else {
+        (std::env::vars().collect(), NetPolicy::InheritRaw)
+    };
 
-    let spec = WorkerSpec::from_component(component.clone())
+    let mut spec = WorkerSpec::from_component(component.clone())
         .with_args(guest_args)
         .with_env(env_vars)
         .with_fs_policy(fs_policy)
-        .with_net_policy(NetPolicy::InheritRaw);
+        .with_net_policy(net_policy);
+    if sandbox {
+        spec = spec.with_state_init(|st| {
+            st.insert_extension(solid_native_host::WorkerNativePolicy::new(
+                solid_native_host::NativePolicy::Deny,
+            ));
+        });
+    }
 
     if supervisor.component_exports_http(&component) {
         let bind_str = std::env::var("PORT")
@@ -910,7 +1041,7 @@ async fn cmd_run(
             },
             pq_signature: None,
         };
-        return boot_embedded_bundle(virtual_bundle, false, args).await;
+        return boot_embedded_bundle(virtual_bundle, false, args, sandbox).await;
     }
 
     let raw = std::fs::read(&input)
@@ -920,22 +1051,15 @@ async fn cmd_run(
     // load and boot the entire bundle in one go!
     if is_solid_bundle(&raw) {
         if let Some(bundle) = load_solid_bundle_bytes(&raw)? {
-            return boot_embedded_bundle(bundle, true, args).await;
+            return boot_embedded_bundle(bundle, true, args, sandbox).await;
         }
     }
 
-    let epoch_interval = epoch_ms
-        .or_else(|| timeout_ms.map(|_| 10))
-        .map(Duration::from_millis);
-    let metering = MeteringConfig {
-        fuel,
-        epoch_interval,
-        max_memory_bytes: max_memory,
-    };
+    let metering = build_cli_metering(fuel, timeout_ms, epoch_ms, max_memory, sandbox);
     let engine = SolidEngine::new(metering)?;
-    let supervisor = Supervisor::new_root(engine.clone());
+    let supervisor = build_cli_supervisor(engine.clone(), sandbox);
     let _debug_srv = maybe_start_debug_server(&supervisor, debug_addr, debug_token).await?;
-    attach_optional_extensions(&supervisor, ui);
+    attach_optional_extensions(&supervisor, ui, sandbox);
 
     let component_bytes = if SolidArtifact::is_solid_envelope(&raw) {
         SolidArtifact::from_bytes(&raw)?.component_bytes
@@ -951,33 +1075,14 @@ async fn cmd_run(
     let mut guest_args = vec![input.display().to_string()];
     guest_args.extend(args);
 
-    let (fs_policy, net_policy) = if sandbox {
-        (FsPolicy::Deny, NetPolicy::Deny)
-    } else {
-        (FsPolicy::inherit_cwd()?, NetPolicy::InheritRaw)
-    };
-
-    let mut spec = WorkerSpec::from_component(component.clone())
-        .with_args(guest_args)
-        .with_env(std::env::vars().collect())
-        .with_fs_policy(fs_policy)
-        .with_net_policy(net_policy);
-    if sandbox {
-        spec = spec.with_state_init(|st| {
-            st.insert_extension(solid_native_host::WorkerNativePolicy::new(
-                solid_native_host::NativePolicy::Deny,
-            ));
-        });
-    }
-    if let Some(f) = fuel {
-        spec = spec.with_fuel(f);
-    }
-    if let Some(ms) = timeout_ms {
-        spec = spec.with_timeout(Duration::from_millis(ms));
-    }
-    if let Some(mem) = max_memory {
-        spec = spec.with_max_memory_bytes(mem);
-    }
+    let spec = build_cli_run_spec(
+        component.clone(),
+        guest_args,
+        sandbox,
+        fuel,
+        timeout_ms,
+        max_memory,
+    )?;
 
     if supervisor.component_exports_http(&component) {
         let addr: SocketAddr = bind
@@ -1035,7 +1140,7 @@ async fn cmd_run_pages_watched(
     let engine = SolidEngine::new(metering)?;
     let supervisor = Supervisor::new_root(engine.clone());
     let _debug_srv = maybe_start_debug_server(&supervisor, debug_addr, debug_token).await?;
-    attach_optional_extensions(&supervisor, UiModeArg::Cli);
+    attach_optional_extensions(&supervisor, UiModeArg::Cli, false);
 
     let component = engine.compile_component(&pages_server_wasm)?;
     let addr: SocketAddr = bind
@@ -1261,24 +1366,17 @@ async fn cmd_run_source_watched(
             .as_ref()
             .and_then(|m| m.metering.max_memory_bytes)
     });
-    let epoch_interval = epoch_ms
-        .or_else(|| {
-            last_good
-                .manifest
-                .as_ref()
-                .and_then(|m| m.metering.epoch_interval_ms)
-        })
-        .or_else(|| effective_timeout_ms.map(|_| 10))
-        .map(Duration::from_millis);
-    let metering = MeteringConfig {
-        fuel: effective_fuel,
-        epoch_interval,
-        max_memory_bytes: effective_max_memory,
-    };
+    let metering = build_cli_metering(
+        effective_fuel,
+        effective_timeout_ms,
+        epoch_ms,
+        effective_max_memory,
+        sandbox,
+    );
     let engine = SolidEngine::new(metering)?;
-    let supervisor = Supervisor::new_root(engine.clone());
+    let supervisor = build_cli_supervisor(engine.clone(), sandbox);
     let _debug_srv = maybe_start_debug_server(&supervisor, debug_addr, debug_token).await?;
-    attach_optional_extensions(&supervisor, ui);
+    attach_optional_extensions(&supervisor, ui, sandbox);
 
     let mut active_component = engine.compile_component(&last_good.component_bytes)?;
 
@@ -1502,17 +1600,24 @@ fn build_watched_worker_spec(
         FsPolicy::inherit_cwd()?
     };
 
-    let net_policy = if sandbox {
-        NetPolicy::Deny
+    let (net_policy, env_vars) = if sandbox {
+        (NetPolicy::Deny, Vec::new())
     } else {
-        NetPolicy::InheritRaw
+        (NetPolicy::InheritRaw, std::env::vars().collect())
     };
 
     let mut spec = WorkerSpec::from_component(component)
         .with_args(guest_args)
-        .with_env(std::env::vars().collect())
+        .with_env(env_vars)
         .with_fs_policy(fs_policy)
         .with_net_policy(net_policy);
+    if sandbox {
+        spec = spec.with_state_init(|st| {
+            st.insert_extension(solid_native_host::WorkerNativePolicy::new(
+                solid_native_host::NativePolicy::Deny,
+            ));
+        });
+    }
     if let Some(f) = fuel {
         spec = spec.with_fuel(f);
     }
@@ -3180,5 +3285,68 @@ mod tests {
         assert!(validate_stub_base_url("https://evil.example -o /tmp/pwn").is_err());
         assert!(validate_stub_base_url("https://").is_err());
         assert!(validate_stub_base_url("https://user@evil.example").is_err());
+    }
+
+    #[tokio::test]
+    async fn solid_015_cli_sandbox_uses_sandboxed_ceiling_and_empty_env() {
+        let metering = build_cli_metering(None, None, None, None, true);
+        let engine = SolidEngine::new(metering).unwrap();
+        let sup = build_cli_supervisor(engine.clone(), true);
+        assert!(!sup.ceiling().allow_host_fs);
+        assert!(!sup.ceiling().allow_raw_net);
+        assert_eq!(
+            sup.ceiling().max_fuel,
+            Some(solid_core::supervisor::DEFAULT_SANDBOXED_MAX_FUEL)
+        );
+        assert_eq!(
+            sup.ceiling().max_memory_bytes,
+            Some(solid_core::supervisor::DEFAULT_SANDBOXED_MAX_MEMORY_BYTES)
+        );
+        assert_eq!(
+            sup.ceiling().max_timeout,
+            Some(solid_core::supervisor::DEFAULT_SANDBOXED_MAX_TIMEOUT)
+        );
+
+        let comp_bytes = SolidArtifact::build_from_bytes(
+            br#"
+            (component
+              (import "wasi:cli/environment@0.2.0" (instance $env
+                (export "get-environment" (func (result (list (tuple string string)))))
+              ))
+              (core module $mem_mod
+                (memory (export "memory") 1 1)
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024)
+              )
+              (core instance $mm (instantiate $mem_mod))
+              (alias core export $mm "memory" (core memory $mem))
+              (alias core export $mm "realloc" (core func $realloc))
+              (alias export $env "get-environment" (func $get_env))
+              (core func $c_env (canon lower (func $get_env) (memory $mem) (realloc $realloc)))
+              (core instance $ce (export "memory" (memory $mem)) (export "get_env" (func $c_env)))
+              (core module $main
+                (import "env" "memory" (memory 1 1))
+                (import "env" "get_env" (func $get_env (param i32)))
+                (func (export "run")
+                  ;; Returns (ptr, len) at offset 64; assert len == 0 (0 host env vars exposed!)
+                  (call $get_env (i32.const 64))
+                  (if (i32.ne (i32.load (i32.const 68)) (i32.const 0)) (then unreachable)))
+              )
+              (core instance $ri (instantiate $main (with "env" (instance $ce))))
+              (func (export "run") (canon lift (core func $ri "run")))
+            )
+            "#,
+            "sandbox-env-test",
+            None,
+            None,
+        )
+        .unwrap()
+        .component_bytes;
+        let comp = engine.compile_component(&comp_bytes).unwrap();
+        let spec = build_cli_run_spec(comp, vec!["test".into()], true, None, None, None).unwrap();
+        assert!(spec.env.is_empty(), "sandboxed spec must have empty env");
+        assert!(matches!(spec.fs_policy, FsPolicy::Deny));
+        assert!(matches!(spec.net_policy, NetPolicy::Deny));
+        let rep = sup.run_component(spec).await.unwrap();
+        assert_eq!(rep.outcome, WorkerOutcome::Completed);
     }
 }

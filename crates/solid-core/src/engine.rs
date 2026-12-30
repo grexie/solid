@@ -204,9 +204,9 @@ impl SolidEngine {
     /// Validates raw Wasm/component bytes against this engine's `ChainConfig` (or default `ChainConfig`).
     pub fn validate_chain_component(&self, wasm_bytes: &[u8]) -> SolidResult<()> {
         if let Some(cfg) = &self.chain_config {
-            validate_chain_wasm(wasm_bytes, cfg)
+            validate_chain_wasm(wasm_bytes, cfg).map(|_| ())
         } else {
-            validate_chain_wasm(wasm_bytes, &ChainConfig::default())
+            validate_chain_wasm(wasm_bytes, &ChainConfig::default()).map(|_| ())
         }
     }
 
@@ -237,8 +237,8 @@ impl SolidEngine {
     /// deterministic call-depth / bulk-memory / growth fuel instrumentation before compiling.
     pub fn compile_component(&self, wasm_bytes: &[u8]) -> SolidResult<Component> {
         if let Some(cfg) = &self.chain_config {
-            validate_chain_wasm(wasm_bytes, cfg)?;
-            let instrumented = instrument_chain_wasm(wasm_bytes, cfg)?;
+            let core_instances = validate_chain_wasm(wasm_bytes, cfg)?;
+            let instrumented = instrument_chain_wasm(wasm_bytes, cfg, core_instances)?;
             return Component::new(&self.engine, &instrumented)
                 .map_err(|e| SolidError::Compile(e.to_string()));
         }
@@ -250,8 +250,8 @@ impl SolidEngine {
     /// call-depth and bulk-memory/grow fuel instrumentation, and compiles into a `Component`.
     pub fn compile_chain_component(&self, wasm_bytes: &[u8]) -> SolidResult<Component> {
         let cfg = self.chain_config.clone().unwrap_or_default();
-        validate_chain_wasm(wasm_bytes, &cfg)?;
-        let instrumented = instrument_chain_wasm(wasm_bytes, &cfg)?;
+        let core_instances = validate_chain_wasm(wasm_bytes, &cfg)?;
+        let instrumented = instrument_chain_wasm(wasm_bytes, &cfg, core_instances)?;
         Component::new(&self.engine, &instrumented)
             .map_err(|e| SolidError::Compile(e.to_string()))
     }

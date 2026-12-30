@@ -63,6 +63,8 @@ pub const MAX_INTERVAL_REPORTS: usize = 16;
 pub const MIN_WIT_INTERVAL_MS: u64 = 100;
 /// Maximum interval (ms) permitted for `spawn_interval` (24 hours; prevents `tokio::time::interval` overflow panics).
 pub const MAX_WIT_INTERVAL_MS: u64 = 86_400_000;
+/// Maximum ticks pre-debited and allowed for a guest-spawned `spawn_interval` (`SOLID-009`).
+pub const MAX_WIT_INTERVAL_TICKS: u64 = 16;
 /// Maximum single IPC message payload size (64 KiB).
 pub const MAX_IPC_MESSAGE_BYTES: usize = 64 * 1024;
 const MAX_HTTP_CONNS: usize = 256;
@@ -80,6 +82,25 @@ fn min_opt<T: Ord + Copy>(a: Option<T>, b: Option<T>) -> Option<T> {
     match (a, b) {
         (Some(x), Some(y)) => Some(x.min(y)),
         (x, y) => x.or(y),
+    }
+}
+
+fn allowlist_socket_addr_allowed(
+    rules: &[NetRule],
+    addr: std::net::SocketAddr,
+    addr_use: wasmtime_wasi::sockets::SocketAddrUse,
+) -> bool {
+    if !matches!(addr_use, wasmtime_wasi::sockets::SocketAddrUse::TcpConnect) {
+        return false;
+    }
+    let ip = addr.ip();
+    let port = addr.port();
+    if is_blocked_ssrf_ip(ip) {
+        rules
+            .iter()
+            .any(|r| r.is_explicit_ip() && r.matches_ip_port(ip, port))
+    } else {
+        rules.iter().any(|r| r.matches_socket_addr(&addr))
     }
 }
 
@@ -159,6 +180,24 @@ pub fn consume_host_fuel(
             store.data_mut().host_fuel_charged.saturating_add(cost);
     }
     Ok(())
+}
+
+/// Refunds previously pre-debited host fuel back to a worker's `Store` (e.g., when a child spawn fails).
+pub fn refund_host_fuel(store: &mut StoreContextMut<'_, WorkerState>, amount: u64) {
+    if amount == 0 {
+        return;
+    }
+    if let Ok(rem) = store.get_fuel() {
+        let next = rem.saturating_add(amount);
+        let _ = store.set_fuel(next);
+        store
+            .data()
+            .control
+            .last_store_fuel
+            .store(next, Ordering::Release);
+    }
+    store.data_mut().host_fuel_charged = store.data().host_fuel_charged.saturating_sub(amount);
+    store.data_mut().out_of_fuel = false;
 }
 
 /// Upper bound of capabilities a supervisor may grant to child workers (Privilege Attenuation).
@@ -653,12 +692,38 @@ impl WorkerState {
             control: self.control.clone(),
         }
     }
+
+    /// Returns the remaining wall-clock timeout before this worker's epoch deadline, if any (`SOLID-009`).
+    pub fn remaining_timeout(&self, sup: &Supervisor) -> Option<Duration> {
+        let dl = self.control.deadline_epoch.load(Ordering::Acquire);
+        if dl == u64::MAX {
+            return None;
+        }
+        let cur = sup.engine.current_epoch();
+        let rem_ticks = dl.saturating_sub(cur);
+        sup.engine
+            .metering()
+            .epoch_interval
+            .map(|iv| iv.saturating_mul(rem_ticks.min(u32::MAX as u64) as u32))
+    }
 }
 
 impl Drop for WorkerState {
     fn drop(&mut self) {
-        // Cancel and immediately wake any child interval timers spawned by this worker when it exits/drops.
+        // Cascade-cancel all spawned child workers AND interval timers when this worker exits/drops (`SOLID-009`).
         if let Some(ref sup) = self.supervisor {
+            let workers = sup
+                .registry
+                .workers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for ctrl in workers.values() {
+                if ctrl.current_state() == WorkerStateKind::Running {
+                    ctrl.request_cancel();
+                }
+            }
+            drop(workers);
+
             let mut intervals = sup
                 .registry
                 .intervals
@@ -1391,16 +1456,8 @@ impl Supervisor {
                     .allow_tcp(true)
                     .allow_udp(false)
                     .allow_ip_name_lookup(false)
-                    .socket_addr_check(move |addr, _use| {
-                        let ip = addr.ip();
-                        let port = addr.port();
-                        let allowed = if is_blocked_ssrf_ip(ip) {
-                            rules_owned
-                                .iter()
-                                .any(|r| r.is_explicit_ip() && r.matches_ip_port(ip, port))
-                        } else {
-                            rules_owned.iter().any(|r| r.matches_socket_addr(&addr))
-                        };
+                    .socket_addr_check(move |addr, addr_use| {
+                        let allowed = allowlist_socket_addr_allowed(&rules_owned, addr, addr_use);
                         Box::pin(async move { allowed })
                     });
             }
@@ -1600,6 +1657,10 @@ impl Supervisor {
             let _active_guard = active_guard;
             let started = Instant::now();
             let run_result: wasmtime::Result<()> = async {
+                if control_clone.cancelled.load(Ordering::Acquire) {
+                    store.data_mut().cancelled = true;
+                    return Err(wasmtime::Error::msg("cancelled"));
+                }
                 let exports_cli_run = component
                     .component_type()
                     .exports(store.engine())
@@ -1735,6 +1796,17 @@ impl Supervisor {
     /// Repeatedly spawns a worker on a fixed interval until cancelled, enforcing per-run
     /// fuel and timeout budgets.
     pub fn spawn_interval(&self, spec: WorkerSpec, every: Duration) -> SolidResult<IntervalHandle> {
+        self.spawn_interval_with_max_ticks(spec, every, None)
+    }
+
+    /// Repeatedly spawns a worker on a fixed interval up to `max_ticks` times (or until cancelled),
+    /// enforcing per-run fuel and timeout budgets (`SOLID-009`).
+    pub fn spawn_interval_with_max_ticks(
+        &self,
+        spec: WorkerSpec,
+        every: Duration,
+        max_ticks: Option<u64>,
+    ) -> SolidResult<IntervalHandle> {
         self.ceiling.validate_worker(&spec)?;
         let clamped_every = every
             .max(Duration::from_millis(1))
@@ -1765,7 +1837,13 @@ impl Supervisor {
         let join = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(clamped_every);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut dispatched: u64 = 0;
             while !cancelled_c.load(Ordering::Acquire) {
+                if let Some(limit) = max_ticks {
+                    if dispatched >= limit {
+                        break;
+                    }
+                }
                 tokio::select! {
                     _ = cancel_notify_c.notified() => break,
                     _ = ticker.tick() => {}
@@ -1773,6 +1851,12 @@ impl Supervisor {
                 if cancelled_c.load(Ordering::Acquire) {
                     break;
                 }
+                if let Some(limit) = max_ticks {
+                    if dispatched >= limit {
+                        break;
+                    }
+                }
+                dispatched += 1;
                 let report = match supervisor.spawn(compiled_spec.clone()) {
                     Ok(handle) => {
                         let rep = handle.wait().await;
@@ -2575,24 +2659,50 @@ fn add_supervisor_control_to_linker(linker: &mut Linker<WorkerState>) -> wasmtim
                     Ok(v) => v,
                     Err(e) => return Ok((Err(e),)),
                 };
-                // Debit initial interval fuel grant from parent so intervals cannot conjure fuel (`SOLID-015`).
-                if let Some(cf) = child_fuel {
-                    if consume_host_fuel(&mut store, cf).is_err() {
+                // Debit `child_fuel * max_ticks` upfront from parent so intervals cannot conjure fuel (`SOLID-009`, `SOLID-015`).
+                let max_ticks = {
+                    let time_cap = min_opt(
+                        sup.ceiling.max_timeout,
+                        store.data().remaining_timeout(&sup),
+                    );
+                    match time_cap {
+                        Some(t) => ((t.as_millis() as u64) / interval_ms)
+                            .saturating_add(1)
+                            .min(MAX_WIT_INTERVAL_TICKS),
+                        None => MAX_WIT_INTERVAL_TICKS,
+                    }
+                };
+                let pre_debit = if let Some(cf) = child_fuel {
+                    let Some(total) = cf.checked_mul(max_ticks) else {
+                        return Ok((Err(
+                            "spawn_interval fuel budget overflow".to_string(),
+                        ),));
+                    };
+                    if let Ok(parent_rem) = store.get_fuel() {
+                        if total > parent_rem {
+                            return Ok((Err(
+                                "insufficient parent fuel for spawn_interval".to_string(),
+                            ),));
+                        }
+                    }
+                    if consume_host_fuel(&mut store, total).is_err() {
                         return Ok((Err(
                             "insufficient parent fuel for spawn_interval".to_string(),
                         ),));
                     }
-                }
-                match sup.spawn_interval(wspec, Duration::from_millis(interval_ms)) {
+                    Some(total)
+                } else {
+                    None
+                };
+                match sup.spawn_interval_with_max_ticks(
+                    wspec,
+                    Duration::from_millis(interval_ms),
+                    Some(max_ticks),
+                ) {
                     Ok(handle) => Ok((Ok(handle.id()),)),
                     Err(e) => {
-                        if let Some(cf) = child_fuel {
-                            if let Ok(rem) = store.get_fuel() {
-                                let _ = store.set_fuel(rem.saturating_add(cf));
-                            }
-                            store.data_mut().host_fuel_charged =
-                                store.data().host_fuel_charged.saturating_sub(cf);
-                            store.data_mut().out_of_fuel = false;
+                        if let Some(total) = pre_debit {
+                            refund_host_fuel(&mut store, total);
                         }
                         Ok((Err(e.to_string()),))
                     }
@@ -2692,7 +2802,13 @@ fn add_supervisor_control_to_linker(linker: &mut Linker<WorkerState>) -> wasmtim
                     }
                 }
                 if let Some(target) = sup.engine.deadline_epoch_for(requested) {
-                    ctrl.deadline_epoch.store(target, Ordering::Release);
+                    let parent_dl = store.data().control.deadline_epoch.load(Ordering::Acquire);
+                    let clamped_target = if parent_dl != u64::MAX {
+                        target.min(parent_dl)
+                    } else {
+                        target
+                    };
+                    ctrl.deadline_epoch.store(clamped_target, Ordering::Release);
                 }
                 Ok((Ok(()),))
             })
@@ -3764,5 +3880,292 @@ mod tests {
             err.to_string().contains("max_response_bytes"),
             "expected max_response_bytes error, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn solid_015_allowlist_denies_tcp_bind() {
+        // 1. Direct SocketAddrUse policy check: AllowList permits only TcpConnect to matched rules,
+        //    never TcpBind / TcpBindAny / UDP uses.
+        let rules = vec![NetRule::new("127.0.0.1", Some(8080)), NetRule::new("93.184.216.34", Some(443))];
+        let loopback_8080: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let pub_443: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
+        assert!(!allowlist_socket_addr_allowed(
+            &rules,
+            loopback_8080,
+            wasmtime_wasi::sockets::SocketAddrUse::TcpBind
+        ));
+        assert!(!allowlist_socket_addr_allowed(
+            &rules,
+            pub_443,
+            wasmtime_wasi::sockets::SocketAddrUse::TcpBind
+        ));
+        assert!(!allowlist_socket_addr_allowed(
+            &rules,
+            pub_443,
+            wasmtime_wasi::sockets::SocketAddrUse::UdpBind
+        ));
+        assert!(allowlist_socket_addr_allowed(
+            &rules,
+            loopback_8080,
+            wasmtime_wasi::sockets::SocketAddrUse::TcpConnect
+        ));
+        assert!(allowlist_socket_addr_allowed(
+            &rules,
+            pub_443,
+            wasmtime_wasi::sockets::SocketAddrUse::TcpConnect
+        ));
+
+        // 2. End-to-end component execution verifying wasi:sockets TcpSocket::start-bind fails
+        //    with error-code::access-denied under NetPolicy::AllowList.
+        let tcp_bind_wat = r#"
+            (component
+              (import "wasi:sockets/network@0.2.0" (instance $net
+                (export "network" (type $network (sub resource)))
+                (type $error-code-t (enum "unknown" "access-denied" "not-supported" "invalid-argument" "out-of-memory" "timeout" "concurrency-conflict" "not-in-progress" "would-block" "invalid-state" "new-socket-limit" "address-not-bindable" "address-in-use" "remote-unreachable" "connection-refused" "connection-reset" "connection-aborted" "datagram-too-large" "name-unresolvable" "temporary-resolver-failure" "permanent-resolver-failure"))
+                (export "error-code" (type $error-code (eq $error-code-t)))
+                (type $ipv4-sa-t (record (field "port" u16) (field "address" (tuple u8 u8 u8 u8))))
+                (export "ipv4-socket-address" (type $ipv4-sa (eq $ipv4-sa-t)))
+                (type $ipv6-sa-t (record (field "port" u16) (field "flow-info" u32) (field "address" (tuple u16 u16 u16 u16 u16 u16 u16 u16)) (field "scope-id" u32)))
+                (export "ipv6-socket-address" (type $ipv6-sa (eq $ipv6-sa-t)))
+                (type $ip-sa-t (variant (case "ipv4" $ipv4-sa) (case "ipv6" $ipv6-sa)))
+                (export "ip-socket-address" (type $ip-sa (eq $ip-sa-t)))
+                (type $af-t (enum "ipv4" "ipv6"))
+                (export "ip-address-family" (type $af (eq $af-t)))
+              ))
+              (alias export $net "network" (type $net_nw))
+              (alias export $net "error-code" (type $net_ec))
+              (alias export $net "ip-socket-address" (type $net_sa))
+              (alias export $net "ip-address-family" (type $net_af))
+              (import "wasi:sockets/instance-network@0.2.0" (instance $inet
+                (export "network" (type $nw (eq $net_nw)))
+                (export "instance-network" (func (result (own $nw))))
+              ))
+              (import "wasi:sockets/tcp@0.2.0" (instance $tcp
+                (export "network" (type $nw (eq $net_nw)))
+                (export "error-code" (type $ec (eq $net_ec)))
+                (export "ip-socket-address" (type $sa (eq $net_sa)))
+                (export "tcp-socket" (type $sock (sub resource)))
+                (export "[method]tcp-socket.start-bind" (func (param "self" (borrow $sock)) (param "network" (borrow $nw)) (param "local-address" $sa) (result (result (error $ec)))))
+              ))
+              (alias export $tcp "tcp-socket" (type $tcp_sock))
+              (import "wasi:sockets/tcp-create-socket@0.2.0" (instance $tcs
+                (export "ip-address-family" (type $af (eq $net_af)))
+                (export "error-code" (type $ec (eq $net_ec)))
+                (export "tcp-socket" (type $sk (eq $tcp_sock)))
+                (export "create-tcp-socket" (func (param "address-family" $af) (result (result (own $sk) (error $ec)))))
+              ))
+              (core module $m
+                (memory (export "memory") 1 1)
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024)
+              )
+              (core instance $mi (instantiate $m))
+              (alias core export $mi "memory" (core memory $mem))
+              (alias core export $mi "realloc" (core func $realloc))
+              (alias export $inet "instance-network" (func $f_net))
+              (alias export $tcs "create-tcp-socket" (func $f_create))
+              (alias export $tcp "[method]tcp-socket.start-bind" (func $f_bind))
+              (core func $c_net (canon lower (func $f_net)))
+              (core func $c_create (canon lower (func $f_create) (memory $mem) (realloc $realloc)))
+              (core func $c_bind (canon lower (func $f_bind) (memory $mem) (realloc $realloc)))
+              (core instance $env
+                (export "memory" (memory $mem))
+                (export "net" (func $c_net))
+                (export "create" (func $c_create))
+                (export "bind" (func $c_bind)))
+              (core module $main
+                (import "env" "memory" (memory 1 1))
+                (import "env" "net" (func $net (result i32)))
+                (import "env" "create" (func $create (param i32 i32)))
+                (import "env" "bind" (func $bind (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+                (func (export "run")
+                  (local $n i32)
+                  (local $s i32)
+                  (call $net)
+                  local.set $n
+                  (call $create (i32.const 0) (i32.const 64))
+                  (if (i32.ne (i32.load8_u (i32.const 64)) (i32.const 0)) (then unreachable))
+                  (local.set $s (i32.load (i32.const 68)))
+                  (call $bind
+                    (local.get $s) (local.get $n)
+                    (i32.const 0) (i32.const 0) (i32.const 127) (i32.const 0) (i32.const 0) (i32.const 1)
+                    (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
+                    (i32.const 128))
+                  ;; Must fail with Err (tag == 1) and error-code == 1 (access-denied)!
+                  (if (i32.ne (i32.load8_u (i32.const 128)) (i32.const 1)) (then unreachable))
+                  (if (i32.ne (i32.load8_u (i32.const 129)) (i32.const 1)) (then unreachable)))
+              )
+              (core instance $ri (instantiate $main (with "env" (instance $env))))
+              (func (export "run") (canon lift (core func $ri "run")))
+            )
+        "#;
+        let comp = wat::parse_str(tcp_bind_wat).unwrap();
+        let engine = SolidEngine::new(MeteringConfig::default().with_fuel(1_000_000)).unwrap();
+        if let Err(e) = wasmtime::component::Component::new(engine.engine(), &comp) {
+            panic!("Component::new failed: {e:#}");
+        }
+        let sup = Supervisor::new_root(engine);
+        let rep = sup.run_component(
+            WorkerSpec::from_bytes(comp)
+                .with_net_policy(NetPolicy::AllowList(vec![NetRule::new("127.0.0.1", None)]))
+                .with_fuel(1_000_000),
+        ).await.unwrap();
+        assert_eq!(rep.outcome, WorkerOutcome::Completed, "TcpBind must be denied under AllowList: {:?}", rep.outcome);
+    }
+
+    #[tokio::test]
+    async fn solid_009_spawn_interval_predebits_and_set_deadline_clamps_and_drop_cascades() {
+        // 1. spawn-interval must pre-debit `child_fuel * MAX_WIT_INTERVAL_TICKS` so a 100k-fuel
+        //    parent cannot spawn an interval whose child_fuel * max_ticks > 100k!
+        let engine = SolidEngine::new(
+            MeteringConfig::default()
+                .with_fuel(200_000)
+                .with_epoch_interval(Duration::from_millis(10)),
+        )
+        .unwrap();
+        let sup = Supervisor::new_with_ceiling(engine, CapabilityCeiling::sandboxed())
+            .with_supervisor_control(true);
+
+        let child_comp = wat::parse_str(
+            r#"
+            (component
+              (core module $m
+                (func (export "run")
+                  (loop $inf br $inf))
+              )
+              (core instance $i (instantiate $m))
+              (func (export "run") (canon lift (core func $i "run")))
+            )
+            "#,
+        )
+        .unwrap();
+        sup.register_module_bytes("child", &child_comp).unwrap();
+
+        let interval_wat = wat::parse_str(
+            r#"
+            (component
+              (import "solid:supervisor/control@0.1.0" (instance $ctrl
+                (type $spec_def (record
+                  (field "module-name" string)
+                  (field "args" (list string))
+                  (field "fuel" (option u64))
+                  (field "timeout-ms" (option u64))
+                  (field "max-memory-bytes" (option u64))))
+                (export "worker-spec" (type $spec (eq $spec_def)))
+                (export "spawn-interval" (func (param "spec" $spec) (param "interval-ms" u64) (result (result u64 (error string)))))
+                (export "spawn" (func (param "spec" $spec) (result (result u64 (error string)))))
+                (export "set-deadline" (func (param "worker-id" u64) (param "timeout-ms" u64) (result (result (error string)))))
+              ))
+              (core module $mem_mod
+                (memory (export "memory") 1 2)
+                (global $bump (mut i32) (i32.const 1024))
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+                  (local $ptr i32)
+                  global.get $bump
+                  local.tee $ptr
+                  local.get 3
+                  i32.add
+                  i32.const 16
+                  i32.add
+                  global.set $bump
+                  local.get $ptr)
+              )
+              (core instance $mm (instantiate $mem_mod))
+              (alias core export $mm "memory" (core memory $mem))
+              (alias core export $mm "realloc" (core func $realloc))
+              (alias export $ctrl "spawn-interval" (func $si_fn))
+              (alias export $ctrl "spawn" (func $sp_fn))
+              (alias export $ctrl "set-deadline" (func $sd_fn))
+              (core func $lower_si (canon lower (func $si_fn) (memory $mem) (realloc $realloc)))
+              (core func $lower_sp (canon lower (func $sp_fn) (memory $mem) (realloc $realloc)))
+              (core func $lower_sd (canon lower (func $sd_fn) (memory $mem) (realloc $realloc)))
+              (core instance $env
+                (export "memory" (memory $mem))
+                (export "si" (func $lower_si))
+                (export "sp" (func $lower_sp))
+                (export "sd" (func $lower_sd)))
+              (core module $main
+                (import "env" "memory" (memory 1 2))
+                (import "env" "si" (func $si (param i32 i32 i32 i32 i32 i64 i32 i64 i32 i64 i64 i32)))
+                (import "env" "sp" (func $sp (param i32 i32 i32 i32 i32 i64 i32 i64 i32 i64 i32)))
+                (import "env" "sd" (func $sd (param i64 i64 i32)))
+                (data (i32.const 16) "child")
+                (func (export "run")
+                  ;; Try spawn-interval(fuel=20_000, interval=100ms): 20_000 * 16 = 320_000 > 100k parent fuel -> MUST return Err (tag == 1)!
+                  (call $si
+                    (i32.const 16) (i32.const 5)
+                    (i32.const 0) (i32.const 0)
+                    (i32.const 1) (i64.const 20000)
+                    (i32.const 0) (i64.const 0)
+                    (i32.const 0) (i64.const 0)
+                    (i64.const 100)
+                    (i32.const 64))
+                  (if (i32.eqz (i32.load8_u (i32.const 64))) (then unreachable))
+
+                  ;; Spawn a single child (fuel=20_000) and call set-deadline(child, 5000ms) while parent timeout is 500ms;
+                  ;; child deadline will be clamped to parent's remaining deadline, and when parent returns/drops,
+                  ;; WorkerState::drop cascade-cancels the child!
+                  (call $sp
+                    (i32.const 16) (i32.const 5)
+                    (i32.const 0) (i32.const 0)
+                    (i32.const 1) (i64.const 20000)
+                    (i32.const 0) (i64.const 0)
+                    (i32.const 0) (i64.const 0)
+                    (i32.const 96))
+                  (if (i32.ne (i32.load8_u (i32.const 96)) (i32.const 0)) (then unreachable))
+                  (call $sd (i64.load (i32.const 104)) (i64.const 5000) (i32.const 128))
+                  (if (i32.ne (i32.load8_u (i32.const 128)) (i32.const 0)) (then unreachable)))
+              )
+              (core instance $ri (instantiate $main (with "env" (instance $env))))
+              (func (export "run") (canon lift (core func $ri "run")))
+            )
+            "#,
+        )
+        .unwrap();
+
+        let rep = sup
+            .run_component(
+                WorkerSpec::from_bytes(interval_wat)
+                    .with_fuel(100_000)
+                    .with_timeout(Duration::from_millis(500)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep.outcome, WorkerOutcome::Completed);
+
+        // 2. Verify WorkerState::drop directly cascade-cancels spawned child workers!
+        let child_sup = sup.isolated_child();
+        let child_handle = child_sup
+            .spawn(WorkerSpec::from_named("child").with_fuel(10_000_000))
+            .unwrap();
+        let child_ctrl = child_sup
+            .registry
+            .workers
+            .lock()
+            .unwrap()
+            .get(&child_handle.id())
+            .cloned()
+            .unwrap();
+
+        let (_tx1, rx1) = mpsc::channel(4);
+        let (tx2, _rx2) = mpsc::channel(4);
+        let (mut store, _, _, _) = sup
+            .build_store(
+                &WorkerSpec::from_bytes(vec![])
+                    .with_fuel(100_000)
+                    .with_timeout(Duration::from_millis(100)),
+                Arc::new(WorkerControl::new(Some(100_000), None)),
+                rx1,
+                tx2,
+            )
+            .unwrap();
+        store.data_mut().supervisor = Some(child_sup);
+        assert!(!child_ctrl.cancelled.load(Ordering::Acquire));
+        drop(store);
+        assert!(
+            child_ctrl.cancelled.load(Ordering::Acquire),
+            "WorkerState::drop must cascade-cancel spawned child workers"
+        );
+        let child_rep = child_handle.wait().await;
+        assert_eq!(child_rep.outcome, WorkerOutcome::Cancelled);
     }
 }

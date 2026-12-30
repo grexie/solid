@@ -277,7 +277,7 @@ impl SolidArtifact {
             .context("ML-DSA-65 signature verification failed for .solid artifact")
     }
 
-    fn verify_payload_hashes(&self) -> Result<()> {
+    pub(crate) fn verify_payload_hashes(&self) -> Result<()> {
         let actual_comp = hex::encode(Sha256::digest(&self.component_bytes));
         if actual_comp != self.metadata.component_sha256 {
             bail!(

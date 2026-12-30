@@ -19,12 +19,14 @@ use wasmparser::{
 /// Maximum total functions permitted across a chain-mode module/component (anti-compile-bomb).
 pub const MAX_CHAIN_FUNCTIONS: usize = 4096;
 /// Maximum total locals permitted per function in chain mode (`SOLID-007`, anti-compile-bomb).
-/// Sized with `MAX_CHAIN_CALL_DEPTH` and `DEFAULT_MAX_CORE_INSTANCES_PER_COMPONENT` so even
-/// worst-case mutual recursion across all core instances stays strictly below `max_wasm_stack / 2`
-/// (`4 * 256 * (256 + 64) * 8 = 2.50 MiB < 4 MiB`).
+/// Sized with `MAX_CHAIN_CALL_DEPTH`, `MAX_CHAIN_OPERAND_STACK_DEPTH`, and
+/// `DEFAULT_MAX_CORE_INSTANCES_PER_COMPONENT` so even worst-case mutual recursion across all
+/// core instances stays strictly below `max_wasm_stack / 4`.
 pub const MAX_CHAIN_LOCALS_PER_FUNC: u32 = 256;
 /// Maximum parameters (or results) permitted per function in chain mode (`SOLID-007`).
 pub const MAX_CHAIN_PARAMS_PER_FUNC: u32 = 64;
+/// Hard cap on abstract Wasm operand-stack depth per function in chain mode (`SOLID-001`).
+pub const MAX_CHAIN_OPERAND_STACK_DEPTH: u32 = 256;
 /// Default deterministic Wasm-level call depth ceiling in chain mode (`SOLID-007`).
 pub const MAX_CHAIN_CALL_DEPTH: u32 = 256;
 /// Default maximum instantiated core instances per component (`SOLID-009`, Grok `SOLID-001`).
@@ -236,15 +238,17 @@ impl ChainConfig {
     }
 
     /// Returns the component-wide deterministic call-depth ceiling clamped so that even if every
-    /// frame uses maximum locals (`MAX_CHAIN_LOCALS_PER_FUNC`) and parameters (`max_params_per_func`),
-    /// worst-case native Cranelift stack usage (16 B/slot + 512 B fixed frame overhead) stays
-    /// strictly below `max_wasm_stack / 4` (4x cross-arch headroom on `x86_64` and `aarch64`, `SOLID-004`).
+    /// frame uses maximum locals (`MAX_CHAIN_LOCALS_PER_FUNC`), parameters (`max_params_per_func`),
+    /// and operand stack (`MAX_CHAIN_OPERAND_STACK_DEPTH`), worst-case native Cranelift stack usage
+    /// (16 B/slot + 512 B fixed frame overhead) stays strictly below `max_wasm_stack / 4` (4x
+    /// cross-arch headroom on `x86_64` and `aarch64`, `SOLID-001`, `SOLID-004`).
     pub fn effective_max_call_depth(&self) -> u32 {
         if self.max_call_depth == 0 {
             return 0;
         }
         let slots_per_frame = (MAX_CHAIN_LOCALS_PER_FUNC as u64)
             .saturating_add(self.max_params_per_func as u64)
+            .saturating_add(MAX_CHAIN_OPERAND_STACK_DEPTH as u64)
             .max(1);
         let worst_bytes_per_frame = slots_per_frame
             .saturating_mul(CRANELIFT_BYTES_PER_SLOT)
@@ -313,13 +317,19 @@ fn check_component_val_type(ty: &ComponentValType, integer_only: bool) -> SolidR
     Ok(())
 }
 
-/// Strict allow-list of deterministic integer-only WebAssembly operators permitted in Chain Mode.
+/// Strict allow-list of deterministic WebAssembly operators permitted in Chain Mode (`SOLID-010`).
 ///
-/// Any floating-point, SIMD, relaxed-SIMD, threads/atomic, exception-handling, GC, tail-call,
-/// or unknown future operator is rejected by default.
-fn validate_integer_operator(op: &Operator<'_>, allow_bulk_memory: bool) -> SolidResult<()> {
+/// Always rejects `TableFill`/`TableCopy`/`TableInit`, rejects `MemoryFill`/`MemoryCopy`/`MemoryInit`
+/// unless `allow_bulk_memory` is true, and always rejects SIMD, relaxed-SIMD, threads/atomics,
+/// exception-handling, GC, tail-call, or unknown future operators. Floating-point opcodes and
+/// float block/select types are gated strictly on `integer_only`.
+fn validate_chain_operator(
+    op: &Operator<'_>,
+    integer_only: bool,
+    allow_bulk_memory: bool,
+) -> SolidResult<()> {
     match op {
-        // Control flow (must have integer or empty block type)
+        // Control flow (must have integer or empty block type when integer_only is true)
         Operator::Unreachable
         | Operator::Nop
         | Operator::Else
@@ -337,12 +347,12 @@ fn validate_integer_operator(op: &Operator<'_>, allow_bulk_memory: bool) -> Soli
         | Operator::Loop { blockty }
         | Operator::If { blockty } => match blockty {
             BlockType::Empty | BlockType::FuncType(_) => Ok(()),
-            BlockType::Type(vt) => check_val_type(*vt, "block type", true),
+            BlockType::Type(vt) => check_val_type(*vt, "block type", integer_only),
         },
 
-        Operator::TypedSelect { ty } => check_val_type(*ty, "typed select", true),
+        Operator::TypedSelect { ty } => check_val_type(*ty, "typed select", integer_only),
 
-        // Locals, globals, tables (bulk table ops TableFill/TableCopy/TableInit rejected to prevent O(N) single-fuel DoS)
+        // Locals, globals, tables (bulk table ops TableFill/TableCopy/TableInit ALWAYS rejected to prevent O(N) single-fuel DoS)
         Operator::LocalGet { .. }
         | Operator::LocalSet { .. }
         | Operator::LocalTee { .. }
@@ -357,7 +367,7 @@ fn validate_integer_operator(op: &Operator<'_>, allow_bulk_memory: bool) -> Soli
         | Operator::RefIsNull
         | Operator::RefFunc { .. } => Ok(()),
 
-        // Integer memory load/store (bulk memory ops MemoryFill/MemoryCopy/MemoryInit rejected to prevent O(N) single-fuel DoS)
+        // Memory load/store (bulk memory ops MemoryFill/MemoryCopy/MemoryInit gated on allow_bulk_memory)
         Operator::I32Load { .. }
         | Operator::I64Load { .. }
         | Operator::I32Load8S { .. }
@@ -459,19 +469,319 @@ fn validate_integer_operator(op: &Operator<'_>, allow_bulk_memory: bool) -> Soli
         | Operator::I64Extend16S
         | Operator::I64Extend32S => Ok(()),
 
+        // Floating-point opcodes (permitted ONLY when integer_only == false)
+        Operator::F32Load { .. }
+        | Operator::F64Load { .. }
+        | Operator::F32Store { .. }
+        | Operator::F64Store { .. }
+        | Operator::F32Const { .. }
+        | Operator::F64Const { .. }
+        | Operator::F32Eq
+        | Operator::F32Ne
+        | Operator::F32Lt
+        | Operator::F32Gt
+        | Operator::F32Le
+        | Operator::F32Ge
+        | Operator::F64Eq
+        | Operator::F64Ne
+        | Operator::F64Lt
+        | Operator::F64Gt
+        | Operator::F64Le
+        | Operator::F64Ge
+        | Operator::F32Abs
+        | Operator::F32Neg
+        | Operator::F32Ceil
+        | Operator::F32Floor
+        | Operator::F32Trunc
+        | Operator::F32Nearest
+        | Operator::F32Sqrt
+        | Operator::F32Add
+        | Operator::F32Sub
+        | Operator::F32Mul
+        | Operator::F32Div
+        | Operator::F32Min
+        | Operator::F32Max
+        | Operator::F32Copysign
+        | Operator::F64Abs
+        | Operator::F64Neg
+        | Operator::F64Ceil
+        | Operator::F64Floor
+        | Operator::F64Trunc
+        | Operator::F64Nearest
+        | Operator::F64Sqrt
+        | Operator::F64Add
+        | Operator::F64Sub
+        | Operator::F64Mul
+        | Operator::F64Div
+        | Operator::F64Min
+        | Operator::F64Max
+        | Operator::F64Copysign
+        | Operator::I32TruncF32S
+        | Operator::I32TruncF32U
+        | Operator::I32TruncF64S
+        | Operator::I32TruncF64U
+        | Operator::I64TruncF32S
+        | Operator::I64TruncF32U
+        | Operator::I64TruncF64S
+        | Operator::I64TruncF64U
+        | Operator::F32ConvertI32S
+        | Operator::F32ConvertI32U
+        | Operator::F32ConvertI64S
+        | Operator::F32ConvertI64U
+        | Operator::F32DemoteF64
+        | Operator::F64ConvertI32S
+        | Operator::F64ConvertI32U
+        | Operator::F64ConvertI64S
+        | Operator::F64ConvertI64U
+        | Operator::F64PromoteF32
+        | Operator::I32ReinterpretF32
+        | Operator::I64ReinterpretF64
+        | Operator::F32ReinterpretI32
+        | Operator::F64ReinterpretI64
+        | Operator::I32TruncSatF32S
+        | Operator::I32TruncSatF32U
+        | Operator::I32TruncSatF64S
+        | Operator::I32TruncSatF64U
+        | Operator::I64TruncSatF32S
+        | Operator::I64TruncSatF32U
+        | Operator::I64TruncSatF64S
+        | Operator::I64TruncSatF64U
+            if !integer_only =>
+        {
+            Ok(())
+        }
+
         other => Err(SolidError::ChainValidation(format!(
-            "operator `{other:?}` is not in the deterministic integer-only allow-list"
+            "operator `{other:?}` is not in the deterministic chain-mode allow-list"
         ))),
     }
 }
 
-fn validate_const_expr(expr: &ConstExpr<'_>, context: &str) -> SolidResult<()> {
+/// Abstract control frame for per-function Wasm operand-stack depth tracking (`SOLID-001`).
+struct OperandCtrlFrame {
+    height_at_entry: usize,
+    param_count: usize,
+    result_count: usize,
+    is_if: bool,
+    unreachable: bool,
+    parent_unreachable: bool,
+}
+
+fn resolve_block_arity(
+    blockty: BlockType,
+    core_types: &[Option<wasmparser::FuncType>],
+) -> SolidResult<(usize, usize)> {
+    match blockty {
+        BlockType::Empty => Ok((0, 0)),
+        BlockType::Type(_) => Ok((0, 1)),
+        BlockType::FuncType(idx) => {
+            let ft = core_types
+                .get(idx as usize)
+                .and_then(|o| o.as_ref())
+                .ok_or_else(|| {
+                    SolidError::ChainValidation(format!("invalid block func type index {idx}"))
+                })?;
+            Ok((ft.params().len(), ft.results().len()))
+        }
+    }
+}
+
+/// Returns `(pops, pushes)` for fixed-arity non-control operators allowed in Chain Mode (`SOLID-001`).
+fn fixed_operator_stack_effect(op: &Operator<'_>) -> Option<(usize, usize)> {
+    match op {
+        Operator::Nop | Operator::ElemDrop { .. } | Operator::DataDrop { .. } => Some((0, 0)),
+        Operator::Drop => Some((1, 0)),
+        Operator::Select | Operator::TypedSelect { .. } => Some((3, 1)),
+        Operator::LocalGet { .. }
+        | Operator::GlobalGet { .. }
+        | Operator::MemorySize { .. }
+        | Operator::TableSize { .. }
+        | Operator::RefNull { .. }
+        | Operator::RefFunc { .. }
+        | Operator::I32Const { .. }
+        | Operator::I64Const { .. }
+        | Operator::F32Const { .. }
+        | Operator::F64Const { .. } => Some((0, 1)),
+        Operator::LocalSet { .. } | Operator::GlobalSet { .. } => Some((1, 0)),
+        Operator::LocalTee { .. }
+        | Operator::TableGet { .. }
+        | Operator::MemoryGrow { .. }
+        | Operator::RefIsNull
+        | Operator::I32Load { .. }
+        | Operator::I64Load { .. }
+        | Operator::I32Load8S { .. }
+        | Operator::I32Load8U { .. }
+        | Operator::I32Load16S { .. }
+        | Operator::I32Load16U { .. }
+        | Operator::I64Load8S { .. }
+        | Operator::I64Load8U { .. }
+        | Operator::I64Load16S { .. }
+        | Operator::I64Load16U { .. }
+        | Operator::I64Load32S { .. }
+        | Operator::I64Load32U { .. }
+        | Operator::F32Load { .. }
+        | Operator::F64Load { .. }
+        | Operator::I32Eqz
+        | Operator::I64Eqz
+        | Operator::I32Clz
+        | Operator::I32Ctz
+        | Operator::I32Popcnt
+        | Operator::I64Clz
+        | Operator::I64Ctz
+        | Operator::I64Popcnt
+        | Operator::I32WrapI64
+        | Operator::I64ExtendI32S
+        | Operator::I64ExtendI32U
+        | Operator::I32Extend8S
+        | Operator::I32Extend16S
+        | Operator::I64Extend8S
+        | Operator::I64Extend16S
+        | Operator::I64Extend32S
+        | Operator::F32Abs
+        | Operator::F32Neg
+        | Operator::F32Ceil
+        | Operator::F32Floor
+        | Operator::F32Trunc
+        | Operator::F32Nearest
+        | Operator::F32Sqrt
+        | Operator::F64Abs
+        | Operator::F64Neg
+        | Operator::F64Ceil
+        | Operator::F64Floor
+        | Operator::F64Trunc
+        | Operator::F64Nearest
+        | Operator::F64Sqrt
+        | Operator::I32TruncF32S
+        | Operator::I32TruncF32U
+        | Operator::I32TruncF64S
+        | Operator::I32TruncF64U
+        | Operator::I64TruncF32S
+        | Operator::I64TruncF32U
+        | Operator::I64TruncF64S
+        | Operator::I64TruncF64U
+        | Operator::F32ConvertI32S
+        | Operator::F32ConvertI32U
+        | Operator::F32ConvertI64S
+        | Operator::F32ConvertI64U
+        | Operator::F32DemoteF64
+        | Operator::F64ConvertI32S
+        | Operator::F64ConvertI32U
+        | Operator::F64ConvertI64S
+        | Operator::F64ConvertI64U
+        | Operator::F64PromoteF32
+        | Operator::I32ReinterpretF32
+        | Operator::I64ReinterpretF64
+        | Operator::F32ReinterpretI32
+        | Operator::F64ReinterpretI64
+        | Operator::I32TruncSatF32S
+        | Operator::I32TruncSatF32U
+        | Operator::I32TruncSatF64S
+        | Operator::I32TruncSatF64U
+        | Operator::I64TruncSatF32S
+        | Operator::I64TruncSatF32U
+        | Operator::I64TruncSatF64S
+        | Operator::I64TruncSatF64U => Some((1, 1)),
+        Operator::TableSet { .. }
+        | Operator::I32Store { .. }
+        | Operator::I64Store { .. }
+        | Operator::I32Store8 { .. }
+        | Operator::I32Store16 { .. }
+        | Operator::I64Store8 { .. }
+        | Operator::I64Store16 { .. }
+        | Operator::I64Store32 { .. }
+        | Operator::F32Store { .. }
+        | Operator::F64Store { .. } => Some((2, 0)),
+        Operator::TableGrow { .. }
+        | Operator::I32Eq
+        | Operator::I32Ne
+        | Operator::I32LtS
+        | Operator::I32LtU
+        | Operator::I32GtS
+        | Operator::I32GtU
+        | Operator::I32LeS
+        | Operator::I32LeU
+        | Operator::I32GeS
+        | Operator::I32GeU
+        | Operator::I64Eq
+        | Operator::I64Ne
+        | Operator::I64LtS
+        | Operator::I64LtU
+        | Operator::I64GtS
+        | Operator::I64GtU
+        | Operator::I64LeS
+        | Operator::I64LeU
+        | Operator::I64GeS
+        | Operator::I64GeU
+        | Operator::I32Add
+        | Operator::I32Sub
+        | Operator::I32Mul
+        | Operator::I32DivS
+        | Operator::I32DivU
+        | Operator::I32RemS
+        | Operator::I32RemU
+        | Operator::I32And
+        | Operator::I32Or
+        | Operator::I32Xor
+        | Operator::I32Shl
+        | Operator::I32ShrS
+        | Operator::I32ShrU
+        | Operator::I32Rotl
+        | Operator::I32Rotr
+        | Operator::I64Add
+        | Operator::I64Sub
+        | Operator::I64Mul
+        | Operator::I64DivS
+        | Operator::I64DivU
+        | Operator::I64RemS
+        | Operator::I64RemU
+        | Operator::I64And
+        | Operator::I64Or
+        | Operator::I64Xor
+        | Operator::I64Shl
+        | Operator::I64ShrS
+        | Operator::I64ShrU
+        | Operator::I64Rotl
+        | Operator::I64Rotr
+        | Operator::F32Eq
+        | Operator::F32Ne
+        | Operator::F32Lt
+        | Operator::F32Gt
+        | Operator::F32Le
+        | Operator::F32Ge
+        | Operator::F64Eq
+        | Operator::F64Ne
+        | Operator::F64Lt
+        | Operator::F64Gt
+        | Operator::F64Le
+        | Operator::F64Ge
+        | Operator::F32Add
+        | Operator::F32Sub
+        | Operator::F32Mul
+        | Operator::F32Div
+        | Operator::F32Min
+        | Operator::F32Max
+        | Operator::F32Copysign
+        | Operator::F64Add
+        | Operator::F64Sub
+        | Operator::F64Mul
+        | Operator::F64Div
+        | Operator::F64Min
+        | Operator::F64Max
+        | Operator::F64Copysign => Some((2, 1)),
+        Operator::MemoryFill { .. }
+        | Operator::MemoryCopy { .. }
+        | Operator::MemoryInit { .. } => Some((3, 0)),
+        _ => None,
+    }
+}
+
+fn validate_const_expr(expr: &ConstExpr<'_>, context: &str, integer_only: bool) -> SolidResult<()> {
     let mut ops = expr.get_operators_reader();
     while !ops.eof() {
         let op = ops.read().map_err(|e| {
             SolidError::ChainValidation(format!("{context} init expr error: {e}"))
         })?;
-        validate_integer_operator(&op, false)?;
+        validate_chain_operator(&op, integer_only, false)?;
     }
     Ok(())
 }
@@ -784,7 +1094,8 @@ fn validate_component_type(
 /// - Cumulative bounded memory, table, core-instance, memory-count, and table-count limits across
 ///   all instantiations, `ComponentAlias::Outer`, `ComponentAlias::InstanceExport`, and
 ///   `ComponentInstance::FromExports` (`SOLID-009`, Grok `SOLID-001`).
-pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()> {
+/// Returns the validated live instantiated `core_instances` count (`>= 1`, `SOLID-003`).
+pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<u32> {
     if bytes.len() > config.max_bytecode_bytes {
         return Err(SolidError::ChainValidation(format!(
             "contract bytecode size {} exceeds maximum {} bytes",
@@ -1065,8 +1376,21 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
         Ok(())
     };
 
+    #[derive(Default)]
+    struct CoreModuleCtx {
+        types: Vec<Option<wasmparser::FuncType>>,
+        imported_func_count: usize,
+        func_type_indices: Vec<u32>,
+        code_idx: usize,
+    }
+
     let mut scope_stack: Vec<ComponentScope> = vec![ComponentScope::default()];
     let mut in_core_module_depth: usize = if is_component { 0 } else { 1 };
+    let mut core_ctx_stack: Vec<CoreModuleCtx> = if is_component {
+        Vec::new()
+    } else {
+        vec![CoreModuleCtx::default()]
+    };
     let mut current_module_res: Option<ResourceSummary> = if is_component {
         None
     } else {
@@ -1087,6 +1411,7 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                     )));
                 }
                 in_core_module_depth += 1;
+                core_ctx_stack.push(CoreModuleCtx::default());
                 current_module_res = Some(ResourceSummary {
                     core_instances: 1,
                     ..Default::default()
@@ -1104,6 +1429,7 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
             Payload::End(_) => {
                 if in_core_module_depth > 0 {
                     in_core_module_depth -= 1;
+                    core_ctx_stack.pop();
                     if let Some(res) = current_module_res.take() {
                         if !is_component {
                             check_footprint(&res, "core module")?;
@@ -1379,6 +1705,14 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                         SolidError::ChainValidation(format!("type section error: {e}"))
                     })?;
                     validate_rec_group(&rec_group, config)?;
+                    if let Some(ctx) = core_ctx_stack.last_mut() {
+                        for sub_ty in rec_group.into_types() {
+                            match sub_ty.composite_type.inner {
+                                CompositeInnerType::Func(ft) => ctx.types.push(Some(ft)),
+                                _ => ctx.types.push(None),
+                            }
+                        }
+                    }
                 }
             }
             Payload::CoreTypeSection(reader) => {
@@ -1396,6 +1730,14 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                     return Err(SolidError::ChainValidation(format!(
                         "total function count {total_functions} exceeds maximum {MAX_CHAIN_FUNCTIONS}"
                     )));
+                }
+                for ty_idx in reader {
+                    let ty_idx = ty_idx.map_err(|e| {
+                        SolidError::ChainValidation(format!("function section error: {e}"))
+                    })?;
+                    if let Some(ctx) = core_ctx_stack.last_mut() {
+                        ctx.func_type_indices.push(ty_idx);
+                    }
                 }
             }
             Payload::ImportSection(reader) => {
@@ -1429,7 +1771,12 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                                 "imported exception tag is forbidden in chain mode".to_string(),
                             ));
                         }
-                        TypeRef::Func(_) => {}
+                        TypeRef::Func(type_idx) => {
+                            if let Some(ctx) = core_ctx_stack.last_mut() {
+                                ctx.imported_func_count += 1;
+                                ctx.func_type_indices.push(type_idx);
+                            }
+                        }
                     }
                 }
             }
@@ -1438,9 +1785,7 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                     let global = global
                         .map_err(|e| SolidError::ChainValidation(format!("global section error: {e}")))?;
                     check_val_type(global.ty.content_type, "global", config.integer_only)?;
-                    if config.integer_only {
-                        validate_const_expr(&global.init_expr, "global")?;
-                    }
+                    validate_const_expr(&global.init_expr, "global", config.integer_only)?;
                 }
             }
             Payload::MemorySection(reader) => {
@@ -1469,41 +1814,35 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                         mres.tables = mres.tables.saturating_add(1);
                     }
                     account_declared_table(init, max, "table section")?;
-                    if config.integer_only {
-                        if let TableInit::Expr(ref expr) = table.init {
-                            validate_const_expr(expr, "table init")?;
-                        }
+                    if let TableInit::Expr(ref expr) = table.init {
+                        validate_const_expr(expr, "table init", config.integer_only)?;
                     }
                 }
             }
             Payload::DataSection(reader) => {
-                if config.integer_only {
-                    for data in reader {
-                        let data = data.map_err(|e| {
-                            SolidError::ChainValidation(format!("data section error: {e}"))
-                        })?;
-                        if let DataKind::Active { offset_expr, .. } = data.kind {
-                            validate_const_expr(&offset_expr, "data segment offset")?;
-                        }
+                for data in reader {
+                    let data = data.map_err(|e| {
+                        SolidError::ChainValidation(format!("data section error: {e}"))
+                    })?;
+                    if let DataKind::Active { offset_expr, .. } = data.kind {
+                        validate_const_expr(&offset_expr, "data segment offset", config.integer_only)?;
                     }
                 }
             }
             Payload::ElementSection(reader) => {
-                if config.integer_only {
-                    for elem in reader {
-                        let elem = elem.map_err(|e| {
-                            SolidError::ChainValidation(format!("element section error: {e}"))
-                        })?;
-                        if let ElementKind::Active { offset_expr, .. } = elem.kind {
-                            validate_const_expr(&offset_expr, "element segment offset")?;
-                        }
-                        if let ElementItems::Expressions(_, exprs) = elem.items {
-                            for expr in exprs {
-                                let expr = expr.map_err(|e| {
-                                    SolidError::ChainValidation(format!("element expr error: {e}"))
-                                })?;
-                                validate_const_expr(&expr, "element item")?;
-                            }
+                for elem in reader {
+                    let elem = elem.map_err(|e| {
+                        SolidError::ChainValidation(format!("element section error: {e}"))
+                    })?;
+                    if let ElementKind::Active { offset_expr, .. } = elem.kind {
+                        validate_const_expr(&offset_expr, "element segment offset", config.integer_only)?;
+                    }
+                    if let ElementItems::Expressions(_, exprs) = elem.items {
+                        for expr in exprs {
+                            let expr = expr.map_err(|e| {
+                                SolidError::ChainValidation(format!("element expr error: {e}"))
+                            })?;
+                            validate_const_expr(&expr, "element item", config.integer_only)?;
                         }
                     }
                 }
@@ -1525,20 +1864,209 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
                             "function locals count {total_locals} exceeds maximum {MAX_CHAIN_LOCALS_PER_FUNC}"
                         )));
                     }
-                    if config.integer_only {
-                        check_val_type(vt, "function local", true)?;
-                    }
+                    check_val_type(vt, "function local", config.integer_only)?;
                 }
 
-                if config.integer_only {
-                    let mut ops = body.get_operators_reader().map_err(|e| {
-                        SolidError::ChainValidation(format!("operators parse error: {e}"))
+                let (func_results, core_types, core_func_type_indices) = {
+                    let ctx = core_ctx_stack.last_mut().ok_or_else(|| {
+                        SolidError::ChainValidation("missing core module context for code entry".to_string())
                     })?;
-                    while !ops.eof() {
-                        let op = ops.read().map_err(|e| {
-                            SolidError::ChainValidation(format!("operator decode error: {e}"))
+                    let fidx = ctx.imported_func_count + ctx.code_idx;
+                    ctx.code_idx += 1;
+                    let ty_idx = *ctx.func_type_indices.get(fidx).ok_or_else(|| {
+                        SolidError::ChainValidation(format!(
+                            "function index {fidx} missing from function section"
+                        ))
+                    })?;
+                    let ft = ctx
+                        .types
+                        .get(ty_idx as usize)
+                        .and_then(|o| o.as_ref())
+                        .ok_or_else(|| {
+                            SolidError::ChainValidation(format!("invalid function type index {ty_idx}"))
                         })?;
-                        validate_integer_operator(&op, config.allow_bulk_memory)?;
+                    (ft.results().len(), &ctx.types, &ctx.func_type_indices)
+                };
+
+                let mut stack_depth: usize = 0;
+                let mut frames: Vec<OperandCtrlFrame> = vec![OperandCtrlFrame {
+                    height_at_entry: 0,
+                    param_count: 0,
+                    result_count: func_results,
+                    is_if: false,
+                    unreachable: false,
+                    parent_unreachable: false,
+                }];
+
+                let push_stack = |depth: &mut usize, count: usize| -> SolidResult<()> {
+                    *depth = depth.checked_add(count).ok_or_else(|| {
+                        SolidError::ChainValidation("operand stack depth overflow".to_string())
+                    })?;
+                    if *depth > MAX_CHAIN_OPERAND_STACK_DEPTH as usize {
+                        return Err(SolidError::ChainValidation(format!(
+                            "function operand stack depth {} exceeds maximum {MAX_CHAIN_OPERAND_STACK_DEPTH}",
+                            *depth
+                        )));
+                    }
+                    Ok(())
+                };
+
+                let pop_stack =
+                    |depth: &mut usize, frame: &OperandCtrlFrame, count: usize| -> SolidResult<()> {
+                        if frame.unreachable {
+                            *depth = (*depth)
+                                .saturating_sub(count)
+                                .max(frame.height_at_entry);
+                            Ok(())
+                        } else if *depth < frame.height_at_entry.saturating_add(count) {
+                            Err(SolidError::ChainValidation(
+                                "operand stack underflow in function body".to_string(),
+                            ))
+                        } else {
+                            *depth -= count;
+                            Ok(())
+                        }
+                    };
+
+                // Always scan operators regardless of `config.integer_only` (`SOLID-010`, `SOLID-001`).
+                let mut ops = body.get_operators_reader().map_err(|e| {
+                    SolidError::ChainValidation(format!("operators parse error: {e}"))
+                })?;
+                while !ops.eof() {
+                    let op = ops.read().map_err(|e| {
+                        SolidError::ChainValidation(format!("operator decode error: {e}"))
+                    })?;
+                    validate_chain_operator(&op, config.integer_only, config.allow_bulk_memory)?;
+
+                    let cur_unreachable = frames
+                        .last()
+                        .map(|f| f.unreachable)
+                        .ok_or_else(|| SolidError::ChainValidation("empty control frame stack".to_string()))?;
+
+                    match &op {
+                        Operator::Block { blockty } | Operator::Loop { blockty } => {
+                            let (params, results) = resolve_block_arity(*blockty, core_types)?;
+                            {
+                                let cur = frames.last().unwrap();
+                                pop_stack(&mut stack_depth, cur, params)?;
+                            }
+                            let entry_h = stack_depth;
+                            frames.push(OperandCtrlFrame {
+                                height_at_entry: entry_h,
+                                param_count: params,
+                                result_count: results,
+                                is_if: false,
+                                unreachable: cur_unreachable,
+                                parent_unreachable: cur_unreachable,
+                            });
+                            push_stack(&mut stack_depth, params)?;
+                        }
+                        Operator::If { blockty } => {
+                            {
+                                let cur = frames.last().unwrap();
+                                pop_stack(&mut stack_depth, cur, 1)?;
+                            }
+                            let (params, results) = resolve_block_arity(*blockty, core_types)?;
+                            {
+                                let cur = frames.last().unwrap();
+                                pop_stack(&mut stack_depth, cur, params)?;
+                            }
+                            let entry_h = stack_depth;
+                            frames.push(OperandCtrlFrame {
+                                height_at_entry: entry_h,
+                                param_count: params,
+                                result_count: results,
+                                is_if: true,
+                                unreachable: cur_unreachable,
+                                parent_unreachable: cur_unreachable,
+                            });
+                            push_stack(&mut stack_depth, params)?;
+                        }
+                        Operator::Else => {
+                            let top = frames.last_mut().ok_or_else(|| {
+                                SolidError::ChainValidation("unexpected `else` outside control block".to_string())
+                            })?;
+                            if !top.is_if {
+                                return Err(SolidError::ChainValidation(
+                                    "`else` must match an `if` block".to_string(),
+                                ));
+                            }
+                            stack_depth = top.height_at_entry;
+                            top.unreachable = top.parent_unreachable;
+                            push_stack(&mut stack_depth, top.param_count)?;
+                        }
+                        Operator::End => {
+                            let frame = frames.pop().ok_or_else(|| {
+                                SolidError::ChainValidation("unexpected `end` with empty control stack".to_string())
+                            })?;
+                            if frames.is_empty() {
+                                break;
+                            }
+                            stack_depth = frame.height_at_entry;
+                            push_stack(&mut stack_depth, frame.result_count)?;
+                        }
+                        Operator::Unreachable | Operator::Br { .. } => {
+                            let top = frames.last_mut().unwrap();
+                            top.unreachable = true;
+                            stack_depth = top.height_at_entry;
+                        }
+                        Operator::BrIf { .. } => {
+                            let top = frames.last().unwrap();
+                            pop_stack(&mut stack_depth, top, 1)?;
+                        }
+                        Operator::BrTable { .. } => {
+                            let top = frames.last_mut().unwrap();
+                            pop_stack(&mut stack_depth, top, 1)?;
+                            top.unreachable = true;
+                            stack_depth = top.height_at_entry;
+                        }
+                        Operator::Return => {
+                            let top = frames.last_mut().unwrap();
+                            pop_stack(&mut stack_depth, top, func_results)?;
+                            top.unreachable = true;
+                            stack_depth = top.height_at_entry;
+                        }
+                        Operator::Call { function_index } => {
+                            let ty_idx = *core_func_type_indices.get(*function_index as usize).ok_or_else(|| {
+                                SolidError::ChainValidation(format!(
+                                    "call targets invalid function index {function_index}"
+                                ))
+                            })?;
+                            let ft = core_types
+                                .get(ty_idx as usize)
+                                .and_then(|o| o.as_ref())
+                                .ok_or_else(|| {
+                                    SolidError::ChainValidation(format!(
+                                        "call function {function_index} has invalid type index {ty_idx}"
+                                    ))
+                                })?;
+                            let top = frames.last().unwrap();
+                            pop_stack(&mut stack_depth, top, ft.params().len())?;
+                            push_stack(&mut stack_depth, ft.results().len())?;
+                        }
+                        Operator::CallIndirect { type_index, .. } => {
+                            let ft = core_types
+                                .get(*type_index as usize)
+                                .and_then(|o| o.as_ref())
+                                .ok_or_else(|| {
+                                    SolidError::ChainValidation(format!(
+                                        "call_indirect references invalid type index {type_index}"
+                                    ))
+                                })?;
+                            let top = frames.last().unwrap();
+                            pop_stack(&mut stack_depth, top, 1 + ft.params().len())?;
+                            push_stack(&mut stack_depth, ft.results().len())?;
+                        }
+                        other => {
+                            let (pops, pushes) = fixed_operator_stack_effect(other).ok_or_else(|| {
+                                SolidError::ChainValidation(format!(
+                                    "missing operand stack model for operator `{other:?}`"
+                                ))
+                            })?;
+                            let top = frames.last().unwrap();
+                            pop_stack(&mut stack_depth, top, pops)?;
+                            push_stack(&mut stack_depth, pushes)?;
+                        }
                     }
                 }
             }
@@ -1686,10 +2214,11 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
     if is_component {
         if let Some(root) = scope_stack.first() {
             check_footprint(&root.instantiated, "root component")?;
+            return Ok(root.instantiated.core_instances.max(1));
         }
     }
 
-    Ok(())
+    Ok(1)
 }
 
 /// Deterministically instruments a validated Chain Mode core Wasm module or Component:
@@ -1706,53 +2235,23 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<()
 ///    - Rewrites `memory.grow` and `table.grow` to charge deterministic Store fuel
 ///      (`1,000 fuel / 64 KiB page` and `~1 fuel / table element`) prior to allocation.
 ///
+/// `core_instances` MUST be the validated live instantiated core instance count returned by
+/// [`validate_chain_wasm`] (`SOLID-003`).
+///
 /// Preserves all existing type, function, memory, table, global, and export indices so outer
 /// Component canonical lift/lower bindings and contract `code_hash`es remain completely intact.
-pub fn instrument_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<Vec<u8>> {
+pub fn instrument_chain_wasm(
+    bytes: &[u8],
+    config: &ChainConfig,
+    core_instances: u32,
+) -> SolidResult<Vec<u8>> {
     if Parser::is_component(bytes) {
-        let core_instances = count_component_core_instances(bytes)?;
-        let per_instance_depth = config.effective_max_call_depth_for_instances(core_instances);
+        let per_instance_depth =
+            config.effective_max_call_depth_for_instances(core_instances.max(1));
         instrument_component_with_depth(bytes, config, per_instance_depth)
     } else {
         instrument_core_module_with_depth(bytes, config, config.effective_max_call_depth())
     }
-}
-
-/// Counts total instantiated core instances (`core instance (instantiate ...)`) across a
-/// component and any nested components (`SOLID-004`). Returns at least `1`.
-fn count_component_core_instances(bytes: &[u8]) -> SolidResult<u32> {
-    let mut count: u32 = 0;
-    let mut module_depth: usize = 0;
-    for payload in Parser::new(0).parse_all(bytes) {
-        let payload = payload.map_err(|e| {
-            SolidError::ChainValidation(format!("component instance count error: {e}"))
-        })?;
-        if module_depth > 0 {
-            match payload {
-                Payload::ModuleSection { .. } => module_depth += 1,
-                Payload::End(_) => module_depth -= 1,
-                _ => {}
-            }
-            continue;
-        }
-        match payload {
-            Payload::ModuleSection { .. } => {
-                module_depth += 1;
-            }
-            Payload::InstanceSection(reader) => {
-                for inst in reader {
-                    let inst = inst.map_err(|e| {
-                        SolidError::ChainValidation(format!("core instance scan error: {e}"))
-                    })?;
-                    if matches!(inst, wasmparser::Instance::Instantiate { .. }) {
-                        count = count.saturating_add(1);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(count.max(1))
 }
 
 fn instrument_component_with_depth(
@@ -3155,7 +3654,9 @@ mod tests {
 
         // 0. Verify worst-case multi-instance Cranelift frame footprint invariant (< max_wasm_stack / 4, SOLID-004).
         let default_cfg = ChainConfig::default();
-        let worst_frame_bytes = ((MAX_CHAIN_LOCALS_PER_FUNC + default_cfg.max_params_per_func) as u64)
+        let worst_frame_bytes = ((MAX_CHAIN_LOCALS_PER_FUNC
+            + default_cfg.max_params_per_func
+            + MAX_CHAIN_OPERAND_STACK_DEPTH) as u64)
             * CRANELIFT_BYTES_PER_SLOT
             + CRANELIFT_FIXED_FRAME_OVERHEAD_BYTES;
         for k in 1..=default_cfg.max_core_instances_per_component {
@@ -3234,7 +3735,7 @@ mod tests {
 
         let cfg = ChainConfig::default().with_default_fuel(10_000_000);
         let depth_limit = cfg.effective_max_call_depth() as i32;
-        assert_eq!(depth_limit, MAX_CHAIN_CALL_DEPTH as i32);
+        assert_eq!(depth_limit, 215);
         let engine = SolidEngine::new_chain_mode(cfg).unwrap();
         let compiled = engine.compile_chain_component(&comp_bytes).unwrap();
         let sup = Supervisor::new_chain(engine.clone()).unwrap();
@@ -3556,9 +4057,9 @@ mod tests {
         );
         let comp_bytes = wat::parse_str(&comp_wat).unwrap();
         let cfg = ChainConfig::default().with_default_fuel(50_000_000);
-        // 3 core instances ($ti, $ai, $bi) -> per-instance cap = 256 / 3 = 85 -> combined max 170 <= 256
+        // 3 core instances ($ti, $ai, $bi) -> per-instance cap = 215 / 3 = 71 -> combined max 142 <= 215
         let per_inst = cfg.effective_max_call_depth_for_instances(3) as i32;
-        assert_eq!(per_inst, 85);
+        assert_eq!(per_inst, 71);
         assert!(per_inst * 3 <= cfg.effective_max_call_depth() as i32);
 
         let engine = SolidEngine::new_chain_mode(cfg).unwrap();
@@ -3591,5 +4092,259 @@ mod tests {
             );
             assert!(err.downcast_ref::<wasmtime::WasmBacktrace>().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn solid_001_rejects_deep_operand_stack_and_deterministic_at_max_locals_params_stack() {
+        use crate::{SolidEngine, Supervisor};
+
+        // 1. Module pushing 1,000 live i64 values onto the operand stack across a recursive call
+        //    MUST be rejected statically by validate_chain_wasm (`SOLID-001`).
+        let mut deep_wat = String::from(
+            "(module (memory 1 2) (func $rec (export \"rec\") (param $n i32) (result i64)\n",
+        );
+        for i in 0..1000 {
+            deep_wat.push_str(&format!("  i64.const {i}\n"));
+        }
+        deep_wat.push_str("  local.get $n\n  i32.const 0\n  i32.gt_s\n  if (result i64)\n    local.get $n\n    i32.const 1\n    i32.sub\n    call $rec\n  else\n    i64.const 0\n  end\n");
+        for _ in 0..1000 {
+            deep_wat.push_str("  i64.add\n");
+        }
+        deep_wat.push_str("))");
+        let deep_wasm = wat::parse_str(&deep_wat).unwrap();
+        let err = validate_chain_wasm(&deep_wasm, &ChainConfig::default()).unwrap_err();
+        assert!(
+            matches!(err, SolidError::ChainValidation(ref m) if m.contains("operand stack depth")),
+            "expected operand stack depth error, got {err:?}"
+        );
+
+        // 2. Worst-case allowed locals (256) + params (64) + operand stack (~250 live i64s across
+        //    recursive call) succeeds deterministically up to `effective_max_call_depth()` and
+        //    traps deterministically with `UnreachableCodeReached` (never StackOverflow) at depth+1.
+        let mut params_decl = String::new();
+        for i in 0..64 {
+            params_decl.push_str(&format!("(param $p{i} i64) "));
+        }
+        let mut locals_decl = String::new();
+        for i in 0..256 {
+            locals_decl.push_str(&format!("(local $l{i} i64) "));
+        }
+        // Keep 200 live i64 values on operand stack + 64 call args (total stack peak = 264? No!
+        // Keep 180 live i64 values + 64 call args = 244 <= 256!)
+        let live_vals = 180usize;
+        let mut push_live = String::new();
+        for i in 0..live_vals {
+            push_live.push_str(&format!("i64.const {i}\n"));
+        }
+        let mut push_args = String::new();
+        push_args.push_str("local.get $p0\ni64.const 1\ni64.sub\n");
+        for i in 1..64 {
+            push_args.push_str(&format!("local.get $p{i}\n"));
+        }
+        let mut fold_live = String::new();
+        for _ in 0..live_vals {
+            fold_live.push_str("i64.add\n");
+        }
+        let max_wat = format!(
+            r#"
+            (component
+              (core module $m
+                (memory 1 2)
+                (func $rec (export "rec") {params_decl} (result i64)
+                  {locals_decl}
+                  local.get $p0
+                  i64.const 1
+                  i64.le_s
+                  if
+                    i64.const 1
+                    return
+                  end
+                  {push_live}
+                  {push_args}
+                  call $rec
+                  {fold_live}
+                  return)
+              )
+              (core instance $i (instantiate $m))
+              (func (export "rec") (param "n" s64) (result s64)
+                (canon lift (core func $i "rec")))
+            )
+            "#
+        );
+        // Adapt lifted signature: use a small wrapper with 1 i64 param calling 64-param $rec
+        let _ = max_wat;
+        let wrapped_max_wat = format!(
+            r#"
+            (component
+              (core module $m
+                (memory 1 2)
+                (func $rec {params_decl} (result i64)
+                  {locals_decl}
+                  local.get $p0
+                  i64.const 1
+                  i64.le_s
+                  if
+                    i64.const 1
+                    return
+                  end
+                  {push_live}
+                  {push_args}
+                  call $rec
+                  {fold_live}
+                  return)
+                (func (export "entry") (param $n i64) (result i64)
+                  local.get $n
+                  {zeros}
+                  call $rec)
+              )
+              (core instance $i (instantiate $m))
+              (func (export "entry") (param "n" s64) (result s64)
+                (canon lift (core func $i "entry")))
+            )
+            "#,
+            zeros = "i64.const 0\n".repeat(63)
+        );
+        let max_bytes = wat::parse_str(&wrapped_max_wat).unwrap();
+        let cfg = ChainConfig::default().with_default_fuel(100_000_000);
+        let max_depth = cfg.effective_max_call_depth() as i64;
+        // $entry calls $rec, consuming 1 frame before $rec recurses, so $rec can reach max_depth - 1.
+        let rec_ok_n = max_depth - 1;
+        let engine = SolidEngine::new_chain_mode(cfg).unwrap();
+        let compiled = engine.compile_chain_component(&max_bytes).unwrap();
+        let sup = Supervisor::new_chain(engine).unwrap();
+        let linker = sup.build_chain_linker().unwrap();
+
+        let mut store_ok = sup.build_chain_store(100_000_000, |_| {}).unwrap();
+        let inst_ok = linker.instantiate_async(&mut store_ok, &compiled).await.unwrap();
+        let func_ok = inst_ok.get_typed_func::<(i64,), (i64,)>(&mut store_ok, "entry").unwrap();
+        let (out,) = func_ok.call_async(&mut store_ok, (rec_ok_n,)).await.unwrap();
+        assert!(out > 0);
+        let fuel_used_ok = 100_000_000 - store_ok.get_fuel().unwrap();
+        assert!(fuel_used_ok > 0);
+
+        let mut store_trap = sup.build_chain_store(100_000_000, |_| {}).unwrap();
+        let inst_trap = linker.instantiate_async(&mut store_trap, &compiled).await.unwrap();
+        let func_trap = inst_trap
+            .get_typed_func::<(i64,), (i64,)>(&mut store_trap, "entry")
+            .unwrap();
+        let err = func_trap.call_async(&mut store_trap, (rec_ok_n + 1,)).await.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<wasmtime::Trap>().copied(),
+            Some(wasmtime::Trap::UnreachableCodeReached),
+            "exceeding effective_max_call_depth with max locals+params+stack must trap deterministically"
+        );
+    }
+
+    #[tokio::test]
+    async fn solid_003_nested_component_instance_section_multiplicity_scales_depth_cap() {
+        use crate::{SolidEngine, Supervisor};
+
+        // 1-module nested component instantiated 4 times via ComponentInstanceSection.
+        let comp_wat = r#"
+            (component
+              (component $inner
+                (core module $m
+                  (memory 1 1)
+                  (func $rec (export "rec") (param $n i32) (result i32)
+                    local.get $n
+                    i32.const 1
+                    i32.le_s
+                    if
+                      i32.const 1
+                      return
+                    end
+                    local.get $n
+                    i32.const 1
+                    i32.sub
+                    call $rec
+                    i32.const 1
+                    i32.add)
+                )
+                (core instance $i (instantiate $m))
+                (func (export "rec") (param "n" s32) (result s32)
+                  (canon lift (core func $i "rec")))
+              )
+              (instance $c0 (instantiate $inner))
+              (instance $c1 (instantiate $inner))
+              (instance $c2 (instantiate $inner))
+              (instance $c3 (instantiate $inner))
+              (export "rec" (func $c0 "rec"))
+            )
+        "#;
+        let comp_bytes = wat::parse_str(comp_wat).unwrap();
+        let cfg = ChainConfig::default().with_default_fuel(10_000_000);
+        let core_instances = validate_chain_wasm(&comp_bytes, &cfg).unwrap();
+        assert_eq!(core_instances, 4);
+
+        let expected_per_inst = (cfg.effective_max_call_depth() / 4) as i32;
+        assert_eq!(
+            cfg.effective_max_call_depth_for_instances(core_instances) as i32,
+            expected_per_inst
+        );
+
+        let engine = SolidEngine::new_chain_mode(cfg).unwrap();
+        let compiled = engine.compile_chain_component(&comp_bytes).unwrap();
+        let sup = Supervisor::new_chain(engine).unwrap();
+        let linker = sup.build_chain_linker().unwrap();
+
+        let mut store_ok = sup.build_chain_store(10_000_000, |_| {}).unwrap();
+        let inst_ok = linker.instantiate_async(&mut store_ok, &compiled).await.unwrap();
+        let func_ok = inst_ok.get_typed_func::<(i32,), (i32,)>(&mut store_ok, "rec").unwrap();
+        let (out,) = func_ok.call_async(&mut store_ok, (expected_per_inst,)).await.unwrap();
+        assert_eq!(out, expected_per_inst);
+
+        let mut store_trap = sup.build_chain_store(10_000_000, |_| {}).unwrap();
+        let inst_trap = linker.instantiate_async(&mut store_trap, &compiled).await.unwrap();
+        let func_trap = inst_trap
+            .get_typed_func::<(i32,), (i32,)>(&mut store_trap, "rec")
+            .unwrap();
+        let err = func_trap
+            .call_async(&mut store_trap, (expected_per_inst + 1,))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<wasmtime::Trap>().copied(),
+            Some(wasmtime::Trap::UnreachableCodeReached)
+        );
+    }
+
+    #[test]
+    fn solid_010_validates_bulk_ops_and_table_ops_even_when_integer_only_is_false() {
+        let cfg = ChainConfig::default()
+            .with_integer_only(false)
+            .with_allow_bulk_memory(false);
+
+        let table_fill = wat::parse_str(
+            r#"(module (table 4 4 funcref) (func (export "f") i32.const 0 ref.null func i32.const 2 table.fill))"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&table_fill, &cfg),
+            Err(SolidError::ChainValidation(_))
+        ));
+
+        let table_copy = wat::parse_str(
+            r#"(module (table 4 4 funcref) (func (export "f") i32.const 0 i32.const 1 i32.const 2 table.copy))"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&table_copy, &cfg),
+            Err(SolidError::ChainValidation(_))
+        ));
+
+        let mem_copy = wat::parse_str(
+            r#"(module (memory 1 1) (func (export "f") i32.const 0 i32.const 1 i32.const 2 memory.copy))"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&mem_copy, &cfg),
+            Err(SolidError::ChainValidation(_))
+        ));
+
+        let float_ok = wat::parse_str(
+            r#"(module (memory 1 1) (func (export "f") (param f64) (result f64) local.get 0 f64.const 1.5 f64.add))"#,
+        )
+        .unwrap();
+        assert!(validate_chain_wasm(&float_ok, &cfg).is_ok());
     }
 }
