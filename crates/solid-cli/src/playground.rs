@@ -1147,10 +1147,27 @@ mod tests {
 
     #[tokio::test]
     async fn solid_015_playground_forward_to_inner_enforces_response_size_cap() {
+        use tokio::io::AsyncReadExt;
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
             if let Ok((mut stream, _)) = listener.accept().await {
+                // Drain the client's HTTP request before closing/responding so Linux does not
+                // emit TCP RST for unread receive-buffer bytes.
+                let mut req_buf = Vec::with_capacity(512);
+                let mut tmp = [0u8; 256];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&tmp[..n]);
+                            if req_buf.len() >= 8192 {
+                                break;
+                            }
+                        }
+                    }
+                }
                 let _ = stream
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20000000\r\n\r\n")
                     .await;
@@ -1160,6 +1177,8 @@ mod tests {
                         break;
                     }
                 }
+                // Hold the socket open until the client drops its half after hitting the cap.
+                let _ = stream.read(&mut tmp).await;
             }
         });
         let err = forward_to_inner(hyper::Method::GET, "/", addr)
