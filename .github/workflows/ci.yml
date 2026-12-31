@@ -35,5 +35,8 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Run workspace tests
-        run: cargo test --locked --workspace
+      - name: Run workspace unit tests
+        run: cargo test --locked --workspace --exclude solid-integration-tests
+
+      - name: Run integration tests (non-unified native-plugin features)
+        run: cargo test --locked -p solid-integration-tests
