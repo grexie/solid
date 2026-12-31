@@ -35,6 +35,16 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Build solid CLI and required test .solid-plugin fixtures
+        run: |
+          cargo build --locked -p solid-cli --bin solid
+          for lang in typescript ruby; do
+            cargo build --manifest-path crates/solid-lang-plugin/Cargo.toml --target wasm32-wasip2 --release --no-default-features --features "lang-${lang}"
+            ./target/debug/solid build crates/solid-lang-plugin/target/wasm32-wasip2/release/solid-lang-plugin.wasm --name "solid-lang-${lang}" --plugin-kind "language-host" --plugin-lang "${lang}" -o "target/debug/${lang}.solid-plugin"
+          done
+          cargo build --manifest-path crates/solid-pages-plugin/Cargo.toml --target wasm32-wasip2 --release
+          ./target/debug/solid build crates/solid-pages-plugin/target/wasm32-wasip2/release/solid-pages-plugin.wasm --name "solid-pages" --plugin-kind "pages-host" --plugin-lang "pages" -o "target/debug/pages.solid-plugin"
+
       - name: Run core, CLI & integration tests (non-unified native-plugin features)
         run: cargo test --locked -p solid-core -p solid-compiler -p solid-pkg -p solid-cli -p solid-crypto -p solid-gpu -p solid-native-abi -p solid-native-asm -p solid-native-host -p solid-integration-tests
 
