@@ -7,4 +7,5 @@ target/
 *.csolid
 *.cwasm
 Cargo.lock
+!/Cargo.lock
 node_modules/
