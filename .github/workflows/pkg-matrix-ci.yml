@@ -68,10 +68,10 @@ jobs:
       - name: Run network-disabled offline packaging matrix, strace zero-net & size checks (Linux amd64)
         run: |
           mkdir -p win-exec-export
-          # Run packaging inside an isolated network namespace (`sudo -E unshare -rn`) with zero network access
-          sudo -E unshare -rn bash -euo pipefail -c '
+          # Run packaging inside an isolated empty network namespace (`sudo unshare -n`) with zero external network access
+          sudo unshare -n -- bash -euo pipefail -c '
             ip link set lo up || true
-            python3 scripts/test-pkg-matrix.py \
+            exec runuser -u runner -- env PATH="$PATH" python3 scripts/test-pkg-matrix.py \
               --solid "$PWD/target/release/solid" \
               --lld /usr/bin/lld \
               --plugin-dir "$PWD/dist-ci-plugins" \
@@ -81,7 +81,6 @@ jobs:
               --export-windows-dir "$PWD/win-exec-export" \
               --report-out "$PWD/matrix-linux-amd64.json"
           '
-          sudo chmod -R a+rX win-exec-export matrix-linux-amd64.json
 
       - name: Upload Linux amd64 matrix report & Windows execution artefacts
         if: always()
@@ -135,7 +134,7 @@ jobs:
   macos-arm64-full-matrix:
     name: Full 6-Target Offline Packaging Matrix (macOS arm64)
     if: github.event_name != 'pull_request'
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install lld & Zig on macOS arm64

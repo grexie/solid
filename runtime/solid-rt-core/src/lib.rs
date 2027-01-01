@@ -94,6 +94,7 @@ fn run_packaged_main_inner() -> Result<i32> {
 
     // 4. Initialize Wasmtime runtime-only engine matching the manifest's metering flags.
     let fuel = std::env::var("SOLID_FUEL")
+        .or_else(|_| std::env::var("SOLID_FUEL_DEFAULT"))
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .or(bundle.manifest.metering.fuel_default);
@@ -107,6 +108,7 @@ fn run_packaged_main_inner() -> Result<i32> {
         .epoch_interval_ms
         .or_else(|| timeout_ms.map(|_| 10));
     let max_memory_bytes = std::env::var("SOLID_MAX_MEMORY")
+        .or_else(|_| std::env::var("SOLID_MAX_MEMORY_BYTES"))
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .or(bundle.manifest.metering.max_memory_bytes);
