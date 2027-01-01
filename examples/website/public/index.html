@@ -41,17 +41,17 @@
       </p>
       <div class="hero-actions">
         <a class="btn btn-primary" href="#playground">Launch Metered Sandbox</a>
-        <a class="btn btn-secondary" href="/langs/">11 Language Compilers</a>
+        <a class="btn btn-secondary" href="/langs/">22 Language Compilers</a>
         <a class="btn btn-secondary" href="#docs">Read Documentation</a>
       </div>
 
       <div class="hero-terminal" aria-label="Unified Solid CLI">
         <div class="win-chrome">
           <div class="traffic"><span></span><span></span><span></span></div>
-          <span>solid — unified 11-language compiler, watch runner &amp; packager</span>
+          <span>solid — unified 22-language compiler, watch runner &amp; packager</span>
           <span>wasip2</span>
         </div>
-        <pre><span class="tok-dim"># 1. Compile TypeScript (strict zero-any, number -> f64), Rust, Go, Java, Python, Ruby, C/C++, Swift, C#, VB</span>
+        <pre><span class="tok-dim"># 1. Compile any of 22 languages (TypeScript, Rust, Go, Python, Kotlin, Zig, ...)</span>
 <span class="tok-cmd">solid build</span> <span class="tok-arg">--typescript . -o app.solid</span>
 
 <span class="tok-dim"># 2. Incremental watch-and-reload (retains last successful build on error)</span>
@@ -92,11 +92,11 @@
     </div>
   </section>
 
-  <!-- Embedded 11-Language Compiler Infrastructure -->
+  <!-- Embedded 22-Language Compiler Infrastructure -->
   <section id="languages" class="section section-subtle">
     <div class="container">
       <div class="section-head centered">
-        <div class="eyebrow">One Compiler Infrastructure · 11 Languages · Zero LLVM</div>
+        <div class="eyebrow">One Compiler Infrastructure · 22 Languages · Zero LLVM</div>
         <h2>Write in your language. Compile to one canonical Solid IR.</h2>
         <p>Every language frontend parses its modern native packaging standard into Solid's shared <code>IrType</code> and <code>IrProgram</code>, emits a compact WASI Preview 2 <code>.solid</code> artifact with deduplicated runtime stubs, and ships as a lazy-loaded browser Wasm compiler.</p>
       </div>
@@ -138,10 +138,21 @@
         <a class="btn btn-secondary" href="/langs/cs">C# <code>--cs</code></a>
         <a class="btn btn-secondary" href="/langs/vb">Visual Basic <code>--vb</code></a>
         <a class="btn btn-secondary" href="/langs/ruby">Ruby <code>--ruby</code></a>
+        <a class="btn btn-secondary" href="/langs/fortran">Fortran <code>--fortran</code></a>
+        <a class="btn btn-secondary" href="/langs/haskell">Haskell <code>--haskell</code></a>
+        <a class="btn btn-secondary" href="/langs/apl">APL <code>--apl</code></a>
+        <a class="btn btn-secondary" href="/langs/cobol">COBOL <code>--cobol</code></a>
+        <a class="btn btn-secondary" href="/langs/kotlin">Kotlin <code>--kotlin</code></a>
+        <a class="btn btn-secondary" href="/langs/zig">Zig <code>--zig</code></a>
+        <a class="btn btn-secondary" href="/langs/erlang">Erlang <code>--erlang</code></a>
+        <a class="btn btn-secondary" href="/langs/lua">Lua <code>--lua</code></a>
+        <a class="btn btn-secondary" href="/langs/pascal">Pascal <code>--pascal</code></a>
+        <a class="btn btn-secondary" href="/langs/ada">Ada <code>--ada</code></a>
+        <a class="btn btn-secondary" href="/langs/prolog">Prolog <code>--prolog</code></a>
         <a class="btn btn-secondary" href="/langs/pages">Grexie Pages <code>--pages</code></a>
       </div>
       <div style="text-align:center;">
-        <a class="btn btn-primary" href="/langs/">Explore All 11 Language Specs &amp; Live Browser Compilers →</a>
+        <a class="btn btn-primary" href="/langs/">Explore All 22 Language Specs &amp; Live Browser Compilers →</a>
       </div>
     </div>
   </section>

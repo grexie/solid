@@ -1,4 +1,4 @@
-//! End-to-end integration tests for Solid's unified 11-language embedded compiler
+//! End-to-end integration tests for Solid's unified 22-language embedded compiler
 //! infrastructure, npm/Cargo/Gradle/Bundler/CMake/SwiftPM/PEP-621/.NET project trees,
 //! strict `any` rejection, `number -> f64`, `solid pkg` runtime stub deduplication,
 //! multi-language IR linking, CLI `solid build`/`run --once`/`inspect`, and lazy-loaded

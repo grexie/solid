@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 /// Supported source languages for `solid build --<lang>` and `solid run --<lang>`.
 ///
-/// All 10 languages compile through Solid's shared pure-Rust compiler infrastructure,
+/// All 22 languages compile through Solid's shared pure-Rust compiler infrastructure,
 /// canonical `IrType` system, canonical `IrProgram` IR, compact Wasm backend, and
 /// WASI Preview 2 component builder — with zero LLVM or external runtime dependencies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

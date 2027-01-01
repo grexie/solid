@@ -133,7 +133,7 @@ else
   chmod 0755 "$SOLID_HOME/solid"
 fi
 
-# 2. Install all portable `.solid-plugin` plugins (11 languages + Grexie Pages)
+# 2. Install all portable `.solid-plugin` plugins (22 languages + Grexie Pages)
 #    Extract into $TMP_DIR and copy ONLY regular non-symlink `.solid-plugin` files!
 if curl --proto '=https' --tlsv1.2 -fsSL "$BASE_URL/downloads/solid-plugins.tar.gz?v=${CACHE_BUST}" -o "$TMP_DIR/solid-plugins.tar.gz" 2>/dev/null; then
   verify_sha256 "$TMP_DIR/solid-plugins.tar.gz" "solid-plugins.tar.gz" "$SUMS_FILE"
@@ -152,7 +152,7 @@ if curl --proto '=https' --tlsv1.2 -fsSL "$BASE_URL/downloads/solid-plugins.tar.
     chmod 0644 "$SOLID_HOME/$base"
   done
 else
-  for p in typescript rust go c cpp swift java python cs vb ruby fortran haskell apl pages; do
+  for p in typescript rust go c cpp swift java python cs vb ruby fortran haskell apl cobol kotlin zig erlang lua pascal ada prolog pages; do
     curl --proto '=https' --tlsv1.2 -fsSL "$BASE_URL/plugins/${p}.solid-plugin" -o "$TMP_DIR/${p}.solid-plugin"
     verify_sha256 "$TMP_DIR/${p}.solid-plugin" "${p}.solid-plugin" "$SUMS_FILE"
     cp "$TMP_DIR/${p}.solid-plugin" "$SOLID_HOME/${p}.solid-plugin"
