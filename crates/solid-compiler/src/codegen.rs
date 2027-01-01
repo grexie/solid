@@ -6568,6 +6568,12 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 self.emit_expr_value(key)?;
                 self.instr(Instruction::LocalSet(key_s));
 
+                if matches!(expr.ty, IrType::String) {
+                    let empty_ptr = self.ctx.intern_string("");
+                    self.instr(Instruction::I32Const(empty_ptr as i32));
+                    self.instr(Instruction::LocalSet(result));
+                }
+
                 self.instr(Instruction::I32Const(16));
                 self.instr(Instruction::Call(get_env));
                 self.instr(Instruction::I32Const(16));

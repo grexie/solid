@@ -878,3 +878,81 @@ suspend fun handleRequest(): String {
     assert_eq!(cob_out.status, 200);
     assert_eq!(String::from_utf8(cob_out.body).unwrap().trim(), "COBOL85");
 }
+
+#[tokio::test]
+async fn all_20_direct_http_quickstarts_handle_default_and_greeting_env() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("examples/quickstart");
+    let engine = SolidEngine::new(MeteringConfig {
+        fuel: Some(50_000_000),
+        epoch_interval: Some(std::time::Duration::from_millis(10)),
+        max_memory_bytes: Some(32 * 1024 * 1024),
+    })
+    .unwrap();
+    let sup = Supervisor::new_root(engine.clone());
+
+    let cases: &[(&str, Language)] = &[
+        ("typescript", Language::TypeScript),
+        ("rust", Language::Rust),
+        ("go", Language::Go),
+        ("c", Language::C),
+        ("cpp", Language::Cpp),
+        ("swift", Language::Swift),
+        ("java", Language::Java),
+        ("python", Language::Python),
+        ("cs", Language::CSharp),
+        ("vb", Language::VisualBasic),
+        ("ruby", Language::Ruby),
+        ("fortran", Language::Fortran),
+        ("haskell", Language::Haskell),
+        ("cobol", Language::Cobol),
+        ("kotlin", Language::Kotlin),
+        ("zig", Language::Zig),
+        ("erlang", Language::Erlang),
+        ("lua", Language::Lua),
+        ("pascal", Language::Pascal),
+        ("ada", Language::Ada),
+    ];
+
+    for (slug, lang) in cases {
+        let proj = root.join(slug);
+        let compiled = solid_compiler::compile_to_memory(*lang, &proj, Some(slug))
+            .unwrap_or_else(|e| panic!("quickstart '{slug}' failed to compile: {e}"));
+        let comp = engine
+            .compile_component(&compiled.component_bytes)
+            .unwrap_or_else(|e| panic!("quickstart '{slug}' failed wasmtime compile: {e}"));
+
+        // 1. Default (no GREETING env)
+        let spec_default = WorkerSpec::from_component(comp.clone())
+            .with_net_policy(NetPolicy::Deny)
+            .with_fuel(50_000_000);
+        let out_default = sup
+            .invoke_http_request(&spec_default, "GET", "/", &[], &[], 1024 * 1024)
+            .await
+            .unwrap_or_else(|e| panic!("quickstart '{slug}' default HTTP failed: {e}"));
+        let body_default = String::from_utf8(out_default.body).unwrap();
+        assert!(
+            body_default.contains("Hello from Solid!"),
+            "quickstart '{slug}' default body mismatch: {body_default:?}"
+        );
+
+        // 2. Custom GREETING env
+        let spec_custom = WorkerSpec::from_component(comp)
+            .with_env(vec![("GREETING".into(), "Welcome from Solid!".into())])
+            .with_net_policy(NetPolicy::Deny)
+            .with_fuel(50_000_000);
+        let out_custom = sup
+            .invoke_http_request(&spec_custom, "GET", "/", &[], &[], 1024 * 1024)
+            .await
+            .unwrap_or_else(|e| panic!("quickstart '{slug}' GREETING HTTP failed: {e}"));
+        let body_custom = String::from_utf8(out_custom.body).unwrap();
+        assert!(
+            body_custom.contains("Welcome from Solid!"),
+            "quickstart '{slug}' GREETING body mismatch: {body_custom:?}"
+        );
+    }
+}
