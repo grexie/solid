@@ -8,4 +8,5 @@ target/
 *.cwasm
 Cargo.lock
 !/Cargo.lock
+!/runtime/Cargo.lock
 node_modules/

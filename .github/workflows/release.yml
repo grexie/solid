@@ -35,10 +35,10 @@ jobs:
       matrix:
         include:
           - target: darwin-arm64
-            runner: macos-14
+            runner: macos-15
             rust_target: aarch64-apple-darwin
           - target: darwin-amd64
-            runner: macos-14
+            runner: macos-15
             rust_target: x86_64-apple-darwin
           - target: linux-arm64
             runner: ubuntu-24.04-arm
@@ -67,7 +67,7 @@ jobs:
   build-plugins:
     name: Build 23 Lang/Pages + 6 Signed Composable Platform Plugins
     needs: [verify-ci]
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install lld & Zig

@@ -129,9 +129,16 @@ def read_workspace_version():
 
 
 def read_wasmtime_version():
-    lock = open(os.path.join(RUNTIME_DIR, "Cargo.lock")).read()
-    m = re.search(r'name = "wasmtime"\nversion = "([^"]+)"', lock)
-    return m.group(1) if m else "50.0.5"
+    for cand in (
+        os.path.join(RUNTIME_DIR, "Cargo.lock"),
+        os.path.join(ROOT, "Cargo.lock"),
+    ):
+        if os.path.isfile(cand):
+            lock = open(cand).read()
+            m = re.search(r'name = "wasmtime"\nversion = "([^"]+)"', lock)
+            if m:
+                return m.group(1)
+    return "50.0.5"
 
 
 def find_ar_tool():

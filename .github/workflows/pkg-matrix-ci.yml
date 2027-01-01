@@ -135,7 +135,7 @@ jobs:
   macos-arm64-full-matrix:
     name: Full 6-Target Offline Packaging Matrix (macOS arm64)
     if: github.event_name != 'pull_request'
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install lld & Zig on macOS arm64
