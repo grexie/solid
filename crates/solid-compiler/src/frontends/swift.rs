@@ -264,6 +264,7 @@ fn parse_swift_fn(
     let loc = cur.loc();
     let name = cur.expect_ident()?;
     let params = parse_swift_params(cur)?;
+    while cur.eat_kw("async") || cur.eat_kw("throws") || cur.eat_kw("rethrows") {}
     let ret = if cur.eat(&TokKind::Arrow) {
         parse_simple_type_name(cur)?
     } else {

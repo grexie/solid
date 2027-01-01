@@ -282,9 +282,38 @@ pub fn build_pages_bundle(
     };
 
     let site = compile_pages_tree(input, name_override)?;
+    let entry_name = format!("{}.solid", sanitize_artifact_name(&site.artifact_name));
+    let mut manifest = site.manifest.unwrap_or_else(|| SolidManifest {
+        app: AppSection {
+            name: site.artifact_name.clone(),
+            entry: entry_name.clone(),
+            mode: AppMode::Auto,
+            http_bind: Some("0.0.0.0:8080".to_string()),
+        },
+        metering: MeteringSection::default(),
+        embed: EmbedSection::default(),
+        signing: None,
+        playground: None,
+    });
+    if manifest.app.entry.is_empty() {
+        manifest.app.entry = entry_name.clone();
+    }
+    if manifest.app.http_bind.is_none() {
+        manifest.app.http_bind = Some("0.0.0.0:8080".to_string());
+    }
+
     let engine = if precompile {
+        let epoch_ms = manifest
+            .metering
+            .epoch_interval_ms
+            .or_else(|| manifest.metering.timeout_ms.map(|_| 10));
+        let metering = MeteringConfig {
+            fuel: manifest.metering.fuel_default,
+            epoch_interval: epoch_ms.map(std::time::Duration::from_millis),
+            max_memory_bytes: manifest.metering.max_memory_bytes,
+        };
         Some(
-            SolidEngine::new(MeteringConfig::unmetered())
+            SolidEngine::new(metering)
                 .map_err(|e| CompilerError::Codegen(format!("failed to init SolidEngine: {e}")))?,
         )
     } else {
@@ -307,26 +336,6 @@ pub fn build_pages_bundle(
         )
     })
     .map_err(|e| CompilerError::Codegen(format!("failed to build pages runtime artifact: {e}")))?;
-
-    let entry_name = format!("{}.solid", sanitize_artifact_name(&site.artifact_name));
-    let mut manifest = site.manifest.unwrap_or_else(|| SolidManifest {
-        app: AppSection {
-            name: site.artifact_name.clone(),
-            entry: entry_name.clone(),
-            mode: AppMode::Auto,
-            http_bind: Some("0.0.0.0:8080".to_string()),
-        },
-        metering: MeteringSection::default(),
-        embed: EmbedSection::default(),
-        signing: None,
-        playground: None,
-    });
-    if manifest.app.entry.is_empty() {
-        manifest.app.entry = entry_name.clone();
-    }
-    if manifest.app.http_bind.is_none() {
-        manifest.app.http_bind = Some("0.0.0.0:8080".to_string());
-    }
 
     let entry_bytes = entry_art
         .to_bytes()

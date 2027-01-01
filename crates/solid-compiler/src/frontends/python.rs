@@ -222,7 +222,7 @@ fn parse_python_files(files: &[(PathBuf, String)]) -> CompilerResult<LangModule>
                 module.structs.push(st);
                 continue;
             }
-            if line.text.starts_with("def ") {
+            if line.text.starts_with("def ") || line.text.starts_with("async def ") {
                 let f = parse_py_def(path, &lines, &mut idx, None)?;
                 if seen_fns.insert(f.name.clone()) {
                     module.functions.push(f);
@@ -259,7 +259,7 @@ fn parse_py_class(
 
     while *idx < lines.len() && lines[*idx].indent > base_indent {
         let t = &lines[*idx].text;
-        if t.starts_with("def ") {
+        if t.starts_with("def ") || t.starts_with("async def ") {
             let f = parse_py_def(path, lines, idx, Some(&cname))?;
             if f.name == "__init__" {
                 // Collect `self.x = ...` assignments as struct fields if not already declared
@@ -317,6 +317,7 @@ fn parse_py_def(
     let loc = SourceLoc::line_col(path, header.line_no, 1);
     let toks = lex_brace_lang(&header.text, false);
     let mut cur = TokenCursor::new(path.to_path_buf(), toks);
+    cur.eat_kw("async");
     cur.eat_kw("def");
     let name = cur.expect_ident()?;
     cur.expect(&TokKind::LParen)?;
@@ -727,6 +728,9 @@ fn parse_py_pow(cur: &mut TokenCursor) -> CompilerResult<LangExpr> {
 }
 
 fn parse_py_unary(cur: &mut TokenCursor) -> CompilerResult<LangExpr> {
+    if cur.eat_kw("await") {
+        return parse_py_unary(cur);
+    }
     if cur.eat(&TokKind::Minus) {
         let e = parse_py_unary(cur)?;
         return Ok(LangExpr::Unary(crate::ir::UnaryOp::Neg, Box::new(e)));

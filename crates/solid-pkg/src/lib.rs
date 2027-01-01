@@ -25,7 +25,8 @@ pub use manifest::{
 pub use packer::{
     bundle_solids, is_solid_bundle, load_embedded_bundle, load_solid_bundle_bytes, package_bundle,
     package_bundle_in_memory, package_bundle_with_mounts, package_bundle_with_pq,
-    package_executable, package_executable_from_solid, package_executable_with_pq,
+    package_executable, package_executable_for_target, package_executable_from_solid,
+    package_executable_from_solid_for_target, package_executable_with_pq,
     resolve_confined_path, PackageFooter,
     PackedBundle, PackedMount, ARCHIVE_MAGIC, FOOTER_MAGIC, FOOTER_SIZE, PQ_TRAILER_MAGIC,
     SIG_FLAG_ED25519, SIG_FLAG_MLDSA65,

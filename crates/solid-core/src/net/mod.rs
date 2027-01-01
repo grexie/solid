@@ -1,4 +1,5 @@
 pub mod http_adapter;
+pub mod websocket;
 
 use async_trait::async_trait;
 use bytes::Bytes;

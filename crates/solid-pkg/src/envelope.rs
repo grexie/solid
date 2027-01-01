@@ -151,6 +151,28 @@ impl SolidArtifact {
         Ok(artifact)
     }
 
+    /// Attaches a target-specific AOT precompiled native machine-code `.cwasm` slice to this
+    /// `.solid` artifact (re-signing if `signing_key` is provided).
+    pub fn with_precompiled_target(
+        mut self,
+        target_label: impl Into<String>,
+        cwasm_bytes: Vec<u8>,
+        signing_key: Option<&SigningKey>,
+    ) -> Result<Self> {
+        let sha = hex::encode(Sha256::digest(&cwasm_bytes));
+        self.metadata.cwasm_target = Some(target_label.into());
+        self.metadata.cwasm_sha256 = Some(sha);
+        self.cwasm_bytes = Some(cwasm_bytes);
+        if let Some(sk) = signing_key {
+            let digest = self.signing_digest()?;
+            let sig = sk.sign(&digest);
+            self.signature = Some(sig.to_bytes());
+        } else {
+            self.signature = None;
+        }
+        Ok(self)
+    }
+
     /// Attaches plugin manifest metadata to a `.solid-plugin` envelope (re-signing if needed).
     pub fn with_plugin_metadata(
         mut self,

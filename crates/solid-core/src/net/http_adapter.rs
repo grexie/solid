@@ -18,7 +18,7 @@ pub const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Default connect timeout for pinned allow-list HTTP/HTTPS requests.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn shared_tls_config() -> Result<Arc<rustls::ClientConfig>, HttpError> {
+pub(crate) fn shared_tls_config() -> Result<Arc<rustls::ClientConfig>, HttpError> {
     static TLS_CFG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
     let res = TLS_CFG.get_or_init(|| {
         let mut roots = rustls::RootCertStore::empty();

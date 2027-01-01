@@ -961,7 +961,11 @@ fn lower_expr(
             }
 
             // Builtin environment lookup (`solid_env(key)` / `getenv(key)`).
-            if matches!(callee.as_str(), "solid_env" | "getenv" | "get_env") && args.len() == 1 {
+            if (callee.eq_ignore_ascii_case("solid_env")
+                || callee.eq_ignore_ascii_case("getenv")
+                || callee.eq_ignore_ascii_case("get_env"))
+                && args.len() == 1
+            {
                 let key = lower_expr(b, &args[0], structs)?;
                 let key_str = if matches!(key.ty, IrType::String) {
                     key
@@ -973,6 +977,12 @@ fn lower_expr(
                     IrType::String,
                     IrExprKind::ProcessEnvGet(Box::new(key_str)),
                 ));
+            }
+
+            // Universal Solid HTTP, Streaming, Outbound HTTP, Inbound/Outbound WebSocket,
+            // JSON encode/decode & Form encode/decode builtins (available in all 21 lang_ast languages).
+            if let Some(builtin_expr) = try_lower_solid_net_builtin(b, callee, args, structs)? {
+                return Ok(builtin_expr);
             }
 
             if let Some((fid, sig)) = b.fn_map.get(callee).cloned() {
@@ -1113,6 +1123,9 @@ fn lower_expr(
                                 op: StringTransformOp::Trim,
                             },
                         ));
+                    }
+                    "to_string" | "to_owned" | "as_str" | "clone" | "ToString" => {
+                        return Ok(obj);
                     }
                     _ => {}
                 }
@@ -1733,6 +1746,17 @@ fn parse_unary(
             cur.bump();
             parse_unary(cur, allow_struct_lit)
         }
+        // Prefix `await expr`, `co_await expr`, `try await expr` (C#, Swift, C++, Kotlin)
+        TokKind::Ident(s) if matches!(s.as_str(), "await" | "co_await") => {
+            cur.bump();
+            parse_unary(cur, allow_struct_lit)
+        }
+        TokKind::Ident(s) if s == "try" => {
+            cur.bump();
+            cur.eat(&TokKind::Question);
+            cur.eat(&TokKind::Bang);
+            parse_unary(cur, allow_struct_lit)
+        }
         _ => parse_postfix(cur, allow_struct_lit),
     }
 }
@@ -1749,6 +1773,10 @@ fn parse_postfix(
                 cur.bump();
                 let loc = cur.loc();
                 let field = cur.expect_ident()?;
+                // Rust postfix `.await` -> transparent async unwrap
+                if field == "await" && !matches!(cur.peek(), TokKind::LParen) {
+                    continue;
+                }
                 if cur.eat(&TokKind::LParen) {
                     let args = parse_arg_list(cur)?;
                     // Recognize `Math.sqrt`, `math.Sqrt`, `Console.WriteLine`, `fmt.Println`, `System.out.println`
@@ -2226,7 +2254,7 @@ pub fn map_type_name(raw: &str) -> LangType {
         | "short" | "byte" => LangType::F64, // Unified f64 numeric ABI across Solid languages
         "bool" | "boolean" | "Bool" | "Boolean" => LangType::Bool,
         "String" | "str" | "string" | "char" => LangType::Str,
-        "void" | "Void" | "None" | "()" => LangType::Void,
+        "void" | "Void" | "None" | "()" | "Task" | "ValueTask" | "Unit" => LangType::Void,
         other => LangType::Named(other.to_string()),
     }
 }
@@ -2467,4 +2495,701 @@ fn expand_swift_interp_string(
         acc = LangExpr::Binary(BinaryOp::Add, Box::new(acc), Box::new(p));
     }
     Ok(acc)
+}
+
+/// Lowers Solid's universal HTTP (inbound streaming, headers, query, status), Outbound HTTP,
+/// Inbound/Outbound WebSocket, RFC-8259 JSON encode/decode, and URL/Form encode/decode builtins
+/// across all `lang_ast` language frontends (case-, underscore-, and hyphen-insensitive).
+fn try_lower_solid_net_builtin(
+    b: &mut IrBuilder,
+    callee: &str,
+    args: &[LangExpr],
+    structs: &HashMap<String, usize>,
+) -> CompilerResult<Option<IrExpr>> {
+    let norm: String = callee
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+
+    let as_str = |e: IrExpr| -> IrExpr {
+        if matches!(e.ty, IrType::String) {
+            e
+        } else {
+            IrExpr::new(IrType::String, IrExprKind::ToString(Box::new(e)))
+        }
+    };
+    let as_num = |e: IrExpr| -> IrExpr {
+        if matches!(e.ty, IrType::Number) {
+            e
+        } else {
+            IrExpr::new(
+                IrType::Number,
+                IrExprKind::CastNumber {
+                    expr: Box::new(e),
+                    target: IrType::Number,
+                },
+            )
+        }
+    };
+    let empty_str = || IrExpr::new(IrType::String, IrExprKind::String(String::new()));
+    let str_lit = |s: &str| IrExpr::new(IrType::String, IrExprKind::String(s.to_string()));
+
+    let res = match norm.as_str() {
+        // ---- Inbound HTTP Request ----
+        "httpmethod" | "httpreqmethod" | "reqmethod" if args.is_empty() => {
+            IrExpr::new(IrType::String, IrExprKind::HttpMethod)
+        }
+        "httppath" | "httpreqpath" | "reqpath" if args.is_empty() => {
+            IrExpr::new(IrType::String, IrExprKind::HttpPath)
+        }
+        "httpurl" | "httppathwithquery" | "requrl" if args.is_empty() => {
+            IrExpr::new(IrType::String, IrExprKind::HttpPathWithQuery)
+        }
+        "httpquerystring" | "httpqueryraw" | "reqquerystring" if args.is_empty() => {
+            IrExpr::new(IrType::String, IrExprKind::HttpQueryRaw)
+        }
+        "httpquery" | "httpqueryget" | "httpqueryparam" | "reqquery" if args.len() == 1 => {
+            let k = as_str(lower_expr(b, &args[0], structs)?);
+            IrExpr::new(IrType::String, IrExprKind::HttpQueryGet(Box::new(k)))
+        }
+        "httpheader" | "httpreqheader" | "reqheader" if args.len() == 1 => {
+            let k = as_str(lower_expr(b, &args[0], structs)?);
+            IrExpr::new(IrType::String, IrExprKind::HttpReqHeader(Box::new(k)))
+        }
+        "httpbody" | "httpreqbody" | "reqbody" if args.is_empty() => {
+            IrExpr::new(IrType::String, IrExprKind::HttpReqBody)
+        }
+        "httpbodyread" | "httpreadchunk" | "httpreqbodyread" | "reqreadchunk"
+            if args.len() <= 1 =>
+        {
+            let max = if let Some(a) = args.first() {
+                lower_expr(b, a, structs)?
+            } else {
+                IrExpr::new(IrType::Int32, IrExprKind::Int32(16384))
+            };
+            IrExpr::new(IrType::String, IrExprKind::HttpReqBodyRead(Box::new(max)))
+        }
+
+        // ---- Inbound HTTP Response & Streaming ----
+        "httpsetstatus" | "httpstatus" | "resstatus" if args.len() == 1 => {
+            let code = lower_expr(b, &args[0], structs)?;
+            IrExpr::new(IrType::Void, IrExprKind::HttpRespSetStatus(Box::new(code)))
+        }
+        "httpsetheader" | "resheader" | "ressetheader" if args.len() == 2 => {
+            let k = as_str(lower_expr(b, &args[0], structs)?);
+            let v = as_str(lower_expr(b, &args[1], structs)?);
+            IrExpr::new(
+                IrType::Void,
+                IrExprKind::HttpRespSetHeader {
+                    name: Box::new(k),
+                    value: Box::new(v),
+                    append: false,
+                },
+            )
+        }
+        "httpaddheader" | "httpappendheader" | "resappendheader" if args.len() == 2 => {
+            let k = as_str(lower_expr(b, &args[0], structs)?);
+            let v = as_str(lower_expr(b, &args[1], structs)?);
+            IrExpr::new(
+                IrType::Void,
+                IrExprKind::HttpRespSetHeader {
+                    name: Box::new(k),
+                    value: Box::new(v),
+                    append: true,
+                },
+            )
+        }
+        "httpwrite" | "httpwritechunk" | "reswrite" | "httpsend" if args.len() == 1 => {
+            let chunk = as_str(lower_expr(b, &args[0], structs)?);
+            IrExpr::new(IrType::Void, IrExprKind::HttpRespWrite(Box::new(chunk)))
+        }
+        "httpwritejson" | "httpsendjson" | "resjson" if args.len() == 1 => {
+            let v = lower_expr(b, &args[0], structs)?;
+            IrExpr::new(
+                IrType::Void,
+                IrExprKind::HttpRespWriteJson {
+                    value: Box::new(v),
+                    raw_if_json_str: true,
+                },
+            )
+        }
+        "httpwriteform" | "httpsendform" | "resform" if args.len() == 1 => {
+            let s = as_str(lower_expr(b, &args[0], structs)?);
+            IrExpr::new(IrType::Void, IrExprKind::HttpRespWriteForm(Box::new(s)))
+        }
+        "httpwriteformfield" | "resformfield" if args.len() == 2 => {
+            let k = as_str(lower_expr(b, &args[0], structs)?);
+            let v = as_str(lower_expr(b, &args[1], structs)?);
+            IrExpr::new(
+                IrType::Void,
+                IrExprKind::HttpRespWriteFormField {
+                    key: Box::new(k),
+                    value: Box::new(v),
+                },
+            )
+        }
+
+        // ---- JSON Encode / Decode (Strings & HTTP Body Streams) ----
+        "jsonencode" | "jsonstringify" if args.len() == 1 => {
+            let v = lower_expr(b, &args[0], structs)?;
+            IrExpr::new(IrType::String, IrExprKind::JsonEncode(Box::new(v)))
+        }
+        "jsonget" | "jsondecode" if args.len() == 2 => {
+            let j = as_str(lower_expr(b, &args[0], structs)?);
+            let p = as_str(lower_expr(b, &args[1], structs)?);
+            IrExpr::new(
+                IrType::String,
+                IrExprKind::JsonGet {
+                    json: Box::new(j),
+                    path: Box::new(p),
+                },
+            )
+        }
+        "jsonhas" if args.len() == 2 => {
+            let j = as_str(lower_expr(b, &args[0], structs)?);
+            let p = as_str(lower_expr(b, &args[1], structs)?);
+            IrExpr::new(
+                IrType::Boolean,
+                IrExprKind::JsonHas {
+                    json: Box::new(j),
+                    path: Box::new(p),
+                },
+            )
+        }
+        "jsongetnum" | "jsongetnumber" if args.len() == 2 => {
+            let j = as_str(lower_expr(b, &args[0], structs)?);
+            let p = as_str(lower_expr(b, &args[1], structs)?);
+            let raw = IrExpr::new(
+                IrType::String,
+                IrExprKind::JsonGet {
+                    json: Box::new(j),
+                    path: Box::new(p),
+                },
+            );
+            IrExpr::new(IrType::Number, IrExprKind::ParseFloat(Box::new(raw)))
+        }
+        "jsonlen" | "jsonarraylen" if (1..=2).contains(&args.len()) => {
+            let j = as_str(lower_expr(b, &args[0], structs)?);
+            let p = if let Some(a) = args.get(1) {
+                as_str(lower_expr(b, a, structs)?)
+            } else {
+                empty_str()
+            };
+            let len_i32 = IrExpr::new(
+                IrType::Int32,
+                IrExprKind::JsonLen {
+                    json: Box::new(j),
+                    path: Box::new(p),
+                },
+            );
+            as_num(len_i32)
+        }
+        "jsonset" if args.len() == 3 => {
+            let o = as_str(lower_expr(b, &args[0], structs)?);
+            let k = as_str(lower_expr(b, &args[1], structs)?);
+            let v = lower_expr(b, &args[2], structs)?;
+            IrExpr::new(
+                IrType::String,
+                IrExprKind::JsonSet {
+                    obj: Box::new(o),
+                    key: Box::new(k),
+                    value: Box::new(v),
+                    raw: false,
+                },
+            )
+        }
+        "jsonsetraw" if args.len() == 3 => {
+            let o = as_str(lower_expr(b, &args[0], structs)?);
+            let k = as_str(lower_expr(b, &args[1], structs)?);
+            let v = as_str(lower_expr(b, &args[2], structs)?);
+            IrExpr::new(
+                IrType::String,
+                IrExprKind::JsonSet {
+                    obj: Box::new(o),
+                    key: Box::new(k),
+                    value: Box::new(v),
+                    raw: true,
+                },
+            )
+        }
+        "httpbodyjson" | "httpreqjson" | "reqjson" if args.len() == 1 => {
+            let p = as_str(lower_expr(b, &args[0], structs)?);
+            IrExpr::new(
+                IrType::String,
+                IrExprKind::JsonGet {
+                    json: Box::new(IrExpr::new(IrType::String, IrExprKind::HttpReqBody)),
+                    path: Box::new(p),
+                },
+            )
+        }
+        "httpbodyjsonhas" | "httpreqjsonhas" if args.len() == 1 => {
+            let p = as_str(lower_expr(b, &args[0], structs)?);
+            IrExpr::new(
+                IrType::Boolean,
+                IrExprKind::JsonHas {
+                    json: Box::new(IrExpr::new(IrType::String, IrExprKind::HttpReqBody)),
+                    path: Box::new(p),
+                },
+            )
+        }
+        "httpbodyjsonnum" | "httpreqjsonnum" if args.len() == 1 => {
+            let p = as_str(lower_expr(b, &args[0], structs)?);
+            let raw = IrExpr::new(
+                IrType::String,
+                IrExprKind::JsonGet {
+                    json: Box::new(IrExpr::new(IrType::String, IrExprKind::HttpReqBody)),
+                    path: Box::new(p),
+                },
+            );
+            IrExpr::new(IrType::Number, IrExprKind::ParseFloat(Box::new(raw)))
+        }
+        "httpbodyjsonlen" if args.len() <= 1 => {
+            let p = if let Some(a) = args.first() {
+                as_str(lower_expr(b, a, structs)?)
+            } else {
+                empty_str()
+            };
+            let len_i32 = IrExpr::new(
+                IrType::Int32,
+                IrExprKind::JsonLen {
+                    json: Box::new(IrExpr::new(IrType::String, IrExprKind::HttpReqBody)),
+                    path: Box::new(p),
+                },
+            );
+            as_num(len_i32)
+        }
+
+        // ---- URL / Form Parameter Encode & Decode (Strings & HTTP Body Streams) ----
+        "urlencode" | "formencode" | "encodeuricomponent" if args.len() == 1 => {
+            let s = as_str(lower_expr(b, &args[0], structs)?);
+            IrExpr::new(IrType::String, IrExprKind::UrlEncode(Box::new(s)))
+        }
+        "urldecode" | "formdecode" | "decodeuricomponent" if args.len() == 1 => {
+            let s = as_str(lower_expr(b, &args[0], structs)?);
+            IrExpr::new(IrType::String, IrExprKind::UrlDecode(Box::new(s)))
+        }
+        "formget" if args.len() == 2 => {
+            let form = as_str(lower_expr(b, &args[0], structs)?);
+            let key = as_str(lower_expr(b, &args[1], structs)?);
+            IrExpr::new(
+                IrType::String,
+                IrExprKind::FormGet {
+                    form: Box::new(form),
+                    key: Box::new(key),
+                },
+            )
+        }
+        "formhas" if args.len() == 2 => {
+            let form = as_str(lower_expr(b, &args[0], structs)?);
+            let key = as_str(lower_expr(b, &args[1], structs)?);
+            IrExpr::new(
+                IrType::Boolean,
+                IrExprKind::FormHas {
+                    form: Box::new(form),
+                    key: Box::new(key),
+                },
+            )
+        }
+        "formappend" | "formset" if args.len() == 3 => {
+            let form = as_str(lower_expr(b, &args[0], structs)?);
+            let key = as_str(lower_expr(b, &args[1], structs)?);
+            let val = as_str(lower_expr(b, &args[2], structs)?);
+            IrExpr::new(
+                IrType::String,
+                IrExprKind::FormAppend {
+                    form: Box::new(form),
+                    key: Box::new(key),
+                    value: Box::new(val),
+                },
+            )
+        }
+        "httpbodyform" | "httpform" | "httpformparam" | "reqform" if args.len() == 1 => {
+            let key = as_str(lower_expr(b, &args[0], structs)?);
+            IrExpr::new(
+                IrType::String,
+                IrExprKind::FormGet {
+                    form: Box::new(IrExpr::new(IrType::String, IrExprKind::HttpReqBody)),
+                    key: Box::new(key),
+                },
+            )
+        }
+        "httpbodyformhas" | "httpformhas" if args.len() == 1 => {
+            let key = as_str(lower_expr(b, &args[0], structs)?);
+            IrExpr::new(
+                IrType::Boolean,
+                IrExprKind::FormHas {
+                    form: Box::new(IrExpr::new(IrType::String, IrExprKind::HttpReqBody)),
+                    key: Box::new(key),
+                },
+            )
+        }
+
+        // ---- Inbound WebSocket Helpers ----
+        "wsconnectionid" | "wsconnid" if args.is_empty() => IrExpr::new(
+            IrType::String,
+            IrExprKind::HttpReqHeader(Box::new(str_lit("x-solid-ws-connection-id"))),
+        ),
+        "wsevent" if args.is_empty() => IrExpr::new(
+            IrType::String,
+            IrExprKind::HttpReqHeader(Box::new(str_lit("x-solid-ws-event"))),
+        ),
+        "wsopcode" if args.is_empty() => IrExpr::new(
+            IrType::String,
+            IrExprKind::HttpReqHeader(Box::new(str_lit("x-solid-ws-opcode"))),
+        ),
+        "wspath" if args.is_empty() => IrExpr::new(
+            IrType::String,
+            IrExprKind::HttpReqHeader(Box::new(str_lit("x-solid-ws-path"))),
+        ),
+        "wssetkey" if args.len() == 1 => {
+            let k = as_str(lower_expr(b, &args[0], structs)?);
+            IrExpr::new(
+                IrType::Void,
+                IrExprKind::HttpRespSetHeader {
+                    name: Box::new(str_lit("x-solid-ws-key")),
+                    value: Box::new(k),
+                    append: false,
+                },
+            )
+        }
+        "wsbroadcast" if args.is_empty() => IrExpr::new(
+            IrType::Void,
+            IrExprKind::HttpRespSetHeader {
+                name: Box::new(str_lit("x-solid-ws-broadcast")),
+                value: Box::new(str_lit("true")),
+                append: false,
+            },
+        ),
+        "wssendto" if args.len() == 1 => {
+            let target = as_str(lower_expr(b, &args[0], structs)?);
+            IrExpr::new(
+                IrType::Void,
+                IrExprKind::HttpRespSetHeader {
+                    name: Box::new(str_lit("x-solid-ws-target")),
+                    value: Box::new(target),
+                    append: false,
+                },
+            )
+        }
+        "wssendtokey" if args.len() == 1 => {
+            let key = as_str(lower_expr(b, &args[0], structs)?);
+            IrExpr::new(
+                IrType::Void,
+                IrExprKind::HttpRespSetHeader {
+                    name: Box::new(str_lit("x-solid-ws-target-key")),
+                    value: Box::new(key),
+                    append: false,
+                },
+            )
+        }
+
+        // ---- Outbound HTTP Client (`wasi:http/outgoing-handler@0.2.0`) ----
+        "httpget" | "fetch" if (1..=2).contains(&args.len()) => {
+            b.wasi_usage.http_client = true;
+            let url = as_str(lower_expr(b, &args[0], structs)?);
+            let headers = if let Some(h) = args.get(1) {
+                as_str(lower_expr(b, h, structs)?)
+            } else {
+                empty_str()
+            };
+            IrExpr::new(
+                IrType::String,
+                IrExprKind::HttpFetchAll {
+                    method: Box::new(str_lit("GET")),
+                    url: Box::new(url),
+                    headers: Box::new(headers),
+                    body: Box::new(empty_str()),
+                },
+            )
+        }
+        "httphead" if (1..=2).contains(&args.len()) => {
+            b.wasi_usage.http_client = true;
+            let url = as_str(lower_expr(b, &args[0], structs)?);
+            let headers = if let Some(h) = args.get(1) {
+                as_str(lower_expr(b, h, structs)?)
+            } else {
+                empty_str()
+            };
+            IrExpr::new(
+                IrType::String,
+                IrExprKind::HttpFetchAll {
+                    method: Box::new(str_lit("HEAD")),
+                    url: Box::new(url),
+                    headers: Box::new(headers),
+                    body: Box::new(empty_str()),
+                },
+            )
+        }
+        "httpdelete" if (1..=2).contains(&args.len()) => {
+            b.wasi_usage.http_client = true;
+            let url = as_str(lower_expr(b, &args[0], structs)?);
+            let headers = if let Some(h) = args.get(1) {
+                as_str(lower_expr(b, h, structs)?)
+            } else {
+                empty_str()
+            };
+            IrExpr::new(
+                IrType::String,
+                IrExprKind::HttpFetchAll {
+                    method: Box::new(str_lit("DELETE")),
+                    url: Box::new(url),
+                    headers: Box::new(headers),
+                    body: Box::new(empty_str()),
+                },
+            )
+        }
+        "httppost" if (2..=3).contains(&args.len()) => {
+            b.wasi_usage.http_client = true;
+            let url = as_str(lower_expr(b, &args[0], structs)?);
+            let body = as_str(lower_expr(b, &args[1], structs)?);
+            let headers = if let Some(h) = args.get(2) {
+                as_str(lower_expr(b, h, structs)?)
+            } else {
+                empty_str()
+            };
+            IrExpr::new(
+                IrType::String,
+                IrExprKind::HttpFetchAll {
+                    method: Box::new(str_lit("POST")),
+                    url: Box::new(url),
+                    headers: Box::new(headers),
+                    body: Box::new(body),
+                },
+            )
+        }
+        "httpput" if (2..=3).contains(&args.len()) => {
+            b.wasi_usage.http_client = true;
+            let url = as_str(lower_expr(b, &args[0], structs)?);
+            let body = as_str(lower_expr(b, &args[1], structs)?);
+            let headers = if let Some(h) = args.get(2) {
+                as_str(lower_expr(b, h, structs)?)
+            } else {
+                empty_str()
+            };
+            IrExpr::new(
+                IrType::String,
+                IrExprKind::HttpFetchAll {
+                    method: Box::new(str_lit("PUT")),
+                    url: Box::new(url),
+                    headers: Box::new(headers),
+                    body: Box::new(body),
+                },
+            )
+        }
+        "httppatch" if (2..=3).contains(&args.len()) => {
+            b.wasi_usage.http_client = true;
+            let url = as_str(lower_expr(b, &args[0], structs)?);
+            let body = as_str(lower_expr(b, &args[1], structs)?);
+            let headers = if let Some(h) = args.get(2) {
+                as_str(lower_expr(b, h, structs)?)
+            } else {
+                empty_str()
+            };
+            IrExpr::new(
+                IrType::String,
+                IrExprKind::HttpFetchAll {
+                    method: Box::new(str_lit("PATCH")),
+                    url: Box::new(url),
+                    headers: Box::new(headers),
+                    body: Box::new(body),
+                },
+            )
+        }
+        "httpresponseok" | "httpfetchok" if args.is_empty() => {
+            b.wasi_usage.http_client = true;
+            IrExpr::new(
+                IrType::Boolean,
+                IrExprKind::Logical {
+                    op: LogicalOp::And,
+                    left: Box::new(IrExpr::new(
+                        IrType::Boolean,
+                        IrExprKind::Binary {
+                            op: BinaryOp::Ge,
+                            left: Box::new(IrExpr::new(IrType::Int32, IrExprKind::HttpFetchStatus)),
+                            right: Box::new(IrExpr::new(IrType::Int32, IrExprKind::Int32(200))),
+                        },
+                    )),
+                    right: Box::new(IrExpr::new(
+                        IrType::Boolean,
+                        IrExprKind::Binary {
+                            op: BinaryOp::Lt,
+                            left: Box::new(IrExpr::new(IrType::Int32, IrExprKind::HttpFetchStatus)),
+                            right: Box::new(IrExpr::new(IrType::Int32, IrExprKind::Int32(300))),
+                        },
+                    )),
+                },
+            )
+        }
+        "httprequest" | "httpfetch" if (2..=4).contains(&args.len()) => {
+            b.wasi_usage.http_client = true;
+            let method = as_str(lower_expr(b, &args[0], structs)?);
+            let url = as_str(lower_expr(b, &args[1], structs)?);
+            let headers = if let Some(h) = args.get(2) {
+                as_str(lower_expr(b, h, structs)?)
+            } else {
+                empty_str()
+            };
+            let body = if let Some(bd) = args.get(3) {
+                as_str(lower_expr(b, bd, structs)?)
+            } else {
+                empty_str()
+            };
+            IrExpr::new(
+                IrType::String,
+                IrExprKind::HttpFetchAll {
+                    method: Box::new(method),
+                    url: Box::new(url),
+                    headers: Box::new(headers),
+                    body: Box::new(body),
+                },
+            )
+        }
+        "httpfetchopen" if (2..=4).contains(&args.len()) => {
+            b.wasi_usage.http_client = true;
+            let method = as_str(lower_expr(b, &args[0], structs)?);
+            let url = as_str(lower_expr(b, &args[1], structs)?);
+            let headers = if let Some(h) = args.get(2) {
+                as_str(lower_expr(b, h, structs)?)
+            } else {
+                empty_str()
+            };
+            let body = if let Some(bd) = args.get(3) {
+                as_str(lower_expr(b, bd, structs)?)
+            } else {
+                empty_str()
+            };
+            let st = IrExpr::new(
+                IrType::Int32,
+                IrExprKind::HttpFetchOpen {
+                    method: Box::new(method),
+                    url: Box::new(url),
+                    headers: Box::new(headers),
+                    body: Box::new(body),
+                },
+            );
+            as_num(st)
+        }
+        "httpfetchread" if args.len() <= 1 => {
+            b.wasi_usage.http_client = true;
+            let max = if let Some(a) = args.first() {
+                lower_expr(b, a, structs)?
+            } else {
+                IrExpr::new(IrType::Int32, IrExprKind::Int32(16384))
+            };
+            IrExpr::new(IrType::String, IrExprKind::HttpFetchRead(Box::new(max)))
+        }
+        "httpfetchbody" | "httpfetchreadall" if args.is_empty() => {
+            b.wasi_usage.http_client = true;
+            IrExpr::new(IrType::String, IrExprKind::HttpFetchReadAll)
+        }
+        "httpfetchjson" if args.len() == 1 => {
+            b.wasi_usage.http_client = true;
+            let p = as_str(lower_expr(b, &args[0], structs)?);
+            IrExpr::new(
+                IrType::String,
+                IrExprKind::JsonGet {
+                    json: Box::new(IrExpr::new(IrType::String, IrExprKind::HttpFetchReadAll)),
+                    path: Box::new(p),
+                },
+            )
+        }
+        "httpfetchform" if args.len() == 1 => {
+            b.wasi_usage.http_client = true;
+            let k = as_str(lower_expr(b, &args[0], structs)?);
+            IrExpr::new(
+                IrType::String,
+                IrExprKind::FormGet {
+                    form: Box::new(IrExpr::new(IrType::String, IrExprKind::HttpFetchReadAll)),
+                    key: Box::new(k),
+                },
+            )
+        }
+        "httpfetchclose" if args.is_empty() => {
+            b.wasi_usage.http_client = true;
+            IrExpr::new(IrType::Void, IrExprKind::HttpFetchClose)
+        }
+        "httpresponsestatus" | "httpfetchstatus" if args.is_empty() => {
+            b.wasi_usage.http_client = true;
+            as_num(IrExpr::new(IrType::Int32, IrExprKind::HttpFetchStatus))
+        }
+        "httpresponseheader" | "httpfetchheader" if args.len() == 1 => {
+            b.wasi_usage.http_client = true;
+            let name = as_str(lower_expr(b, &args[0], structs)?);
+            IrExpr::new(IrType::String, IrExprKind::HttpFetchHeader(Box::new(name)))
+        }
+
+        // ---- Outbound WebSocket Client (`solid:net/websocket@0.1.0`) ----
+        "wsconnect" if (1..=2).contains(&args.len()) => {
+            b.wasi_usage.ws_client = true;
+            let url = as_str(lower_expr(b, &args[0], structs)?);
+            let headers = if let Some(h) = args.get(1) {
+                as_str(lower_expr(b, h, structs)?)
+            } else {
+                empty_str()
+            };
+            let h = IrExpr::new(
+                IrType::Int32,
+                IrExprKind::WsConnect {
+                    url: Box::new(url),
+                    headers: Box::new(headers),
+                },
+            );
+            as_num(h)
+        }
+        "wssend" if args.len() == 2 => {
+            b.wasi_usage.ws_client = true;
+            let handle = lower_expr(b, &args[0], structs)?;
+            let message = as_str(lower_expr(b, &args[1], structs)?);
+            IrExpr::new(
+                IrType::Boolean,
+                IrExprKind::WsSend {
+                    handle: Box::new(handle),
+                    message: Box::new(message),
+                    is_binary: false,
+                },
+            )
+        }
+        "wssendbinary" if args.len() == 2 => {
+            b.wasi_usage.ws_client = true;
+            let handle = lower_expr(b, &args[0], structs)?;
+            let message = as_str(lower_expr(b, &args[1], structs)?);
+            IrExpr::new(
+                IrType::Boolean,
+                IrExprKind::WsSend {
+                    handle: Box::new(handle),
+                    message: Box::new(message),
+                    is_binary: true,
+                },
+            )
+        }
+        "wsrecv" if (1..=2).contains(&args.len()) => {
+            b.wasi_usage.ws_client = true;
+            let handle = lower_expr(b, &args[0], structs)?;
+            let timeout = if let Some(t) = args.get(1) {
+                lower_expr(b, t, structs)?
+            } else {
+                IrExpr::new(IrType::Int32, IrExprKind::Int32(5000))
+            };
+            IrExpr::new(
+                IrType::String,
+                IrExprKind::WsRecv {
+                    handle: Box::new(handle),
+                    timeout_ms: Box::new(timeout),
+                },
+            )
+        }
+        "wsrecvok" if args.is_empty() => {
+            b.wasi_usage.ws_client = true;
+            IrExpr::new(IrType::Boolean, IrExprKind::WsRecvOk)
+        }
+        "wsclose" if args.len() == 1 => {
+            b.wasi_usage.ws_client = true;
+            let handle = lower_expr(b, &args[0], structs)?;
+            IrExpr::new(IrType::Void, IrExprKind::WsClose(Box::new(handle)))
+        }
+        _ => return Ok(None),
+    };
+
+    Ok(Some(res))
 }

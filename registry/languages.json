@@ -23,7 +23,7 @@
       "build_cmd": "solid build --typescript . -o app.solid",
       "precompile_cmd": "solid build --typescript . --precompile -o app.solid",
       "http_mode": "direct",
-      "http_summary": "Exports wasi:http/incoming-handler directly via handleRequest() returning a string response.",
+      "http_summary": "Exports wasi:http/incoming-handler directly via async handleRequest(req, res) with streaming bodies, headers, query params, JSON/Form codecs, WHATWG fetch(), and inbound/outbound WebSockets.",
       "expected_body": "Hello from Solid!\n",
       "expected_content_type": "text/plain; charset=utf-8",
       "description": "Strict zero-any TypeScript compiler with number -> f64, deep type traversal, and package.json solid manifests."
@@ -40,7 +40,7 @@
       "build_cmd": "solid build --rust . -o app.solid",
       "precompile_cmd": "solid build --rust . --precompile -o app.solid",
       "http_mode": "direct",
-      "http_summary": "Exports wasi:http/incoming-handler directly via handle_request() with zero LLVM dependency.",
+      "http_summary": "Exports wasi:http/incoming-handler directly via async fn handle_request() with streaming HTTP, JSON/Form codecs, outbound fetch/HTTP, and WebSockets — zero LLVM dependency.",
       "expected_body": "Hello from Solid!\n",
       "expected_content_type": "text/plain; charset=utf-8",
       "description": "Solid-focused Rust syntax lowering directly to canonical Solid IR with zero LLVM dependency."

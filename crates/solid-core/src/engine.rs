@@ -281,6 +281,34 @@ impl SolidEngine {
             .map_err(|e| SolidError::Compile(e.to_string()))
     }
 
+    /// Ahead-of-time compiles a portable WASI Preview 2 component directly into native CPU
+    /// machine code (`.cwasm`) for ANY target architecture triple (e.g.
+    /// `"x86_64-unknown-linux-gnu"`, `"aarch64-unknown-linux-gnu"`, `"aarch64-apple-darwin"`,
+    /// `"x86_64-pc-windows-msvc"`) matching `metering`'s fuel & epoch configuration.
+    ///
+    /// Works seamlessly for cross-compilation (zero LLVM, pure Cranelift codegen).
+    pub fn precompile_component_for_target(
+        metering: MeteringConfig,
+        target_triple: &str,
+        wasm_bytes: &[u8],
+    ) -> SolidResult<Vec<u8>> {
+        let mut config = Config::new();
+        config.wasm_component_model(true);
+        if metering.fuel.is_some() {
+            config.consume_fuel(true);
+        }
+        if metering.epoch_interval.is_some() {
+            config.epoch_interruption(true);
+        }
+        config
+            .target(target_triple)
+            .map_err(|e| SolidError::EngineConfig(format!("invalid target triple '{target_triple}': {e}")))?;
+        let engine = Engine::new(&config).map_err(|e| SolidError::EngineConfig(e.to_string()))?;
+        engine
+            .precompile_component(wasm_bytes)
+            .map_err(|e| SolidError::Compile(e.to_string()))
+    }
+
     /// Deserializes a precompiled `.cwasm` slice produced by this engine.
     ///
     /// # Safety

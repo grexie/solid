@@ -1126,23 +1126,116 @@ fn lower_lua_module_call(
     }
 }
 
-fn infer_lua_ret_type(stmts: &[LangStmt]) -> LangType {
+fn infer_lua_expr_type(
+    e: &LangExpr,
+    locals: &std::collections::HashMap<String, LangType>,
+) -> LangType {
+    match e {
+        LangExpr::Str(_) | LangExpr::FormatStr { .. } | LangExpr::ToString(_) => LangType::Str,
+        LangExpr::Bool(_) => LangType::Bool,
+        LangExpr::ArrayLit(_, _) => LangType::Array(Box::new(LangType::F64)),
+        LangExpr::Ident(name, _) => locals.get(name).cloned().unwrap_or(LangType::F64),
+        LangExpr::Binary(BinaryOp::Add, l, r) => {
+            if infer_lua_expr_type(l, locals) == LangType::Str
+                || infer_lua_expr_type(r, locals) == LangType::Str
+            {
+                LangType::Str
+            } else {
+                LangType::F64
+            }
+        }
+        LangExpr::Call { callee, .. } => {
+            let norm: String = callee
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            match norm.as_str() {
+                "getenv"
+                | "solidenv"
+                | "tostring"
+                | "httpmethod"
+                | "httppath"
+                | "httpurl"
+                | "httppathwithquery"
+                | "httpquerystring"
+                | "httpqueryraw"
+                | "httpquery"
+                | "httpqueryget"
+                | "httpqueryparam"
+                | "httpheader"
+                | "httpreqheader"
+                | "httpbody"
+                | "httpreqbody"
+                | "httpbodyread"
+                | "httpreadchunk"
+                | "jsonencode"
+                | "jsonstringify"
+                | "jsonget"
+                | "jsondecode"
+                | "jsonset"
+                | "jsonsetraw"
+                | "httpbodyjson"
+                | "httpreqjson"
+                | "urlencode"
+                | "urldecode"
+                | "formencode"
+                | "formdecode"
+                | "formget"
+                | "formappend"
+                | "formset"
+                | "httpbodyform"
+                | "httpform"
+                | "httpformparam"
+                | "wsconnectionid"
+                | "wsconnid"
+                | "wsevent"
+                | "wsopcode"
+                | "wspath"
+                | "httpget"
+                | "httppost"
+                | "httprequest"
+                | "httpfetch"
+                | "httpfetchread"
+                | "httpfetchbody"
+                | "httpfetchreadall"
+                | "httpfetchjson"
+                | "httpfetchform"
+                | "httpresponseheader"
+                | "httpfetchheader"
+                | "wsrecv" => LangType::Str,
+                "jsonhas" | "httpbodyjsonhas" | "formhas" | "httpbodyformhas" | "wssend"
+                | "wssendbinary" | "wsrecvok" => LangType::Bool,
+                _ => LangType::F64,
+            }
+        }
+        _ => LangType::F64,
+    }
+}
+
+fn infer_lua_ret_type_with_locals(
+    stmts: &[LangStmt],
+    locals: &mut std::collections::HashMap<String, LangType>,
+) -> LangType {
     for s in stmts {
         match s {
-            LangStmt::Return(Some(e)) => {
-                return match e {
-                    LangExpr::Str(_) => LangType::Str,
-                    LangExpr::Bool(_) => LangType::Bool,
-                    LangExpr::ArrayLit(_, _) => LangType::Array(Box::new(LangType::F64)),
-                    _ => LangType::F64,
-                };
+            LangStmt::Var { name, init, .. } => {
+                let t = infer_lua_expr_type(init, locals);
+                locals.insert(name.clone(), t);
             }
-            LangStmt::If { then_body, else_body, .. } => {
-                let t = infer_lua_ret_type(then_body);
+            LangStmt::Return(Some(e)) => {
+                return infer_lua_expr_type(e, locals);
+            }
+            LangStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                let t = infer_lua_ret_type_with_locals(then_body, locals);
                 if t != LangType::Void {
                     return t;
                 }
-                let e = infer_lua_ret_type(else_body);
+                let e = infer_lua_ret_type_with_locals(else_body, locals);
                 if e != LangType::Void {
                     return e;
                 }
@@ -1150,7 +1243,7 @@ fn infer_lua_ret_type(stmts: &[LangStmt]) -> LangType {
             LangStmt::While { body, .. }
             | LangStmt::ForRange { body, .. }
             | LangStmt::ForEach { body, .. } => {
-                let t = infer_lua_ret_type(body);
+                let t = infer_lua_ret_type_with_locals(body, locals);
                 if t != LangType::Void {
                     return t;
                 }
@@ -1159,6 +1252,11 @@ fn infer_lua_ret_type(stmts: &[LangStmt]) -> LangType {
         }
     }
     LangType::Void
+}
+
+fn infer_lua_ret_type(stmts: &[LangStmt]) -> LangType {
+    let mut locals = std::collections::HashMap::new();
+    infer_lua_ret_type_with_locals(stmts, &mut locals)
 }
 
 fn parse_lua_files(files: &[(PathBuf, String)]) -> CompilerResult<LangModule> {

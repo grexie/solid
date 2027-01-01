@@ -110,9 +110,39 @@ pub struct PlaygroundPolicySummary {
 
 struct MockPlaygroundTunnel;
 
+fn is_playground_mock_host(uri: &str) -> bool {
+    let rest = uri
+        .strip_prefix("http://")
+        .or_else(|| uri.strip_prefix("https://"))
+        .unwrap_or(uri);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority
+        .split('@')
+        .next_back()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "api.solid.internal"
+            | "vault.internal.mesh"
+            | "demo.solid.internal"
+            | "echo.solid.internal"
+    )
+}
+
 #[async_trait]
 impl NetworkTunnel for MockPlaygroundTunnel {
     async fn send_http(&self, req: TunnelHttpRequest) -> anyhow::Result<TunnelHttpResponse> {
+        if !is_playground_mock_host(&req.uri) {
+            anyhow::bail!(
+                "outbound HTTP to '{}' is disabled in the website playground (only built-in playground mock services are permitted)",
+                req.uri
+            );
+        }
         // Zero real network I/O — deterministic simulated upstream response.
         let body = serde_json::json!({
             "via": "solid-network-tunnel",
@@ -679,7 +709,7 @@ impl PlaygroundHost {
         .map_err(|e| (500, format!("component compilation task panicked: {e}")))?
         .map_err(|e| (500, format!("component compilation failed: {e}")))?;
 
-        let spec = WorkerSpec::from_component(component)
+        let spec = WorkerSpec::from_component(component.clone())
             .with_args(vec![format!("snippet.{}", lang.display_name())])
             .with_fs_policy(FsPolicy::Deny)
             .with_net_policy(NetPolicy::Deny)
@@ -687,6 +717,28 @@ impl PlaygroundHost {
             .with_timeout(Duration::from_millis(timeout_ms))
             .with_max_memory_bytes(self.config.max_memory_bytes)
             .with_capture_stdio(true);
+
+        if self.supervisor.component_exports_http(&component) {
+            let (status, body, elapsed, fuel_used) =
+                run_synthetic_http_component(&self.supervisor, spec, "/")
+                    .await
+                    .map_err(|e| (500, format!("sandbox HTTP execution failed: {e}")))?;
+            let rendered = format!("GET / HTTP/1.1\n\nHTTP/1.1 {status}\n\n{body}");
+            return Ok(PlaygroundCompileResponse {
+                ok: (200..400).contains(&status),
+                language: lang.display_name().to_string(),
+                outcome: "Completed".to_string(),
+                fuel_budget,
+                fuel_consumed: fuel_used,
+                compile_ms,
+                run_ms: elapsed.as_secs_f64() * 1000.0,
+                wasm_bytes,
+                stdout: truncate_utf8(rendered.as_bytes(), MAX_OUTPUT_BYTES),
+                stderr: String::new(),
+                error: None,
+                policy: policy_summary,
+            });
+        }
 
         let report = self
             .supervisor

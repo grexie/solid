@@ -164,6 +164,34 @@ pub struct PluginHost {
     metered_loaded: RwLock<HashMap<PathBuf, (u64, Option<SystemTime>, Component)>>,
 }
 
+/// Builds a `MeteringConfig` matching the runtime engine flags (`consume_fuel`,
+/// `epoch_interruption`) that `boot_embedded_bundle` / `solid pkg` will use when loading
+/// the precompiled `.cwasm` slice, preventing silent fallback to JIT compilation.
+pub(crate) fn precompile_metering_for_manifest(
+    manifest: Option<&SolidManifest>,
+) -> MeteringConfig {
+    if let Some(m) = manifest {
+        let epoch_ms = m
+            .metering
+            .epoch_interval_ms
+            .or_else(|| m.metering.timeout_ms.map(|_| 10))
+            .unwrap_or(10);
+        MeteringConfig {
+            fuel: Some(m.metering.fuel_default.unwrap_or(10_000_000)),
+            epoch_interval: Some(Duration::from_millis(epoch_ms)),
+            max_memory_bytes: m.metering.max_memory_bytes,
+        }
+    } else {
+        // Standalone `.solid` artifacts packaged with `solid pkg app.solid` default to
+        // both fuel and epoch metering (`packer.rs`).
+        MeteringConfig {
+            fuel: Some(10_000_000),
+            epoch_interval: Some(Duration::from_millis(10)),
+            max_memory_bytes: Some(33_554_432),
+        }
+    }
+}
+
 impl PluginHost {
     /// Phase 1 (Startup Discovery):
     /// Scans `SOLID_PLUGIN_DIR` and the directory containing the `solid` runtime binary for
@@ -691,7 +719,9 @@ impl PluginHost {
         let (compiled, plugin) = self.compile_project_to_memory(lang, input, name).await?;
 
         let precompile_engine = if precompile {
-            Some(SolidEngine::new(MeteringConfig::unmetered())?)
+            Some(SolidEngine::new(precompile_metering_for_manifest(
+                compiled.manifest.as_ref(),
+            ))?)
         } else {
             None
         };
@@ -1053,21 +1083,6 @@ impl PluginHost {
         let (site, pages_server_wasm, plugin) =
             self.compile_pages_tree_via_plugin(input, name_override).await?;
 
-        let engine = if precompile {
-            Some(SolidEngine::new(MeteringConfig::unmetered())?)
-        } else {
-            None
-        };
-
-        let stub_bytes = pages_runtime_stub_bytes();
-        let entry_art = SolidArtifact::build_from_bytes(
-            &pages_server_wasm,
-            &site.artifact_name,
-            engine.as_ref(),
-            signing_key,
-        )?
-        .with_runtime_stub("pages", RUNTIME_STUB_VERSION, stub_bytes, signing_key)?;
-
         let entry_name = format!("{}.solid", manifest::sanitize_artifact_name(&site.artifact_name));
         let mut solid_manifest = site.manifest.unwrap_or_else(|| SolidManifest {
             app: AppSection {
@@ -1087,6 +1102,23 @@ impl PluginHost {
         if solid_manifest.app.http_bind.is_none() {
             solid_manifest.app.http_bind = Some("0.0.0.0:8080".to_string());
         }
+
+        let engine = if precompile {
+            Some(SolidEngine::new(precompile_metering_for_manifest(Some(
+                &solid_manifest,
+            )))?)
+        } else {
+            None
+        };
+
+        let stub_bytes = pages_runtime_stub_bytes();
+        let entry_art = SolidArtifact::build_from_bytes(
+            &pages_server_wasm,
+            &site.artifact_name,
+            engine.as_ref(),
+            signing_key,
+        )?
+        .with_runtime_stub("pages", RUNTIME_STUB_VERSION, stub_bytes, signing_key)?;
 
         let mut modules = BTreeMap::new();
         modules.insert(solid_manifest.app.entry.clone(), entry_art.to_bytes()?);

@@ -240,6 +240,33 @@ impl TsType {
         matches!(self, TsType::Null | TsType::Undefined | TsType::Void)
     }
 
+    /// Creates a nominal branded built-in host handle type (represented as `i32` in Wasm),
+    /// e.g. `HttpRequest`, `HttpResponse`, `HttpHeaders`, `HttpQuery`, `FetchResponse`, `WebSocket`.
+    pub fn solid_brand(name: &str) -> TsType {
+        TsType::Object(ObjectType::from_fields([ObjectField {
+            name: "__solid_brand".to_string(),
+            ty: TsType::Literal(LiteralType::String(name.to_string())),
+            optional: false,
+            readonly: true,
+        }]))
+    }
+
+    /// Returns the solid brand name if this type is a built-in branded host handle type.
+    pub fn solid_brand_name(&self) -> Option<&str> {
+        if let TsType::Object(obj) = self {
+            if let Some(f) = obj.fields.get("__solid_brand") {
+                if let TsType::Literal(LiteralType::String(ref s)) = f.ty {
+                    return Some(s.as_str());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn is_solid_brand(&self, name: &str) -> bool {
+        self.solid_brand_name() == Some(name)
+    }
+
     pub fn is_heap_ptr(&self) -> bool {
         matches!(
             self,

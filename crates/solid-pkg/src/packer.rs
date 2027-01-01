@@ -807,10 +807,58 @@ fn ensure_manifest_signing_keys(
     }
 }
 
-fn build_archive_from_manifest_with_pq(
+fn metering_for_manifest(manifest: &SolidManifest) -> solid_core::MeteringConfig {
+    let epoch_ms = manifest
+        .metering
+        .epoch_interval_ms
+        .or_else(|| manifest.metering.timeout_ms.map(|_| 10))
+        .unwrap_or(10);
+    solid_core::MeteringConfig {
+        fuel: Some(manifest.metering.fuel_default.unwrap_or(10_000_000)),
+        epoch_interval: Some(std::time::Duration::from_millis(epoch_ms)),
+        max_memory_bytes: manifest.metering.max_memory_bytes,
+    }
+}
+
+/// Ahead-of-time compiles every `.solid` component in `modules` into native machine code
+/// (`.cwasm`) for `(target_triple, target_label)` matching `manifest.metering`.
+fn precompile_modules_for_target(
+    manifest: &SolidManifest,
+    modules: &mut BTreeMap<String, Vec<u8>>,
+    target_triple: &str,
+    target_label: &str,
+    signing_key: Option<&SigningKey>,
+) -> Result<usize> {
+    let metering = metering_for_manifest(manifest);
+    let mut compiled_count = 0usize;
+    for (name, bytes) in modules.iter_mut() {
+        let art = if SolidArtifact::is_solid_envelope(bytes) {
+            SolidArtifact::from_bytes(bytes)?
+        } else {
+            SolidArtifact::build_from_bytes(bytes, name, None, None)?
+        };
+        let cwasm = solid_core::SolidEngine::precompile_component_for_target(
+            metering.clone(),
+            target_triple,
+            &art.component_bytes,
+        )
+        .with_context(|| {
+            format!(
+                "failed to AOT-compile module '{name}' to native machine code for {target_triple}"
+            )
+        })?;
+        let updated = art.with_precompiled_target(target_label, cwasm, signing_key)?;
+        *bytes = updated.to_bytes()?;
+        compiled_count += 1;
+    }
+    Ok(compiled_count)
+}
+
+fn build_archive_from_manifest_with_pq_and_target(
     manifest_path: &Path,
     signing_key: Option<&SigningKey>,
     pq_signing_seed: Option<&[u8; 32]>,
+    native_target: Option<(&str, &str)>,
 ) -> Result<(Vec<u8>, [u8; 32])> {
     let base_dir = manifest_path
         .parent()
@@ -836,6 +884,10 @@ fn build_archive_from_manifest_with_pq(
         let data = fs::read(&full)
             .with_context(|| format!("failed to read module '{}'", full.display()))?;
         modules.insert(rel.clone(), data);
+    }
+
+    if let Some((triple, label)) = native_target {
+        precompile_modules_for_target(&manifest, &mut modules, triple, label, signing_key)?;
     }
 
     // Collect embedded static asset mounts (one or more VFS backends).
@@ -880,6 +932,14 @@ fn build_archive_from_manifest_with_pq(
     Ok((archive_bytes, archive_sha256))
 }
 
+fn build_archive_from_manifest_with_pq(
+    manifest_path: &Path,
+    signing_key: Option<&SigningKey>,
+    pq_signing_seed: Option<&[u8; 32]>,
+) -> Result<(Vec<u8>, [u8; 32])> {
+    build_archive_from_manifest_with_pq_and_target(manifest_path, signing_key, pq_signing_seed, None)
+}
+
 /// Packages a `solid.toml` manifest, all referenced `.solid` modules, and embedded static files
 /// onto a prebuilt `solid` runtime stub binary using the stub + trailer pattern (no `rustc` needed).
 pub fn package_executable(
@@ -891,6 +951,26 @@ pub fn package_executable(
     package_executable_with_pq(manifest_path, stub_path, output_path, signing_key, None)
 }
 
+/// Packages a `solid.toml` manifest into a native executable, ahead-of-time compiling all embedded
+/// `.solid` components into target native CPU machine code (`.cwasm`) for `(target_triple, target_label)`
+/// alongside any embedded VFS mounts.
+pub fn package_executable_for_target(
+    manifest_path: impl AsRef<Path>,
+    stub_path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    signing_key: Option<&SigningKey>,
+    native_target: Option<(&str, &str)>,
+) -> Result<PackageFooter> {
+    package_executable_with_pq_and_target(
+        manifest_path,
+        stub_path,
+        output_path,
+        signing_key,
+        None,
+        native_target,
+    )
+}
+
 /// Same as [`package_executable`], with optional NIST FIPS 204 ML-DSA-65 post-quantum signing (`PQ-006`).
 pub fn package_executable_with_pq(
     manifest_path: impl AsRef<Path>,
@@ -899,8 +979,30 @@ pub fn package_executable_with_pq(
     signing_key: Option<&SigningKey>,
     pq_signing_seed: Option<&[u8; 32]>,
 ) -> Result<PackageFooter> {
-    let (archive_bytes, archive_sha256) =
-        build_archive_from_manifest_with_pq(manifest_path.as_ref(), signing_key, pq_signing_seed)?;
+    package_executable_with_pq_and_target(
+        manifest_path,
+        stub_path,
+        output_path,
+        signing_key,
+        pq_signing_seed,
+        None,
+    )
+}
+
+fn package_executable_with_pq_and_target(
+    manifest_path: impl AsRef<Path>,
+    stub_path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    signing_key: Option<&SigningKey>,
+    pq_signing_seed: Option<&[u8; 32]>,
+    native_target: Option<(&str, &str)>,
+) -> Result<PackageFooter> {
+    let (archive_bytes, archive_sha256) = build_archive_from_manifest_with_pq_and_target(
+        manifest_path.as_ref(),
+        signing_key,
+        pq_signing_seed,
+        native_target,
+    )?;
 
     // Read stub binary (stripping any existing trailer if stub was itself packaged).
     let raw_stub = fs::read(stub_path.as_ref())
@@ -973,11 +1075,24 @@ pub fn package_executable_from_solid(
     output_path: impl AsRef<Path>,
     signing_key: Option<&SigningKey>,
 ) -> Result<PackageFooter> {
+    package_executable_from_solid_for_target(solid_path, stub_path, output_path, signing_key, None)
+}
+
+/// Same as [`package_executable_from_solid`], ahead-of-time compiling every `.solid` module into
+/// target-specific native CPU machine code (`.cwasm`) for `(target_triple, target_label)`
+/// alongside all embedded VFS mounts.
+pub fn package_executable_from_solid_for_target(
+    solid_path: impl AsRef<Path>,
+    stub_path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    signing_key: Option<&SigningKey>,
+    native_target: Option<(&str, &str)>,
+) -> Result<PackageFooter> {
     let solid_path = solid_path.as_ref();
     let raw = fs::read(solid_path)
         .with_context(|| format!("failed to read '{}'", solid_path.display()))?;
 
-    let (mut manifest, modules, mounts) = if is_solid_bundle(&raw) {
+    let (mut manifest, mut modules, mounts) = if is_solid_bundle(&raw) {
         let bundle = load_solid_bundle_bytes(&raw)?
             .ok_or_else(|| anyhow::anyhow!("invalid .solid bundle '{}'", solid_path.display()))?;
         let mut mods = BTreeMap::new();
@@ -1015,6 +1130,10 @@ pub fn package_executable_from_solid(
             solid_path.display()
         );
     };
+
+    if let Some((triple, label)) = native_target {
+        precompile_modules_for_target(&manifest, &mut modules, triple, label, signing_key)?;
+    }
 
     let initial_raw = toml::to_string_pretty(&manifest)?;
     let manifest_raw = ensure_manifest_signing_key(&initial_raw, &mut manifest, signing_key)?;

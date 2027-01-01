@@ -648,6 +648,7 @@ pub struct WorkerState {
     pub wasi: WasiCtx,
     pub http_ctx: WasiHttpCtx,
     pub http_hooks: SolidHttpHooks,
+    pub ws_client: crate::net::websocket::WsClientState,
     pub mount_table: Option<Arc<MountTable>>,
     pub fs_policy: FsPolicy,
     pub limiter: MemoryLimiter,
@@ -1288,6 +1289,8 @@ impl Supervisor {
                 .map_err(|e| SolidError::Runtime(anyhow::anyhow!(e)))?;
             wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)
                 .map_err(|e| SolidError::Runtime(anyhow::anyhow!(e)))?;
+            crate::net::websocket::add_websocket_to_linker(&mut linker)
+                .map_err(|e| SolidError::Runtime(anyhow::anyhow!(e)))?;
 
             if has_mount_table {
                 add_mount_table_to_linker(&mut linker, WorkerState::mount_table_view)
@@ -1367,7 +1370,8 @@ impl Supervisor {
             table: ResourceTable::new(),
             wasi: wasi_builder.build(),
             http_ctx: WasiHttpCtx::new(),
-            http_hooks: SolidHttpHooks::new(NetPolicy::Deny, egress_bytes),
+            http_hooks: SolidHttpHooks::new(NetPolicy::Deny, egress_bytes.clone()),
+            ws_client: crate::net::websocket::WsClientState::new(NetPolicy::Deny, egress_bytes),
             mount_table: None,
             fs_policy: FsPolicy::Deny,
             limiter,
@@ -1489,6 +1493,10 @@ impl Supervisor {
             wasi: wasi_builder.build(),
             http_ctx: WasiHttpCtx::new(),
             http_hooks: SolidHttpHooks::new(spec.net_policy.clone(), egress_bytes.clone()),
+            ws_client: crate::net::websocket::WsClientState::new(
+                spec.net_policy.clone(),
+                egress_bytes.clone(),
+            ),
             mount_table,
             fs_policy: spec.fs_policy.clone(),
             limiter,
@@ -1926,6 +1934,7 @@ impl Supervisor {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let supervisor = self.clone();
         let conn_sem = Arc::new(Semaphore::new(MAX_HTTP_CONNS));
+        let ws_hub = crate::net::websocket::LocalWsHub::new();
 
         let join = tokio::spawn(async move {
             loop {
@@ -1950,6 +1959,7 @@ impl Supervisor {
                         let sup = supervisor.clone();
                         let spec_c = spec.clone();
                         let pre_c = proxy_pre.clone();
+                        let hub_c = ws_hub.clone();
                         let mut conn_shutdown = shutdown_rx.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
@@ -1959,8 +1969,20 @@ impl Supervisor {
                                 let sup = sup.clone();
                                 let spec_c = spec_c.clone();
                                 let pre_c = pre_c.clone();
+                                let hub_r = hub_c.clone();
                                 let s_rx = req_shutdown.clone();
                                 async move {
+                                    if crate::net::websocket::is_websocket_upgrade_request(req.headers()) {
+                                        let ws_resp = crate::net::websocket::handle_local_websocket_upgrade(
+                                            sup, spec_c, hub_r, req,
+                                        )
+                                        .await;
+                                        let body_resp = crate::net::websocket::full_to_wasi_http_body(ws_resp);
+                                        return Ok(body_resp.map(|inner| CancelOnDropBody {
+                                            inner,
+                                            _guard: None,
+                                        }));
+                                    }
                                     handle_wasi_http_request(sup, spec_c, pre_c, req, s_rx).await
                                 }
                             });
@@ -1968,7 +1990,8 @@ impl Supervisor {
                                 .timer(TokioTimer)
                                 .header_read_timeout(HTTP_HEADER_READ_TIMEOUT)
                                 .keep_alive(false)
-                                .serve_connection(io, service);
+                                .serve_connection(io, service)
+                                .with_upgrades();
                             tokio::select! {
                                 _ = conn_shutdown.changed() => {
                                     tracing::debug!("HTTP connection cancelled on server shutdown");
@@ -2305,7 +2328,7 @@ impl Drop for GuestTaskGuard {
 /// the client disconnects, ensuring guest tasks never remain detached after an HTTP response (`SOLID-020`).
 struct CancelOnDropBody<B> {
     inner: B,
-    _guard: GuestTaskGuard,
+    _guard: Option<GuestTaskGuard>,
 }
 
 impl<B: hyper::body::Body + Unpin> hyper::body::Body for CancelOnDropBody<B> {
@@ -2425,7 +2448,7 @@ async fn handle_wasi_http_request(
             match recv_res {
                 Ok(Ok(resp)) => Ok(resp.map(|body| CancelOnDropBody {
                     inner: body,
-                    _guard: guard,
+                    _guard: Some(guard),
                 })),
                 Ok(Err(err_code)) => {
                     drop(guard);

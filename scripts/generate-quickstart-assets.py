@@ -85,10 +85,12 @@ def render_compose(entry: dict) -> str:
     mount_spec = "/data:/content" if entry["slug"] == "pages" else "/data:/data"
     return f"""services:
   app:
+    # Runs the signed image built in step 7 (`docker build --secret id=solid_signing_key,src=.solid-signing.key -t solid-quickstart-{entry['slug']}:local .`).
+    # Start with `docker compose up -d` (omit `--build` so Compose uses your signed image rather than rebuilding unsigned).
+    image: solid-quickstart-{entry['slug']}:local
     build:
       context: .
       dockerfile: Dockerfile
-    image: solid-quickstart-{entry['slug']}:local
     ports:
       - "127.0.0.1:8080:8080"
     env_file:
@@ -120,7 +122,7 @@ def render_compose(entry: dict) -> str:
     restart: unless-stopped
 
   # Optional HTTPS reverse proxy with automatic TLS (local CA for localhost, Let's Encrypt for a domain).
-  # Start with: docker compose --profile https up --build -d
+  # Start with: docker compose --profile https up -d
   caddy:
     image: caddy:2-alpine
     profiles: ["https"]
@@ -235,10 +237,13 @@ def main() -> int:
         docker_files = []
         for p in all_files:
             rel = p.relative_to(proj_dir).as_posix()
+            # Cloudflare Managed WAF blocks direct GET requests to `*.config` paths (e.g. Erlang `rebar.config`).
+            # Serve the plain-text mirror at `<rel>.txt` while keeping exact `<rel>` inside `<slug>.zip` and the `download` attribute.
+            mirror_rel = f"{rel}.txt" if rel.endswith(".config") else rel
             text = p.read_text(encoding="utf-8")
             rec = {
                 "path": rel,
-                "url": f"/quickstart/{slug}/{rel}",
+                "url": f"/quickstart/{slug}/{mirror_rel}",
                 "content": text,
             }
             if rel in shared:
@@ -252,7 +257,8 @@ def main() -> int:
             sync_file(exp_root / f"{slug}.zip", zip_bytes, args.check, diffs)
             for p in all_files:
                 rel = p.relative_to(proj_dir).as_posix()
-                sync_file(exp_root / slug / rel, p.read_bytes(), args.check, diffs)
+                mirror_rel = f"{rel}.txt" if rel.endswith(".config") else rel
+                sync_file(exp_root / slug / mirror_rel, p.read_bytes(), args.check, diffs)
 
         entry_out = dict(entry)
         entry_out["zip_url"] = f"/quickstart/{slug}.zip"

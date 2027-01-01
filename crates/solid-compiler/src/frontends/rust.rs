@@ -259,6 +259,7 @@ fn parse_rust_files(files: &[(PathBuf, String)]) -> CompilerResult<LangModule> {
                         continue;
                     }
                     let m_pub = cur.eat_kw("pub");
+                    let _ = cur.eat_kw("async");
                     if cur.eat_kw("fn") {
                         let f = parse_rust_fn(&mut cur, Some(&target), m_pub)?;
                         if f.receiver.is_some() {
@@ -281,6 +282,7 @@ fn parse_rust_files(files: &[(PathBuf, String)]) -> CompilerResult<LangModule> {
                 continue;
             }
 
+            let _ = cur.eat_kw("async");
             if cur.eat_kw("fn") {
                 let f = parse_rust_fn(&mut cur, None, is_pub)?;
                 if seen_fns.insert(f.name.clone()) {

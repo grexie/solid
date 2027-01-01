@@ -97,8 +97,25 @@ pub fn build_with_frontend(
         encode_wasip2_component(core_wasm, &result.ir.wasi_usage, &result.ir.exports)?;
 
     let engine = if opts.precompile {
+        let metering = if let Some(ref m) = result.manifest {
+            let epoch_ms = m
+                .metering
+                .epoch_interval_ms
+                .or_else(|| m.metering.timeout_ms.map(|_| 10));
+            MeteringConfig {
+                fuel: m.metering.fuel_default,
+                epoch_interval: epoch_ms.map(std::time::Duration::from_millis),
+                max_memory_bytes: m.metering.max_memory_bytes,
+            }
+        } else {
+            MeteringConfig {
+                fuel: Some(10_000_000),
+                epoch_interval: Some(std::time::Duration::from_millis(10)),
+                max_memory_bytes: Some(33_554_432),
+            }
+        };
         Some(
-            SolidEngine::new(MeteringConfig::unmetered())
+            SolidEngine::new(metering)
                 .map_err(|e| CompilerError::Codegen(format!("failed to init SolidEngine: {e}")))?,
         )
     } else {
@@ -212,6 +229,8 @@ pub fn link_ir_programs(programs: Vec<IrProgram>) -> IrProgram {
         linked.wasi_usage.args |= prog.wasi_usage.args;
         linked.wasi_usage.env |= prog.wasi_usage.env;
         linked.wasi_usage.http_handler |= prog.wasi_usage.http_handler;
+        linked.wasi_usage.http_client |= prog.wasi_usage.http_client;
+        linked.wasi_usage.ws_client |= prog.wasi_usage.ws_client;
 
         for mut g in prog.globals {
             g.id += g_off;
@@ -402,7 +421,94 @@ fn remap_func_ids_expr(expr: &mut IrExpr, map: &std::collections::HashMap<usize,
         | IrExprKind::UnionFieldGet { expr: v, .. }
         | IrExprKind::MathUnary(_, v)
         | IrExprKind::ProcessExit(v)
-        | IrExprKind::ProcessEnvGet(v) => remap_func_ids_expr(v, map),
+        | IrExprKind::ProcessEnvGet(v)
+        | IrExprKind::HttpQueryGet(v)
+        | IrExprKind::HttpReqHeader(v)
+        | IrExprKind::HttpReqBodyRead(v)
+        | IrExprKind::HttpRespSetStatus(v)
+        | IrExprKind::HttpRespWrite(v)
+        | IrExprKind::HttpFetchHeader(v)
+        | IrExprKind::HttpFetchRead(v)
+        | IrExprKind::WsClose(v)
+        | IrExprKind::JsonEncode(v)
+        | IrExprKind::UrlEncode(v)
+        | IrExprKind::UrlDecode(v)
+        | IrExprKind::HttpRespWriteJson { value: v, .. }
+        | IrExprKind::HttpRespWriteForm(v) => remap_func_ids_expr(v, map),
+        IrExprKind::HttpRespSetHeader {
+            name: left,
+            value: right,
+            ..
+        }
+        | IrExprKind::WsConnect {
+            url: left,
+            headers: right,
+        }
+        | IrExprKind::WsSend {
+            handle: left,
+            message: right,
+            ..
+        }
+        | IrExprKind::WsRecv {
+            handle: left,
+            timeout_ms: right,
+        }
+        | IrExprKind::JsonGet {
+            json: left,
+            path: right,
+        }
+        | IrExprKind::JsonHas {
+            json: left,
+            path: right,
+        }
+        | IrExprKind::JsonLen {
+            json: left,
+            path: right,
+        }
+        | IrExprKind::FormGet {
+            form: left,
+            key: right,
+        }
+        | IrExprKind::FormHas {
+            form: left,
+            key: right,
+        }
+        | IrExprKind::HttpRespWriteFormField {
+            key: left,
+            value: right,
+        } => {
+            remap_func_ids_expr(left, map);
+            remap_func_ids_expr(right, map);
+        }
+        IrExprKind::JsonSet {
+            obj, key, value, ..
+        }
+        | IrExprKind::FormAppend {
+            form: obj,
+            key,
+            value,
+        } => {
+            remap_func_ids_expr(obj, map);
+            remap_func_ids_expr(key, map);
+            remap_func_ids_expr(value, map);
+        }
+        IrExprKind::HttpFetchOpen {
+            method,
+            url,
+            headers,
+            body,
+        }
+        | IrExprKind::HttpFetchAll {
+            method,
+            url,
+            headers,
+            body,
+        } => {
+            remap_func_ids_expr(method, map);
+            remap_func_ids_expr(url, map);
+            remap_func_ids_expr(headers, map);
+            remap_func_ids_expr(body, map);
+        }
         IrExprKind::Binary { left, right, .. }
         | IrExprKind::Logical { left, right, .. }
         | IrExprKind::FieldSet {
@@ -716,7 +822,94 @@ fn remap_expr(expr: &mut IrExpr, g_off: usize, c_off: usize, f_off: usize) {
         | IrExprKind::UnionTag(v)
         | IrExprKind::MathUnary(_, v)
         | IrExprKind::ProcessExit(v)
-        | IrExprKind::ProcessEnvGet(v) => remap_expr(v, g_off, c_off, f_off),
+        | IrExprKind::ProcessEnvGet(v)
+        | IrExprKind::HttpQueryGet(v)
+        | IrExprKind::HttpReqHeader(v)
+        | IrExprKind::HttpReqBodyRead(v)
+        | IrExprKind::HttpRespSetStatus(v)
+        | IrExprKind::HttpRespWrite(v)
+        | IrExprKind::HttpFetchHeader(v)
+        | IrExprKind::HttpFetchRead(v)
+        | IrExprKind::WsClose(v)
+        | IrExprKind::JsonEncode(v)
+        | IrExprKind::UrlEncode(v)
+        | IrExprKind::UrlDecode(v)
+        | IrExprKind::HttpRespWriteJson { value: v, .. }
+        | IrExprKind::HttpRespWriteForm(v) => remap_expr(v, g_off, c_off, f_off),
+        IrExprKind::HttpRespSetHeader {
+            name: left,
+            value: right,
+            ..
+        }
+        | IrExprKind::WsConnect {
+            url: left,
+            headers: right,
+        }
+        | IrExprKind::WsSend {
+            handle: left,
+            message: right,
+            ..
+        }
+        | IrExprKind::WsRecv {
+            handle: left,
+            timeout_ms: right,
+        }
+        | IrExprKind::JsonGet {
+            json: left,
+            path: right,
+        }
+        | IrExprKind::JsonHas {
+            json: left,
+            path: right,
+        }
+        | IrExprKind::JsonLen {
+            json: left,
+            path: right,
+        }
+        | IrExprKind::FormGet {
+            form: left,
+            key: right,
+        }
+        | IrExprKind::FormHas {
+            form: left,
+            key: right,
+        }
+        | IrExprKind::HttpRespWriteFormField {
+            key: left,
+            value: right,
+        } => {
+            remap_expr(left, g_off, c_off, f_off);
+            remap_expr(right, g_off, c_off, f_off);
+        }
+        IrExprKind::JsonSet {
+            obj, key, value, ..
+        }
+        | IrExprKind::FormAppend {
+            form: obj,
+            key,
+            value,
+        } => {
+            remap_expr(obj, g_off, c_off, f_off);
+            remap_expr(key, g_off, c_off, f_off);
+            remap_expr(value, g_off, c_off, f_off);
+        }
+        IrExprKind::HttpFetchOpen {
+            method,
+            url,
+            headers,
+            body,
+        }
+        | IrExprKind::HttpFetchAll {
+            method,
+            url,
+            headers,
+            body,
+        } => {
+            remap_expr(method, g_off, c_off, f_off);
+            remap_expr(url, g_off, c_off, f_off);
+            remap_expr(headers, g_off, c_off, f_off);
+            remap_expr(body, g_off, c_off, f_off);
+        }
         IrExprKind::ArrayGet {
             array: left,
             index: right,

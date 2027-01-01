@@ -211,6 +211,7 @@ fn parse_csharp_files(files: &[(PathBuf, String)]) -> CompilerResult<LangModule>
                             || cur.eat_kw("const")
                             || cur.eat_kw("virtual")
                             || cur.eat_kw("override")
+                            || cur.eat_kw("async")
                         {
                         } else {
                             break;

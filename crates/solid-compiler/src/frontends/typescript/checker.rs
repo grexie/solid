@@ -1,3 +1,6 @@
+#[path = "net_builtins.rs"]
+mod net_builtins;
+
 use crate::error::{CompilerError, CompilerResult, SourceLoc};
 use crate::frontends::typescript::any_check::reject_explicit_any;
 use crate::frontends::typescript::resolver::{source_type_for_path, ModuleId, ProjectGraph};
@@ -223,6 +226,7 @@ struct TsChecker<'a> {
     /// Current module & function scope stack
     cur_module: ModuleId,
     fn_stack: Vec<FnScope>,
+    init_temp_counter: u32,
     /// Active type parameter substitution map (for generic functions/interfaces/aliases)
     type_params: BTreeMap<String, IrType>,
 }
@@ -247,6 +251,7 @@ impl<'a> TsChecker<'a> {
             type_resolving: HashSet::new(),
             cur_module: graph.entry_module,
             fn_stack: Vec::new(),
+            init_temp_counter: 0,
             type_params: BTreeMap::new(),
         }
     }
@@ -1241,7 +1246,7 @@ impl<'a> TsChecker<'a> {
             "Number" => Ok(Some(IrType::Number)),
             "String" => Ok(Some(IrType::String)),
             "Boolean" => Ok(Some(IrType::Boolean)),
-            _ => Ok(None),
+            other => Ok(net_builtins::resolve_builtin_net_type(other)),
         }
     }
 
@@ -4517,11 +4522,14 @@ impl<'a> TsChecker<'a> {
     }
 
     fn lower_field_access(
-        &self,
+        &mut self,
         obj: IrExpr,
         prop: &str,
         offset: u32,
     ) -> CompilerResult<IrExpr> {
+        if let Some(net_expr) = self.try_lower_net_field_access(&obj, prop) {
+            return Ok(net_expr);
+        }
         if prop == "length" {
             if obj.ty.is_string_like() {
                 return Ok(IrExpr::new(
@@ -4873,7 +4881,11 @@ impl<'a> TsChecker<'a> {
                     let a = self.lower_arg(call, 0, None)?;
                     return Ok(IrExpr::new(IrType::Boolean, IrExprKind::Truthy(Box::new(a))));
                 }
-                _ => {}
+                other => {
+                    if let Some(net_expr) = self.try_lower_net_global_call(other, call)? {
+                        return Ok(net_expr);
+                    }
+                }
             }
         }
 
@@ -4954,6 +4966,13 @@ impl<'a> TsChecker<'a> {
                             IrType::String,
                             IrExprKind::JsonStringify(Box::new(a)),
                         ));
+                    }
+                    "JSON" | "Response" => {
+                        if let Some(net_expr) =
+                            self.try_lower_net_static_call(id.name.as_str(), method, call)?
+                        {
+                            return Ok(net_expr);
+                        }
                     }
                     "Array" if method == "isArray" => {
                         let a = self.lower_arg(call, 0, None)?;
@@ -5280,6 +5299,9 @@ impl<'a> TsChecker<'a> {
         method: &str,
         call: &'a CallExpression<'a>,
     ) -> CompilerResult<IrExpr> {
+        if let Some(net_expr) = self.try_lower_net_method_call(&obj, method, call)? {
+            return Ok(net_expr);
+        }
         // Class method call
         if let IrType::Class(cid) = obj.ty {
             if let Some((fid, sig)) = self.classes[cid].methods.get(method).cloned() {
@@ -5736,6 +5758,9 @@ impl<'a> TsChecker<'a> {
     fn lower_new(&mut self, n: &'a NewExpression<'a>) -> CompilerResult<IrExpr> {
         if let Expression::Identifier(id) = &n.callee {
             let name = id.name.as_str();
+            if let Some(net_expr) = self.try_lower_net_new(name, n)? {
+                return Ok(net_expr);
+            }
             if name == "Error" {
                 let msg = n
                     .arguments

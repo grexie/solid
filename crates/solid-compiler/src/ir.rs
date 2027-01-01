@@ -28,56 +28,154 @@ pub struct WasiUsage {
     pub env: bool,
     #[cfg_attr(feature = "plugin", serde(default))]
     pub http_handler: bool,
+    #[cfg_attr(feature = "plugin", serde(default))]
+    pub http_client: bool,
+    #[cfg_attr(feature = "plugin", serde(default))]
+    pub ws_client: bool,
 }
 
-/// Detected HTTP handler function in an `IrProgram` for `wasi:http/incoming-handler@0.2.0`.
+/// Calling convention for an HTTP handler function (`handleRequest` / `handle_request`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpParamMode {
+    /// `()` — 0 parameters; request data accessed via `http_*` builtins.
+    None,
+    /// `(path: String)` — passes full `path?query` (backward compatible).
+    Path,
+    /// `(method: String, path: String)` — passes method and `path?query` (backward compatible).
+    MethodPath,
+    /// `(req: HttpRequest)` — passes branded request handle (`1`).
+    RequestObj,
+    /// `(req: HttpRequest, res: HttpResponse)` — passes branded handles (`1`, `1`).
+    RequestResponseObj,
+}
+
+/// Detected WebSocket lifecycle handler (`onWsConnect`, `onWsMessage`, `onWsDisconnect`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WsHandlerSpec {
+    pub func_id: FuncId,
+    /// 0 = `()`, 1 = `(msg_or_conn: String)`, 2 = `(conn_id: String, msg: String)`,
+    /// 3 = `(conn_id: String, msg: String, opcode: String)`.
+    pub param_count: usize,
+    pub returns_string: bool,
+    pub is_req_res: bool,
+}
+
+/// Detected HTTP / WebSocket handler specification in an `IrProgram` for
+/// `wasi:http/incoming-handler@0.2.0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpHandlerSpec {
-    pub func_id: FuncId,
-    /// 0 = `()`, 1 = `(path: String)`, 2 = `(method: String, path: String)`.
-    pub param_count: usize,
-    /// `true` when the handler returns `IrType::String` directly; `false` when it returns `Void`
-    /// and writes its response via stdout (e.g. COBOL `HANDLE-REQUEST` paragraph).
+    pub func_id: Option<FuncId>,
+    pub param_mode: HttpParamMode,
+    /// `true` when the handler returns `IrType::String` directly.
     pub returns_string: bool,
+    /// `true` when the handler returns a `Response` / `HttpResponse` handle (already flushed!).
+    pub returns_response: bool,
+    pub ws_connect: Option<WsHandlerSpec>,
+    pub ws_message: Option<WsHandlerSpec>,
+    pub ws_disconnect: Option<WsHandlerSpec>,
 }
 
 impl IrProgram {
-    /// Detects an HTTP request handler function (`handle_request`, `handleRequest`, `HandleRequest`,
-    /// `http_handler`, or `serve_http`) so Solid compiles the component to export
-    /// `wasi:http/incoming-handler@0.2.0`.
+    /// Detects an HTTP request handler (`handle_request`, `handleRequest`, `HandleRequest`,
+    /// `http_handler`, `serve_http`) and/or inbound WebSocket handlers (`onWsConnect`,
+    /// `onWsMessage`, `onWsDisconnect`, `on_ws_*`, `ws_*`) so Solid compiles the component to
+    /// export `wasi:http/incoming-handler@0.2.0`.
     pub fn find_http_handler(&self) -> Option<HttpHandlerSpec> {
+        let mut http_fn: Option<(FuncId, HttpParamMode, bool, bool)> = None;
+        let mut ws_connect: Option<WsHandlerSpec> = None;
+        let mut ws_message: Option<WsHandlerSpec> = None;
+        let mut ws_disconnect: Option<WsHandlerSpec> = None;
+
         for f in &self.functions {
-            let base = f
-                .name
-                .rsplit(['.', ':'])
-                .next()
-                .unwrap_or(&f.name);
+            let base = f.name.rsplit(['.', ':']).next().unwrap_or(&f.name);
             let norm: String = base
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric())
                 .map(|c| c.to_ascii_lowercase())
                 .collect();
-            if !matches!(norm.as_str(), "handlerequest" | "httphandler" | "servehttp") {
-                continue;
-            }
-            if matches!(f.ret, IrType::String) {
-                let all_str = f.params.iter().all(|(_, t)| matches!(t, IrType::String));
-                if all_str && f.params.len() <= 2 {
-                    return Some(HttpHandlerSpec {
-                        func_id: f.id,
-                        param_count: f.params.len(),
-                        returns_string: true,
-                    });
+
+            if http_fn.is_none()
+                && matches!(norm.as_str(), "handlerequest" | "httphandler" | "servehttp")
+            {
+                let returns_string = matches!(f.ret, IrType::String);
+                let returns_response = f.ret.is_solid_brand("HttpResponse");
+                let returns_void = matches!(f.ret, IrType::Void | IrType::Undefined);
+                if returns_string || returns_void || returns_response {
+                    let param_mode = if f.params.is_empty() {
+                        Some(HttpParamMode::None)
+                    } else if f.params.len() == 1 && f.params[0].1.is_solid_brand("HttpRequest") {
+                        Some(HttpParamMode::RequestObj)
+                    } else if f.params.len() == 2
+                        && f.params[0].1.is_solid_brand("HttpRequest")
+                        && f.params[1].1.is_solid_brand("HttpResponse")
+                    {
+                        Some(HttpParamMode::RequestResponseObj)
+                    } else if f.params.len() == 1 && matches!(f.params[0].1, IrType::String) {
+                        Some(HttpParamMode::Path)
+                    } else if f.params.len() == 2
+                        && matches!(f.params[0].1, IrType::String)
+                        && matches!(f.params[1].1, IrType::String)
+                    {
+                        Some(HttpParamMode::MethodPath)
+                    } else {
+                        None
+                    };
+                    if let Some(mode) = param_mode {
+                        http_fn = Some((f.id, mode, returns_string, returns_response));
+                    }
                 }
-            } else if matches!(f.ret, IrType::Void | IrType::Undefined) && f.params.is_empty() {
-                return Some(HttpHandlerSpec {
-                    func_id: f.id,
-                    param_count: 0,
-                    returns_string: false,
-                });
+            }
+
+            let ws_slot = match norm.as_str() {
+                "onwsconnect" | "wsconnect" | "handlewsconnect" => Some(&mut ws_connect),
+                "onwsmessage" | "wsmessage" | "handlewsmessage" => Some(&mut ws_message),
+                "onwsdisconnect" | "wsdisconnect" | "handlewsdisconnect" => {
+                    Some(&mut ws_disconnect)
+                }
+                _ => None,
+            };
+            if let Some(slot) = ws_slot {
+                if slot.is_none() {
+                    let returns_string = matches!(f.ret, IrType::String);
+                    let returns_void = matches!(f.ret, IrType::Void | IrType::Undefined);
+                    if returns_string || returns_void {
+                        let is_req_res = f.params.len() == 2
+                            && f.params[0].1.is_solid_brand("HttpRequest")
+                            && f.params[1].1.is_solid_brand("HttpResponse");
+                        let all_str = f.params.iter().all(|(_, t)| matches!(t, IrType::String));
+                        if is_req_res || (all_str && f.params.len() <= 3) {
+                            *slot = Some(WsHandlerSpec {
+                                func_id: f.id,
+                                param_count: f.params.len(),
+                                returns_string,
+                                is_req_res,
+                            });
+                        }
+                    }
+                }
             }
         }
-        None
+
+        if http_fn.is_none()
+            && ws_connect.is_none()
+            && ws_message.is_none()
+            && ws_disconnect.is_none()
+        {
+            return None;
+        }
+        let (func_id, param_mode, returns_string, returns_response) = match http_fn {
+            Some((id, mode, rs, rr)) => (Some(id), mode, rs, rr),
+            None => (None, HttpParamMode::None, false, false),
+        };
+        Some(HttpHandlerSpec {
+            func_id,
+            param_mode,
+            returns_string,
+            returns_response,
+            ws_connect,
+            ws_message,
+            ws_disconnect,
+        })
     }
 }
 
@@ -462,6 +560,105 @@ pub enum IrExprKind {
     ProcessExit(Box<IrExpr>),
     ProcessArgs,
     ProcessEnvGet(Box<IrExpr>),
+
+    /// Inbound HTTP request/response & streaming operations (WASI HTTP incoming-handler)
+    HttpMethod,
+    HttpPath,
+    HttpPathWithQuery,
+    HttpQueryRaw,
+    HttpQueryGet(Box<IrExpr>),
+    HttpReqHeader(Box<IrExpr>),
+    HttpReqBody,
+    HttpReqBodyRead(Box<IrExpr>),
+    HttpRespSetStatus(Box<IrExpr>),
+    HttpRespSetHeader {
+        name: Box<IrExpr>,
+        value: Box<IrExpr>,
+        append: bool,
+    },
+    HttpRespWrite(Box<IrExpr>),
+
+    /// Outbound HTTP client operations (`wasi:http/outgoing-handler@0.2.0`)
+    HttpFetchOpen {
+        method: Box<IrExpr>,
+        url: Box<IrExpr>,
+        headers: Box<IrExpr>,
+        body: Box<IrExpr>,
+    },
+    HttpFetchAll {
+        method: Box<IrExpr>,
+        url: Box<IrExpr>,
+        headers: Box<IrExpr>,
+        body: Box<IrExpr>,
+    },
+    HttpFetchStatus,
+    HttpFetchHeader(Box<IrExpr>),
+    HttpFetchRead(Box<IrExpr>),
+    HttpFetchReadAll,
+    HttpFetchClose,
+
+    /// Outbound WebSocket client operations (`solid:net/websocket@0.1.0`)
+    WsConnect {
+        url: Box<IrExpr>,
+        headers: Box<IrExpr>,
+    },
+    WsSend {
+        handle: Box<IrExpr>,
+        message: Box<IrExpr>,
+        is_binary: bool,
+    },
+    WsRecv {
+        handle: Box<IrExpr>,
+        timeout_ms: Box<IrExpr>,
+    },
+    WsRecvOk,
+    WsClose(Box<IrExpr>),
+
+    /// Universal JSON & URL-encoded form encode/decode (usable on strings & HTTP body streams)
+    JsonEncode(Box<IrExpr>),
+    JsonGet {
+        json: Box<IrExpr>,
+        path: Box<IrExpr>,
+    },
+    JsonHas {
+        json: Box<IrExpr>,
+        path: Box<IrExpr>,
+    },
+    JsonLen {
+        json: Box<IrExpr>,
+        path: Box<IrExpr>,
+    },
+    JsonSet {
+        obj: Box<IrExpr>,
+        key: Box<IrExpr>,
+        value: Box<IrExpr>,
+        raw: bool,
+    },
+    UrlEncode(Box<IrExpr>),
+    UrlDecode(Box<IrExpr>),
+    FormGet {
+        form: Box<IrExpr>,
+        key: Box<IrExpr>,
+    },
+    FormHas {
+        form: Box<IrExpr>,
+        key: Box<IrExpr>,
+    },
+    FormAppend {
+        form: Box<IrExpr>,
+        key: Box<IrExpr>,
+        value: Box<IrExpr>,
+    },
+    HttpRespWriteJson {
+        value: Box<IrExpr>,
+        raw_if_json_str: bool,
+    },
+    HttpRespWriteForm(Box<IrExpr>),
+    HttpRespWriteFormField {
+        key: Box<IrExpr>,
+        value: Box<IrExpr>,
+    },
+
     /// Unconditional trap (for `throw` / `panic` / `never`)
     Trap(Option<Box<IrExpr>>),
 }

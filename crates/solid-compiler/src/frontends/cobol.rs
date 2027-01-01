@@ -1174,7 +1174,16 @@ impl<'a> CExprParser<'a> {
                     "MOD" | "REM" if args.len() >= 2 => Ok(LangExpr::Binary(BinaryOp::Rem, Box::new(args[0].clone()), Box::new(args[1].clone()))),
                     "MAX" if args.len() >= 2 => Ok(LangExpr::MathBinary(MathBinaryOp::Max, Box::new(args[0].clone()), Box::new(args[1].clone()))),
                     "MIN" if args.len() >= 2 => Ok(LangExpr::MathBinary(MathBinaryOp::Min, Box::new(args[0].clone()), Box::new(args[1].clone()))),
-                    _ => Ok(LangExpr::Int64(0)),
+                    "GETENV" | "SOLID_ENV" if !args.is_empty() => Ok(LangExpr::Call {
+                        callee: "getenv".to_string(),
+                        args: vec![args.remove(0)],
+                        loc,
+                    }),
+                    other => Ok(LangExpr::Call {
+                        callee: other.to_ascii_lowercase(),
+                        args,
+                        loc,
+                    }),
                 }
             }
             CTokKind::Word(w) if matches!(w.as_str(), "ZERO" | "ZEROS" | "ZEROES") => Ok(LangExpr::Int64(0)),

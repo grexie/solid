@@ -15,7 +15,7 @@ use solid_core::{
 };
 use solid_pkg::{
     bundle_solids, format_ed25519_public_key, is_solid_bundle, load_embedded_bundle,
-    load_solid_bundle_bytes, package_bundle, package_executable, parse_ed25519_signing_key,
+    load_solid_bundle_bytes, package_bundle, parse_ed25519_signing_key,
     AppMode, PackedBundle, SolidArtifact,
 };
 use std::collections::BTreeMap;
@@ -979,8 +979,11 @@ async fn boot_embedded_bundle(
         build_cli_metering(fuel_eff, timeout_ms_eff, epoch_ms_eff, max_mem_eff, true)
     } else {
         MeteringConfig {
-            fuel: fuel_eff,
-            epoch_interval: epoch_ms_eff.map(Duration::from_millis),
+            // Always enable fuel + epoch hooks on the engine so precompiled native `.cwasm`
+            // binaries deserialize cleanly with zero JIT regardless of whether SOLID_FUEL_DEFAULT
+            // or SOLID_TIMEOUT_MS are overridden at runtime.
+            fuel: Some(fuel_eff.unwrap_or(u64::MAX / 2)),
+            epoch_interval: Some(Duration::from_millis(epoch_ms_eff.unwrap_or(10))),
             max_memory_bytes: max_mem_eff,
         }
     };
@@ -1235,12 +1238,6 @@ async fn cmd_run(
         }
     }
 
-    let metering = build_cli_metering(fuel, timeout_ms, epoch_ms, max_memory, sandbox);
-    let engine = SolidEngine::new(metering)?;
-    let supervisor = build_cli_supervisor(engine.clone(), sandbox);
-    let _debug_srv = maybe_start_debug_server(&supervisor, debug_addr, debug_token).await?;
-    attach_optional_extensions(&supervisor, ui, sandbox);
-
     let artifact = if SolidArtifact::is_solid_envelope(&raw) {
         SolidArtifact::from_bytes(&raw)?
     } else {
@@ -1250,6 +1247,16 @@ async fn cmd_run(
             .unwrap_or("module");
         SolidArtifact::build_from_bytes(&raw, name, None, None)?
     };
+
+    let mut metering = build_cli_metering(fuel, timeout_ms, epoch_ms, max_memory, sandbox);
+    if !sandbox && artifact.cwasm_bytes.is_some() {
+        metering.fuel = metering.fuel.or(Some(u64::MAX / 2));
+        metering.epoch_interval = metering.epoch_interval.or(Some(Duration::from_millis(10)));
+    }
+    let engine = SolidEngine::new(metering)?;
+    let supervisor = build_cli_supervisor(engine.clone(), sandbox);
+    let _debug_srv = maybe_start_debug_server(&supervisor, debug_addr, debug_token).await?;
+    attach_optional_extensions(&supervisor, ui, sandbox);
 
     let (component, used_aot) = load_component_with_aot(&engine, &artifact, !sandbox)?;
     let mut guest_args = vec![input.display().to_string()];
@@ -2084,7 +2091,9 @@ async fn cmd_build(
                 &linked_ir.exports,
             )?;
             let engine = if precompile {
-                Some(SolidEngine::new(MeteringConfig::unmetered())?)
+                Some(SolidEngine::new(plugins::precompile_metering_for_manifest(
+                    None,
+                ))?)
             } else {
                 None
             };
@@ -2203,7 +2212,9 @@ async fn cmd_build(
         .map(parse_ed25519_signing_key)
         .transpose()?;
     let engine = if precompile {
-        Some(SolidEngine::new(MeteringConfig::unmetered())?)
+        Some(SolidEngine::new(plugins::precompile_metering_for_manifest(
+            None,
+        ))?)
     } else {
         None
     };
@@ -2334,6 +2345,18 @@ impl TargetPlatform {
             Self::WindowsAmd64 => "windows/amd64",
             Self::WindowsArm64 => "windows/arm64",
             Self::Wasm => "wasm32/wasip2",
+        }
+    }
+
+    fn wasmtime_target(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::DarwinArm64 => Some(("aarch64-apple-darwin", "aarch64-macos")),
+            Self::DarwinAmd64 => Some(("x86_64-apple-darwin", "x86_64-macos")),
+            Self::LinuxArm64 => Some(("aarch64-unknown-linux-gnu", "aarch64-linux")),
+            Self::LinuxAmd64 => Some(("x86_64-unknown-linux-gnu", "x86_64-linux")),
+            Self::WindowsAmd64 => Some(("x86_64-pc-windows-msvc", "x86_64-windows")),
+            Self::WindowsArm64 => Some(("aarch64-pc-windows-msvc", "aarch64-windows")),
+            Self::Wasm => None,
         }
     }
 
@@ -2839,7 +2862,8 @@ async fn cmd_pkg(
                                 return Err(e);
                             }
                             eprintln!(
-                                "solid pkg: app requires full WASI P2 host ({e}); packaging with host runtime stub"
+                                "solid pkg: compiling WASI P2 component to native {} machine code (with embedded runtime & VFS)...",
+                                tp.label()
                             );
                         }
                     }
@@ -2870,15 +2894,32 @@ async fn cmd_pkg(
         }
     };
 
+    let native_target = effective_platform.and_then(|tp| tp.wasmtime_target());
     let footer = if is_solid_input {
-        solid_pkg::package_executable_from_solid(&manifest, &stub_path, &output, sk.as_ref())?
+        solid_pkg::package_executable_from_solid_for_target(
+            &manifest,
+            &stub_path,
+            &output,
+            sk.as_ref(),
+            native_target,
+        )?
     } else {
-        package_executable(&manifest, &stub_path, &output, sk.as_ref())?
+        solid_pkg::package_executable_for_target(
+            &manifest,
+            &stub_path,
+            &output,
+            sk.as_ref(),
+            native_target,
+        )?
     };
+    let aot_desc = native_target
+        .map(|(_, lbl)| format!("native-aot={lbl}"))
+        .unwrap_or_else(|| "jit".to_string());
     println!(
-        "Packaged {} (platform={}, archive={} bytes, signed={}, sha256={}...)",
+        "Packaged {} (platform={}, {}, archive={} bytes, signed={}, sha256={}...)",
         output.display(),
         plat_label,
+        aot_desc,
         footer.archive_len,
         footer.sig_flags == 1,
         &hex::encode(footer.archive_sha256)[..12]
@@ -2897,6 +2938,19 @@ fn resolve_standalone_solid_input(input: &Path) -> Result<Option<(Vec<u8>, Strin
     if ext == "solid" || ext == "wasm" {
         let raw = std::fs::read(input)
             .with_context(|| format!("failed to read '{}'", input.display()))?;
+        // Unwrap single-entry portable `.solid` bundles (with no VFS mounts or child modules)
+        // so `pkg-<platform>.solid-plugin` can inspect & natively assemble CLI-only bundles,
+        // and HTTP/WASI-P2 apps fall back cleanly to Path B without a misleading parse error.
+        if solid_pkg::is_solid_bundle(&raw) {
+            if let Some(bundle) = solid_pkg::load_solid_bundle_bytes(&raw)? {
+                if !bundle.mounts.is_empty() || bundle.modules.len() > 1 {
+                    return Ok(None);
+                }
+                let entry_art = bundle.entry_artifact()?;
+                let entry_bytes = entry_art.to_bytes()?;
+                return Ok(Some((entry_bytes, bundle.manifest.app.name)));
+            }
+        }
         let name = input
             .file_stem()
             .and_then(|s| s.to_str())

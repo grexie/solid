@@ -30,14 +30,14 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.9.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/grexie/solid"
 
 [workspace.dependencies]
 # Core Wasmtime & WASI Preview 2 runtime
-wasmtime = { version = "50.0.1", features = ["component-model", "async", "cranelift"] }
+wasmtime = { version = "50.0.1", features = ["component-model", "async", "cranelift", "all-arch"] }
 wasmtime-wasi = "50.0.1"
 wasmtime-wasi-http = "50.0.1"
 

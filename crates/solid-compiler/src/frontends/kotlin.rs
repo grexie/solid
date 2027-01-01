@@ -295,6 +295,7 @@ fn parse_kotlin_files(files: &[(PathBuf, String)]) -> CompilerResult<LangModule>
                 module.structs.push(st);
                 continue;
             }
+            let _ = cur.eat_kw("suspend");
             if cur.eat_kw("fun") {
                 let f = parse_kotlin_fn(&mut cur, None)?;
                 if seen_fns.insert(f.name.clone()) {
@@ -363,7 +364,11 @@ fn parse_kotlin_class(cur: &mut TokenCursor) -> CompilerResult<LangStruct> {
             if matches!(cur.peek(), TokKind::RBrace) {
                 break;
             }
-            while cur.eat_kw("public") || cur.eat_kw("private") || cur.eat_kw("override") {}
+            while cur.eat_kw("public")
+                || cur.eat_kw("private")
+                || cur.eat_kw("override")
+                || cur.eat_kw("suspend")
+            {}
             if cur.eat_kw("val") || cur.eat_kw("var") {
                 let fname = cur.expect_ident()?;
                 let fty = if cur.eat(&TokKind::Colon) {

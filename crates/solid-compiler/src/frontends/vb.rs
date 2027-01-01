@@ -180,11 +180,20 @@ fn parse_vb_files(files: &[(PathBuf, String)]) -> CompilerResult<LangModule> {
 }
 
 fn starts_vb_proc(low: &str) -> bool {
-    let trimmed = low
-        .trim_start_matches("public ")
-        .trim_start_matches("private ")
-        .trim_start_matches("shared ")
-        .trim_start_matches("friend ");
+    let mut trimmed = low;
+    loop {
+        if let Some(rest) = trimmed
+            .strip_prefix("public ")
+            .or_else(|| trimmed.strip_prefix("private "))
+            .or_else(|| trimmed.strip_prefix("shared "))
+            .or_else(|| trimmed.strip_prefix("friend "))
+            .or_else(|| trimmed.strip_prefix("async "))
+        {
+            trimmed = rest;
+        } else {
+            break;
+        }
+    }
     trimmed.starts_with("sub ") || trimmed.starts_with("function ")
 }
 
@@ -267,7 +276,7 @@ fn parse_vb_proc(
     let loc = SourceLoc::line_col(path, line_no, 1);
     let toks = lex_brace_lang(header, false);
     let mut cur = TokenCursor::new(path.to_path_buf(), toks);
-    while matches!(cur.peek(), TokKind::Ident(s) if matches!(s.to_ascii_lowercase().as_str(), "public" | "private" | "shared" | "friend"))
+    while matches!(cur.peek(), TokKind::Ident(s) if matches!(s.to_ascii_lowercase().as_str(), "public" | "private" | "shared" | "friend" | "async"))
     {
         cur.bump();
     }
@@ -313,7 +322,16 @@ fn parse_vb_proc(
         if matches!(cur.peek(), TokKind::Ident(s) if s.eq_ignore_ascii_case("as")) {
             cur.bump();
             let tname = cur.expect_ident()?;
-            map_type_name(&tname)
+            if tname.eq_ignore_ascii_case("task") && cur.eat(&TokKind::LParen) {
+                if matches!(cur.peek(), TokKind::Ident(s) if s.eq_ignore_ascii_case("of")) {
+                    cur.bump();
+                }
+                let inner = cur.expect_ident()?;
+                cur.eat(&TokKind::RParen);
+                map_type_name(&inner)
+            } else {
+                map_type_name(&tname)
+            }
         } else {
             LangType::F64
         }
@@ -686,6 +704,10 @@ fn parse_vb_mul(cur: &mut TokenCursor) -> CompilerResult<LangExpr> {
 }
 
 fn parse_vb_unary(cur: &mut TokenCursor) -> CompilerResult<LangExpr> {
+    if matches!(cur.peek(), TokKind::Ident(s) if s.eq_ignore_ascii_case("await")) {
+        cur.bump();
+        return parse_vb_unary(cur);
+    }
     if cur.eat(&TokKind::Minus) {
         let e = parse_vb_unary(cur)?;
         return Ok(LangExpr::Unary(crate::ir::UnaryOp::Neg, Box::new(e)));
