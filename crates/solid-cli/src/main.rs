@@ -267,6 +267,10 @@ enum Commands {
         #[arg(long)]
         sign_key: Option<String>,
 
+        /// Path to a file containing the 32-byte hex Ed25519 signing seed (safer than --sign-key; keeps private keys out of shell history).
+        #[arg(long)]
+        sign_key_file: Option<PathBuf>,
+
         /// Optional plugin kind metadata to embed in a `.solid-plugin` header (e.g. `language-host`, `linter`).
         #[arg(long)]
         plugin_kind: Option<String>,
@@ -280,10 +284,11 @@ enum Commands {
         plugin_desc: Option<String>,
     },
 
-    /// Package a solid.toml manifest, .solid modules, and VFS mounts into a single executable
-    /// or a portable runtime-less .solid bundle (--bundle or -o *.solid).
+    /// Package a .solid artifact or solid.toml manifest (with embedded modules and VFS mounts)
+    /// into a native executable or a portable runtime-less .solid bundle (--bundle or -o *.solid).
     Pkg {
-        /// Path to solid.toml manifest.
+        /// Path to a .solid artifact or solid.toml manifest.
+        #[arg(value_name = "INPUT")]
         manifest: PathBuf,
 
         /// Output executable or .solid bundle path.
@@ -294,7 +299,7 @@ enum Commands {
         #[arg(long)]
         bundle: bool,
 
-        /// Optional prebuilt solid runtime stub binary (defaults to current executable).
+        /// Optional local runtime stub binary override (must match target platform and required capabilities).
         #[arg(long)]
         stub: Option<PathBuf>,
 
@@ -305,6 +310,10 @@ enum Commands {
         /// Optional 32-byte hex Ed25519 signing seed to sign the embedded archive.
         #[arg(long)]
         sign_key: Option<String>,
+
+        /// Path to a file containing the 32-byte hex Ed25519 signing seed (recommended; generated via `solid keygen -o .solid-signing.key`).
+        #[arg(long)]
+        sign_key_file: Option<PathBuf>,
     },
 
     /// Bundle multiple .solid files (and optional VFS mounts) into one portable .solid bundle.
@@ -330,12 +339,20 @@ enum Commands {
         /// Optional 32-byte hex Ed25519 signing seed to sign the bundle.
         #[arg(long)]
         sign_key: Option<String>,
+
+        /// Path to a file containing the 32-byte hex Ed25519 signing seed (safer than --sign-key).
+        #[arg(long)]
+        sign_key_file: Option<PathBuf>,
     },
 
-    /// Inspect a .solid artifact or packaged Solid executable.
+    /// Inspect a .solid artifact, .csolid cache, or packaged Solid executable.
     Inspect {
-        /// Path to a .solid file or packaged executable.
+        /// Path to a .solid file, .csolid cache, or packaged executable.
         path: PathBuf,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Attach to a live Solid executable's remote solid-debug endpoint (workers, metrics, events, cancel).
@@ -404,7 +421,18 @@ enum Commands {
     },
 
     /// Generate a fresh Ed25519 keypair for signing .solid artifacts and packaged executables.
-    Keygen,
+    /// Pass `--out .solid-signing.key` to write the private seed directly to a mode-0600 file
+    /// without printing it to stdout.
+    Keygen {
+        /// Write the 32-byte hex signing seed directly to this file (0600 permissions on Unix)
+        /// instead of printing the private key to stdout.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+
+        /// Overwrite an existing file when used with `--out`.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -512,10 +540,12 @@ async fn main() -> Result<()> {
             precompile,
             links,
             sign_key,
+            sign_key_file,
             plugin_kind,
             plugin_lang,
             plugin_desc,
         } => {
+            let resolved_sign_key = resolve_sign_key_opt(sign_key, sign_key_file)?;
             cmd_build(
                 plugin_host,
                 input,
@@ -525,7 +555,7 @@ async fn main() -> Result<()> {
                 name,
                 precompile,
                 links,
-                sign_key,
+                resolved_sign_key,
                 plugin_kind,
                 plugin_lang,
                 plugin_desc,
@@ -539,7 +569,11 @@ async fn main() -> Result<()> {
             stub,
             platform,
             sign_key,
-        } => cmd_pkg(plugin_host, manifest, output, bundle, stub, platform, sign_key).await,
+            sign_key_file,
+        } => {
+            let resolved_sign_key = resolve_sign_key_opt(sign_key, sign_key_file)?;
+            cmd_pkg(plugin_host, manifest, output, bundle, stub, platform, resolved_sign_key).await
+        }
         Commands::Bundle {
             entry,
             modules,
@@ -547,8 +581,12 @@ async fn main() -> Result<()> {
             name,
             mounts,
             sign_key,
-        } => cmd_bundle(entry, modules, output, name, mounts, sign_key),
-        Commands::Inspect { path } => cmd_inspect(path),
+            sign_key_file,
+        } => {
+            let resolved_sign_key = resolve_sign_key_opt(sign_key, sign_key_file)?;
+            cmd_bundle(entry, modules, output, name, mounts, resolved_sign_key)
+        }
+        Commands::Inspect { path, json } => cmd_inspect(path, json),
         Commands::Debug { url, action, token } => cmd_debug(url, action, token).await,
         Commands::Plugins { name, warm, args } => cmd_plugins(&plugin_host, name, warm, args).await,
         Commands::Deploy {
@@ -570,7 +608,7 @@ async fn main() -> Result<()> {
             let ep = resolve_hosted_endpoint(endpoint);
             deploy::cmd_logout(&ep)
         }
-        Commands::Keygen => cmd_keygen(),
+        Commands::Keygen { out, force } => cmd_keygen(out, force),
     }
 }
 
@@ -2200,7 +2238,11 @@ async fn cmd_build(
 
     let raw = std::fs::read(&input)
         .with_context(|| format!("failed to read '{}'", input.display()))?;
-    let artifact_name = name.unwrap_or_else(|| {
+    let (raw_wasm, existing_name) = match SolidArtifact::from_bytes(&raw) {
+        Ok(existing) => (existing.component_bytes, Some(existing.metadata.name)),
+        Err(_) => (raw, None),
+    };
+    let artifact_name = name.or(existing_name).unwrap_or_else(|| {
         input
             .file_stem()
             .and_then(|s| s.to_str())
@@ -2220,7 +2262,7 @@ async fn cmd_build(
     };
 
     let mut artifact =
-        SolidArtifact::build_from_bytes(&raw, artifact_name, engine.as_ref(), sk.as_ref())?;
+        SolidArtifact::build_from_bytes(&raw_wasm, artifact_name, engine.as_ref(), sk.as_ref())?;
     if let Some(kind) = plugin_kind {
         let lang_parsed = plugin_lang.as_deref().and_then(Language::parse_name);
         let (cli_flags, extensions, manifests, default_desc) = match lang_parsed {
@@ -3027,9 +3069,22 @@ fn cmd_bundle(
     Ok(())
 }
 
-fn cmd_inspect(path: PathBuf) -> Result<()> {
+fn cmd_inspect(path: PathBuf, json_out: bool) -> Result<()> {
     let raw = std::fs::read(&path)?;
     if let Some(cinfo) = plugins::inspect_csolid_bytes(&raw) {
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "type": "csolid-cache",
+                    "source_sha256": cinfo.source_sha256,
+                    "payload_sha256": cinfo.payload_sha256,
+                    "precompiled_bytes": cinfo.payload_len,
+                    "integrity_ok": cinfo.integrity_ok,
+                }))?
+            );
+            return Ok(());
+        }
         println!("Type: .csolid precompiled plugin cache");
         println!("Source SHA-256: {}", cinfo.source_sha256);
         println!("Payload SHA-256: {}", cinfo.payload_sha256);
@@ -3040,13 +3095,40 @@ fn cmd_inspect(path: PathBuf) -> Result<()> {
     if SolidArtifact::is_solid_envelope(&raw) {
         let art = SolidArtifact::from_bytes(&raw)?;
         let is_plugin = path.extension().and_then(|s| s.to_str()) == Some("solid-plugin");
+        let aot_precompiled = art.cwasm_bytes.is_some();
+        let cwasm_len = art.cwasm_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
+        let aot_status = if aot_precompiled {
+            format!("precompiled (.cwasm, {cwasm_len} bytes)")
+        } else {
+            "portable Wasm (JIT on `solid run`; use `solid build --precompile` or `solid pkg` for native AOT)".to_string()
+        };
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "type": if is_plugin { "solid-plugin" } else { "solid-artifact" },
+                    "name": art.metadata.name,
+                    "version": art.metadata.version,
+                    "entry": art.metadata.entry,
+                    "component_bytes": art.component_bytes.len(),
+                    "component_sha256": art.metadata.component_sha256,
+                    "precompiled_cwasm": aot_precompiled,
+                    "cwasm_bytes": cwasm_len,
+                    "aot_status": if aot_precompiled { "precompiled" } else { "portable-jit" },
+                    "signed": art.signature.is_some(),
+                    "plugin": art.metadata.plugin,
+                }))?
+            );
+            return Ok(());
+        }
         println!("Type: {}", if is_plugin { ".solid-plugin" } else { ".solid artifact" });
         println!("Name: {}", art.metadata.name);
         println!("Version: {}", art.metadata.version);
         println!("Entry: {}", art.metadata.entry);
         println!("Component bytes: {}", art.component_bytes.len());
         println!("SHA-256: {}", art.metadata.component_sha256);
-        println!("Precompiled (.cwasm): {}", art.cwasm_bytes.is_some());
+        println!("Precompiled (.cwasm): {}", aot_precompiled);
+        println!("AOT Status: {}", aot_status);
         if let Some(rt) = &art.metadata.runtime_stub {
             println!(
                 "Runtime stub: {}@{} ({} bytes, sha256={}..., embedded={})",
@@ -3084,7 +3166,28 @@ fn cmd_inspect(path: PathBuf) -> Result<()> {
         return Ok(());
     }
     if let Some(bundle) = load_embedded_bundle(&path)? {
-        if bundle.footer.archive_offset == 0 {
+        let is_portable_bundle = bundle.footer.archive_offset == 0;
+        let entry_precompiled = bundle
+            .entry_artifact()
+            .map(|a| a.cwasm_bytes.is_some())
+            .unwrap_or(false);
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "type": if is_portable_bundle { "portable-solid-bundle" } else { "packaged-solid-executable" },
+                    "app": bundle.manifest.app.name,
+                    "entry": bundle.manifest.app.entry,
+                    "mode": format!("{:?}", bundle.manifest.app.mode),
+                    "precompiled_cwasm": entry_precompiled,
+                    "modules": bundle.modules.iter().map(|(n, d)| serde_json::json!({"name": n, "bytes": d.len()})).collect::<Vec<_>>(),
+                    "mounts": bundle.mounts.iter().map(|m| serde_json::json!({"target": m.target, "readonly": m.readonly, "files": m.files.len()})).collect::<Vec<_>>(),
+                    "signed": (bundle.footer.sig_flags & 1) != 0,
+                }))?
+            );
+            return Ok(());
+        }
+        if is_portable_bundle {
             println!("Type: portable .solid bundle (no runtime stub)");
         } else {
             println!("Type: packaged Solid executable");
@@ -3092,6 +3195,7 @@ fn cmd_inspect(path: PathBuf) -> Result<()> {
         println!("App: {}", bundle.manifest.app.name);
         println!("Entry: {}", bundle.manifest.app.entry);
         println!("Mode: {:?}", bundle.manifest.app.mode);
+        println!("Precompiled (.cwasm): {}", entry_precompiled);
         println!("Modules: {}", bundle.modules.len());
         for (name, data) in &bundle.modules {
             println!("  - {} ({} bytes)", name, data.len());
@@ -3482,7 +3586,26 @@ fn language_plugin_manifest_fields(
     }
 }
 
-fn cmd_keygen() -> Result<()> {
+fn resolve_sign_key_opt(
+    sign_key: Option<String>,
+    sign_key_file: Option<PathBuf>,
+) -> Result<Option<String>> {
+    if sign_key.is_some() && sign_key_file.is_some() {
+        bail!("pass either --sign-key or --sign-key-file, not both");
+    }
+    if let Some(path) = sign_key_file {
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("failed to read --sign-key-file '{}'", path.display()))?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            bail!("--sign-key-file '{}' is empty", path.display());
+        }
+        return Ok(Some(trimmed));
+    }
+    Ok(sign_key)
+}
+
+fn cmd_keygen(out: Option<PathBuf>, force: bool) -> Result<()> {
     use zeroize::Zeroize;
     let mut seed = [0u8; 32];
     getrandom::getrandom(&mut seed)
@@ -3490,8 +3613,51 @@ fn cmd_keygen() -> Result<()> {
     let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
     seed.zeroize();
     let vk = sk.verifying_key();
-    println!("public_key = \"{}\"", format_ed25519_public_key(&vk));
-    println!("signing_key_hex = \"{}\"", hex::encode(sk.to_bytes()));
+    let pub_formatted = format_ed25519_public_key(&vk);
+    let mut seed_hex = hex::encode(sk.to_bytes());
+    if let Some(out_path) = out {
+        if out_path.exists() && !force {
+            seed_hex.zeroize();
+            bail!(
+                "refusing to overwrite existing key file '{}' (pass --force to overwrite)",
+                out_path.display()
+            );
+        }
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&out_path)
+                .with_context(|| format!("failed to create key file '{}'", out_path.display()))?;
+            f.write_all(seed_hex.as_bytes())?;
+            f.write_all(b"\n")?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&out_path, format!("{seed_hex}\n"))
+                .with_context(|| format!("failed to write key file '{}'", out_path.display()))?;
+        }
+        seed_hex.zeroize();
+        println!("public_key = \"{}\"", pub_formatted);
+        println!("signing_key_file = \"{}\"", out_path.display());
+        println!(
+            "Tip: keep '{}' out of Git (.gitignore) and pass `--sign-key-file {}` to `solid pkg`.",
+            out_path.display(),
+            out_path.display()
+        );
+    } else {
+        println!("public_key = \"{}\"", pub_formatted);
+        println!("signing_key_hex = \"{}\"", seed_hex);
+        seed_hex.zeroize();
+    }
     Ok(())
 }
 

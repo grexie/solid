@@ -26,6 +26,18 @@ EXAMPLES_DIR = ROOT / "examples" / "quickstart"
 
 DOCKERIGNORE_CONTENT = """.git
 .env
+.solid-signing.key
+*.key
+*.solid
+solid-app
+dist/
+target/
+node_modules/
+__pycache__/
+"""
+
+GITIGNORE_CONTENT = """.env
+.solid-signing.key
 *.key
 *.solid
 solid-app
@@ -218,10 +230,11 @@ def main() -> int:
             print(f"ERROR: missing quickstart example directory {proj_dir}", file=sys.stderr)
             return 1
 
-        # Shared Docker/Compose/Caddy files
+        # Shared Docker/Compose/Caddy/Git files
         shared = {
             "Dockerfile": render_dockerfile(entry, images).encode("utf-8"),
             ".dockerignore": DOCKERIGNORE_CONTENT.encode("utf-8"),
+            ".gitignore": GITIGNORE_CONTENT.encode("utf-8"),
             "docker-compose.yml": render_compose(entry).encode("utf-8"),
             ".env.example": ENV_EXAMPLE_CONTENT.encode("utf-8"),
             "Caddyfile": CADDYFILE_CONTENT.encode("utf-8"),

@@ -1471,6 +1471,11 @@ fn infer_expr_type(e: &LangExpr) -> LangType {
         LangExpr::Binary(BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge, _, _) => {
             LangType::Bool
         }
+        LangExpr::Binary(BinaryOp::Add, l, r)
+            if infer_expr_type(l) == LangType::Str || infer_expr_type(r) == LangType::Str =>
+        {
+            LangType::Str
+        }
         LangExpr::Num(_)
         | LangExpr::Int64(_)
         | LangExpr::Int32(_)

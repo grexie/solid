@@ -729,6 +729,38 @@ pub async fn handle_local_websocket_upgrade(
         .unwrap()
 }
 
+fn dispatch_local_ws_response(
+    hub: &LocalWsHub,
+    conn_id: &str,
+    resp: crate::supervisor::HttpInvokeOutput,
+    allow_self_reply: bool,
+) {
+    if let Some(k) = extract_ws_header(&resp.headers, "x-solid-ws-key") {
+        hub.set_key(conn_id, k);
+    }
+    if resp.body.is_empty() {
+        return;
+    }
+    let out_op = match extract_ws_header(&resp.headers, "x-solid-ws-opcode").as_deref() {
+        Some("binary") => 0x2,
+        _ => 0x1,
+    };
+    let broadcast = extract_ws_header(&resp.headers, "x-solid-ws-broadcast")
+        .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+        .unwrap_or(false);
+    if broadcast {
+        hub.broadcast(out_op, resp.body);
+    } else if let Some(tk) = extract_ws_header(&resp.headers, "x-solid-ws-target-key") {
+        hub.send_to_key(&tk, out_op, resp.body);
+    } else if let Some(tc) = extract_ws_header(&resp.headers, "x-solid-ws-target-conn")
+        .or_else(|| extract_ws_header(&resp.headers, "x-solid-ws-target"))
+    {
+        hub.send_to_conn(&tc, out_op, resp.body);
+    } else if allow_self_reply {
+        hub.send_to_conn(conn_id, out_op, resp.body);
+    }
+}
+
 async fn run_local_ws_session(
     supervisor: Supervisor,
     spec: WorkerSpec,
@@ -760,8 +792,20 @@ async fn run_local_ws_session(
         percent_encode_qp(&conn_id),
         percent_encode_qp(&orig_path)
     );
+    let mut connect_headers = req_headers;
+    connect_headers.retain(|(k, _)| !k.to_ascii_lowercase().starts_with("x-solid-ws-"));
+    connect_headers.push(("x-solid-ws-event".into(), "connect".into()));
+    connect_headers.push(("x-solid-ws-connection-id".into(), conn_id.clone()));
+    connect_headers.push(("x-solid-ws-path".into(), orig_path.clone()));
     if let Ok(resp) = supervisor
-        .invoke_http_request(&spec, "POST", &connect_pq, &req_headers, &[], MAX_WS_FRAME_BYTES)
+        .invoke_http_request(
+            &spec,
+            "POST",
+            &connect_pq,
+            &connect_headers,
+            &[],
+            MAX_WS_FRAME_BYTES,
+        )
         .await
     {
         if resp.status >= 400 {
@@ -770,16 +814,7 @@ async fn run_local_ws_session(
             let _ = writer_task.await;
             return;
         }
-        if let Some(k) = extract_ws_header(&resp.headers, "x-solid-ws-key") {
-            hub.set_key(&conn_id, k);
-        }
-        if !resp.body.is_empty() {
-            let op = match extract_ws_header(&resp.headers, "x-solid-ws-opcode").as_deref() {
-                Some("binary") => 0x2,
-                _ => 0x1,
-            };
-            hub.send_to_conn(&conn_id, op, resp.body);
-        }
+        dispatch_local_ws_response(&hub, &conn_id, resp, true);
     }
 
     // 2. $message loop
@@ -791,47 +826,39 @@ async fn run_local_ws_session(
         match frame.opcode {
             0x1 | 0x2 => {
                 let op_str = if frame.opcode == 0x2 { "binary" } else { "text" };
-                let pq = match hub.get_key(&conn_id) {
+                let current_key = hub.get_key(&conn_id);
+                let pq = match &current_key {
                     Some(k) => format!(
                         "/_solid/ws/message?connection_id={}&opcode={op_str}&key={}",
                         percent_encode_qp(&conn_id),
-                        percent_encode_qp(&k)
+                        percent_encode_qp(k)
                     ),
                     None => format!(
                         "/_solid/ws/message?connection_id={}&opcode={op_str}",
                         percent_encode_qp(&conn_id)
                     ),
                 };
+                let mut msg_headers = vec![
+                    ("x-solid-ws-event".into(), "message".into()),
+                    ("x-solid-ws-connection-id".into(), conn_id.clone()),
+                    ("x-solid-ws-path".into(), orig_path.clone()),
+                    ("x-solid-ws-opcode".into(), op_str.into()),
+                ];
+                if let Some(k) = current_key {
+                    msg_headers.push(("x-solid-ws-key".into(), k));
+                }
                 if let Ok(resp) = supervisor
-                    .invoke_http_request(&spec, "POST", &pq, &[], &frame.payload, MAX_WS_FRAME_BYTES)
+                    .invoke_http_request(
+                        &spec,
+                        "POST",
+                        &pq,
+                        &msg_headers,
+                        &frame.payload,
+                        MAX_WS_FRAME_BYTES,
+                    )
                     .await
                 {
-                    if let Some(k) = extract_ws_header(&resp.headers, "x-solid-ws-key") {
-                        hub.set_key(&conn_id, k);
-                    }
-                    if !resp.body.is_empty() {
-                        let out_op =
-                            match extract_ws_header(&resp.headers, "x-solid-ws-opcode").as_deref() {
-                                Some("binary") => 0x2,
-                                _ => 0x1,
-                            };
-                        let broadcast = extract_ws_header(&resp.headers, "x-solid-ws-broadcast")
-                            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-                            .unwrap_or(false);
-                        if broadcast {
-                            hub.broadcast(out_op, resp.body);
-                        } else if let Some(tk) =
-                            extract_ws_header(&resp.headers, "x-solid-ws-target-key")
-                        {
-                            hub.send_to_key(&tk, out_op, resp.body);
-                        } else if let Some(tc) =
-                            extract_ws_header(&resp.headers, "x-solid-ws-target-conn")
-                        {
-                            hub.send_to_conn(&tc, out_op, resp.body);
-                        } else {
-                            hub.send_to_conn(&conn_id, out_op, resp.body);
-                        }
-                    }
+                    dispatch_local_ws_response(&hub, &conn_id, resp, true);
                 }
             }
             0x8 => {
@@ -846,21 +873,40 @@ async fn run_local_ws_session(
     }
 
     // 3. $disconnect lifecycle event
-    let disc_pq = match hub.get_key(&conn_id) {
+    let current_key = hub.get_key(&conn_id);
+    let disc_pq = match &current_key {
         Some(k) => format!(
             "/_solid/ws/disconnect?connection_id={}&key={}",
             percent_encode_qp(&conn_id),
-            percent_encode_qp(&k)
+            percent_encode_qp(k)
         ),
         None => format!(
             "/_solid/ws/disconnect?connection_id={}",
             percent_encode_qp(&conn_id)
         ),
     };
+    let mut disc_headers = vec![
+        ("x-solid-ws-event".into(), "disconnect".into()),
+        ("x-solid-ws-connection-id".into(), conn_id.clone()),
+        ("x-solid-ws-path".into(), orig_path.clone()),
+    ];
+    if let Some(k) = current_key {
+        disc_headers.push(("x-solid-ws-key".into(), k));
+    }
     hub.remove(&conn_id);
-    let _ = supervisor
-        .invoke_http_request(&spec, "POST", &disc_pq, &[], &[], MAX_WS_FRAME_BYTES)
-        .await;
+    if let Ok(resp) = supervisor
+        .invoke_http_request(
+            &spec,
+            "POST",
+            &disc_pq,
+            &disc_headers,
+            &[],
+            MAX_WS_FRAME_BYTES,
+        )
+        .await
+    {
+        dispatch_local_ws_response(&hub, &conn_id, resp, false);
+    }
     let _ = writer_task.await;
 }
 

@@ -2557,8 +2557,29 @@ fn try_lower_solid_net_builtin(
             let k = as_str(lower_expr(b, &args[0], structs)?);
             IrExpr::new(IrType::String, IrExprKind::HttpReqHeader(Box::new(k)))
         }
-        "httpbody" | "httpreqbody" | "reqbody" if args.is_empty() => {
+        "httpbody" | "httpreqbody" | "reqbody" if args.len() <= 1 => {
             IrExpr::new(IrType::String, IrExprKind::HttpReqBody)
+        }
+        "newline" if args.len() <= 1 => str_lit("\n"),
+        "chr" | "achar" if args.len() == 1 => {
+            match &args[0] {
+                LangExpr::Int64(10) | LangExpr::Int32(10) => str_lit("\n"),
+                LangExpr::Int64(13) | LangExpr::Int32(13) => str_lit("\r"),
+                LangExpr::Int64(9) | LangExpr::Int32(9) => str_lit("\t"),
+                LangExpr::Int64(c) if (32..=126).contains(c) => {
+                    str_lit(&((*c as u8 as char).to_string()))
+                }
+                LangExpr::Int32(c) if (32..=126).contains(c) => {
+                    str_lit(&((*c as u8 as char).to_string()))
+                }
+                LangExpr::Num(f) if (*f as i64) == 10 => str_lit("\n"),
+                LangExpr::Num(f) if (*f as i64) == 13 => str_lit("\r"),
+                LangExpr::Num(f) if (*f as i64) == 9 => str_lit("\t"),
+                LangExpr::Num(f) if (32..=126).contains(&(*f as i64)) => {
+                    str_lit(&((*f as u8 as char).to_string()))
+                }
+                _ => str_lit("\n"),
+            }
         }
         "httpbodyread" | "httpreadchunk" | "httpreqbodyread" | "reqreadchunk"
             if args.len() <= 1 =>
@@ -2853,35 +2874,52 @@ fn try_lower_solid_net_builtin(
                 },
             )
         }
-        "wsbroadcast" if args.is_empty() => IrExpr::new(
-            IrType::Void,
-            IrExprKind::HttpRespSetHeader {
-                name: Box::new(str_lit("x-solid-ws-broadcast")),
-                value: Box::new(str_lit("true")),
-                append: false,
-            },
-        ),
-        "wssendto" if args.len() == 1 => {
-            let target = as_str(lower_expr(b, &args[0], structs)?);
-            IrExpr::new(
+        "wsbroadcast" if args.len() <= 1 => {
+            let mut steps = vec![IrExpr::new(
                 IrType::Void,
                 IrExprKind::HttpRespSetHeader {
-                    name: Box::new(str_lit("x-solid-ws-target")),
+                    name: Box::new(str_lit("x-solid-ws-broadcast")),
+                    value: Box::new(str_lit("true")),
+                    append: false,
+                },
+            )];
+            if let Some(msg_arg) = args.first() {
+                let msg = as_str(lower_expr(b, msg_arg, structs)?);
+                steps.push(IrExpr::new(IrType::Void, IrExprKind::HttpRespWrite(Box::new(msg))));
+            }
+            IrExpr::new(IrType::Void, IrExprKind::Sequence(steps))
+        }
+        "wssendto" if (1..=2).contains(&args.len()) => {
+            let target = as_str(lower_expr(b, &args[0], structs)?);
+            let mut steps = vec![IrExpr::new(
+                IrType::Void,
+                IrExprKind::HttpRespSetHeader {
+                    name: Box::new(str_lit("x-solid-ws-target-conn")),
                     value: Box::new(target),
                     append: false,
                 },
-            )
+            )];
+            if let Some(msg_arg) = args.get(1) {
+                let msg = as_str(lower_expr(b, msg_arg, structs)?);
+                steps.push(IrExpr::new(IrType::Void, IrExprKind::HttpRespWrite(Box::new(msg))));
+            }
+            IrExpr::new(IrType::Void, IrExprKind::Sequence(steps))
         }
-        "wssendtokey" if args.len() == 1 => {
+        "wssendtokey" if (1..=2).contains(&args.len()) => {
             let key = as_str(lower_expr(b, &args[0], structs)?);
-            IrExpr::new(
+            let mut steps = vec![IrExpr::new(
                 IrType::Void,
                 IrExprKind::HttpRespSetHeader {
                     name: Box::new(str_lit("x-solid-ws-target-key")),
                     value: Box::new(key),
                     append: false,
                 },
-            )
+            )];
+            if let Some(msg_arg) = args.get(1) {
+                let msg = as_str(lower_expr(b, msg_arg, structs)?);
+                steps.push(IrExpr::new(IrType::Void, IrExprKind::HttpRespWrite(Box::new(msg))));
+            }
+            IrExpr::new(IrType::Void, IrExprKind::Sequence(steps))
         }
 
         // ---- Outbound HTTP Client (`wasi:http/outgoing-handler@0.2.0`) ----

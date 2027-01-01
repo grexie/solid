@@ -27,7 +27,7 @@ Solid separates portable WebAssembly artefacts from ahead-of-time native executa
 
 ## 2. Installing the CLI & All 23 Plugins
 
-Prebuilt binaries are published for **macOS Apple silicon (`darwin-arm64`)**, **Linux ARM64 (`linux-arm64`)**, and **Linux x86_64 (`linux-amd64`)**, alongside all 23 portable `.solid-plugin` compiler/site plugins (22 languages + Grexie Pages):
+Prebuilt binaries are published for **macOS Apple silicon (`darwin-arm64`)**, **macOS Intel (`darwin-amd64`)**, **Linux ARM64 (`linux-arm64`)**, and **Linux x86_64 (`linux-amd64`)**, alongside all 23 portable `.solid-plugin` compiler/site plugins (22 languages + Grexie Pages):
 
 ```bash
 curl -fsSL https://solid.grexie.com/install.sh | sh
@@ -78,9 +78,10 @@ solid run app.solid --bind 127.0.0.1:8080 [--fuel 10000000] [--timeout-ms 2000] 
 solid run --typescript .
 
 # Package a precompiled .solid component or solid.toml into a signed self-booting executable
-solid keygen
+solid keygen --out .solid-signing.key
 solid build --typescript . --precompile -o app.solid
-solid pkg app.solid -o dist/solid-app --sign-key "$SOLID_SIGNING_KEY"
+solid inspect app.solid
+solid pkg app.solid -o dist/solid-app --sign-key-file .solid-signing.key
 SOLID_TRUSTED_KEY="ed25519:<public-key-hex>" ./dist/solid-app
 
 # Build a portable runtime-less multi-VFS .solid bundle for Solid Hosted

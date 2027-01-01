@@ -25,6 +25,7 @@
 - Source Repository: https://github.com/grexie/solid
 - Prebuilt CLI Tarballs:
   - macOS Apple silicon (`darwin-arm64`): https://solid.grexie.com/downloads/solid-darwin-arm64.tar.gz
+  - macOS Intel (`darwin-amd64`): https://solid.grexie.com/downloads/solid-darwin-amd64.tar.gz
   - Linux ARM64 (`linux-arm64`): https://solid.grexie.com/downloads/solid-linux-arm64.tar.gz
   - Linux x86_64 (`linux-amd64`): https://solid.grexie.com/downloads/solid-linux-amd64.tar.gz
 - Official Multi-Architecture Docker Images (`linux/arm64` and `linux/amd64`):

@@ -591,9 +591,19 @@ fn parse_cobol_stmt(
                 args.push(e);
                 i += 1;
             }
+            let print_args = if args.len() <= 1 {
+                args
+            } else {
+                let mut it = args.into_iter();
+                let first = it.next().unwrap();
+                let joined = it.fold(first, |acc, item| {
+                    LangExpr::Binary(BinaryOp::Add, Box::new(acc), Box::new(item))
+                });
+                vec![joined]
+            };
             Ok(vec![LangStmt::Expr(LangExpr::Print {
                 is_stderr: false,
-                args,
+                args: print_args,
             })])
         }
         "MOVE" => {
@@ -1180,7 +1190,7 @@ impl<'a> CExprParser<'a> {
                         loc,
                     }),
                     other => Ok(LangExpr::Call {
-                        callee: other.to_ascii_lowercase(),
+                        callee: norm_cobol_ident(other),
                         args,
                         loc,
                     }),

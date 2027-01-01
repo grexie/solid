@@ -200,12 +200,16 @@ struct CodegenCtx<'a> {
     str_comma_space: u32,
     str_http_prefix: u32,
     str_https_prefix: u32,
+    str_ws_prefix: u32,
     str_ws_connect_path: u32,
     str_ws_message_path: u32,
     str_ws_disconnect_path: u32,
     str_hdr_ws_conn_id: u32,
     str_hdr_ws_path: u32,
     str_hdr_ws_opcode: u32,
+    str_qp_ws_conn_id: u32,
+    str_qp_ws_path: u32,
+    str_qp_ws_opcode: u32,
     str_http_methods: [u32; 9],
 
     // Pre-interned common strings
@@ -406,12 +410,16 @@ impl<'a> CodegenCtx<'a> {
             str_comma_space: 0,
             str_http_prefix: 0,
             str_https_prefix: 0,
+            str_ws_prefix: 0,
             str_ws_connect_path: 0,
             str_ws_message_path: 0,
             str_ws_disconnect_path: 0,
             str_hdr_ws_conn_id: 0,
             str_hdr_ws_path: 0,
             str_hdr_ws_opcode: 0,
+            str_qp_ws_conn_id: 0,
+            str_qp_ws_path: 0,
+            str_qp_ws_opcode: 0,
             str_http_methods: [0; 9],
             str_empty: 0,
             str_space: 0,
@@ -462,12 +470,16 @@ impl<'a> CodegenCtx<'a> {
             ctx.str_slash = ctx.intern_string("/");
             ctx.str_http_prefix = ctx.intern_string("http://");
             ctx.str_https_prefix = ctx.intern_string("https://");
+            ctx.str_ws_prefix = ctx.intern_string("/_solid/ws/");
             ctx.str_ws_connect_path = ctx.intern_string("/_solid/ws/connect");
             ctx.str_ws_message_path = ctx.intern_string("/_solid/ws/message");
             ctx.str_ws_disconnect_path = ctx.intern_string("/_solid/ws/disconnect");
             ctx.str_hdr_ws_conn_id = ctx.intern_string("x-solid-ws-connection-id");
             ctx.str_hdr_ws_path = ctx.intern_string("x-solid-ws-path");
             ctx.str_hdr_ws_opcode = ctx.intern_string("x-solid-ws-opcode");
+            ctx.str_qp_ws_conn_id = ctx.intern_string("connection_id");
+            ctx.str_qp_ws_path = ctx.intern_string("path");
+            ctx.str_qp_ws_opcode = ctx.intern_string("opcode");
             let method_names = [
                 "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH",
             ];

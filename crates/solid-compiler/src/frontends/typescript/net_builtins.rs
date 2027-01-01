@@ -894,35 +894,52 @@ impl<'a> TsChecker<'a> {
                     },
                 ))
             }
-            ("HttpResponse", "wsBroadcast") => chain_obj(IrExpr::new(
-                IrType::Void,
-                IrExprKind::HttpRespSetHeader {
-                    name: Box::new(str_lit("x-solid-ws-broadcast")),
-                    value: Box::new(str_lit("true")),
-                    append: false,
-                },
-            )),
-            ("HttpResponse", "wsSendTo") => {
-                let id = ensure_str(self.lower_arg(call, 0, Some(&IrType::String))?);
-                chain_obj(IrExpr::new(
+            ("HttpResponse", "wsBroadcast") => {
+                let mut steps = vec![IrExpr::new(
                     IrType::Void,
                     IrExprKind::HttpRespSetHeader {
-                        name: Box::new(str_lit("x-solid-ws-target")),
+                        name: Box::new(str_lit("x-solid-ws-broadcast")),
+                        value: Box::new(str_lit("true")),
+                        append: false,
+                    },
+                )];
+                if !call.arguments.is_empty() {
+                    let msg = ensure_str(self.lower_arg(call, 0, Some(&IrType::String))?);
+                    steps.push(IrExpr::new(IrType::Void, IrExprKind::HttpRespWrite(Box::new(msg))));
+                }
+                chain_obj(IrExpr::new(IrType::Void, IrExprKind::Sequence(steps)))
+            }
+            ("HttpResponse", "wsSendTo") => {
+                let id = ensure_str(self.lower_arg(call, 0, Some(&IrType::String))?);
+                let mut steps = vec![IrExpr::new(
+                    IrType::Void,
+                    IrExprKind::HttpRespSetHeader {
+                        name: Box::new(str_lit("x-solid-ws-target-conn")),
                         value: Box::new(id),
                         append: false,
                     },
-                ))
+                )];
+                if call.arguments.len() >= 2 {
+                    let msg = ensure_str(self.lower_arg(call, 1, Some(&IrType::String))?);
+                    steps.push(IrExpr::new(IrType::Void, IrExprKind::HttpRespWrite(Box::new(msg))));
+                }
+                chain_obj(IrExpr::new(IrType::Void, IrExprKind::Sequence(steps)))
             }
             ("HttpResponse", "wsSendToKey") => {
                 let k = ensure_str(self.lower_arg(call, 0, Some(&IrType::String))?);
-                chain_obj(IrExpr::new(
+                let mut steps = vec![IrExpr::new(
                     IrType::Void,
                     IrExprKind::HttpRespSetHeader {
                         name: Box::new(str_lit("x-solid-ws-target-key")),
                         value: Box::new(k),
                         append: false,
                     },
-                ))
+                )];
+                if call.arguments.len() >= 2 {
+                    let msg = ensure_str(self.lower_arg(call, 1, Some(&IrType::String))?);
+                    steps.push(IrExpr::new(IrType::Void, IrExprKind::HttpRespWrite(Box::new(msg))));
+                }
+                chain_obj(IrExpr::new(IrType::Void, IrExprKind::Sequence(steps)))
             }
 
             // ---- JsonValue ----
@@ -1210,14 +1227,21 @@ impl<'a> TsChecker<'a> {
                 IrType::String,
                 IrExprKind::HttpReqHeader(Box::new(str_lit("x-solid-ws-connection-id"))),
             ))),
-            "wsBroadcast" | "ws_broadcast" => Ok(Some(IrExpr::new(
-                IrType::Void,
-                IrExprKind::HttpRespSetHeader {
-                    name: Box::new(str_lit("x-solid-ws-broadcast")),
-                    value: Box::new(str_lit("true")),
-                    append: false,
-                },
-            ))),
+            "wsBroadcast" | "ws_broadcast" => {
+                let mut steps = vec![IrExpr::new(
+                    IrType::Void,
+                    IrExprKind::HttpRespSetHeader {
+                        name: Box::new(str_lit("x-solid-ws-broadcast")),
+                        value: Box::new(str_lit("true")),
+                        append: false,
+                    },
+                )];
+                if !call.arguments.is_empty() {
+                    let msg = ensure_str(self.lower_arg(call, 0, Some(&IrType::String))?);
+                    steps.push(IrExpr::new(IrType::Void, IrExprKind::HttpRespWrite(Box::new(msg))));
+                }
+                Ok(Some(IrExpr::new(IrType::Void, IrExprKind::Sequence(steps))))
+            }
             "wsSetKey" | "ws_set_key" => {
                 let k = ensure_str(self.lower_arg(call, 0, Some(&IrType::String))?);
                 Ok(Some(IrExpr::new(
@@ -1231,25 +1255,35 @@ impl<'a> TsChecker<'a> {
             }
             "wsSendTo" | "ws_send_to" => {
                 let id = ensure_str(self.lower_arg(call, 0, Some(&IrType::String))?);
-                Ok(Some(IrExpr::new(
+                let mut steps = vec![IrExpr::new(
                     IrType::Void,
                     IrExprKind::HttpRespSetHeader {
-                        name: Box::new(str_lit("x-solid-ws-target")),
+                        name: Box::new(str_lit("x-solid-ws-target-conn")),
                         value: Box::new(id),
                         append: false,
                     },
-                )))
+                )];
+                if call.arguments.len() >= 2 {
+                    let msg = ensure_str(self.lower_arg(call, 1, Some(&IrType::String))?);
+                    steps.push(IrExpr::new(IrType::Void, IrExprKind::HttpRespWrite(Box::new(msg))));
+                }
+                Ok(Some(IrExpr::new(IrType::Void, IrExprKind::Sequence(steps))))
             }
             "wsSendToKey" | "ws_send_to_key" => {
                 let k = ensure_str(self.lower_arg(call, 0, Some(&IrType::String))?);
-                Ok(Some(IrExpr::new(
+                let mut steps = vec![IrExpr::new(
                     IrType::Void,
                     IrExprKind::HttpRespSetHeader {
                         name: Box::new(str_lit("x-solid-ws-target-key")),
                         value: Box::new(k),
                         append: false,
                     },
-                )))
+                )];
+                if call.arguments.len() >= 2 {
+                    let msg = ensure_str(self.lower_arg(call, 1, Some(&IrType::String))?);
+                    steps.push(IrExpr::new(IrType::Void, IrExprKind::HttpRespWrite(Box::new(msg))));
+                }
+                Ok(Some(IrExpr::new(IrType::Void, IrExprKind::Sequence(steps))))
             }
             _ => Ok(None),
         }

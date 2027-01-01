@@ -3911,6 +3911,22 @@ impl<'a> CodegenCtx<'a> {
         f.instruction(&Instruction::I32Const(0));
         f.instruction(&Instruction::LocalSet(11)); // ws_handled = 0
 
+        // Helper: reads a WS metadata string from header first, falling back to query param
+        // (supports both `x-solid-ws-*` header hosts and query-only WS gateway hosts).
+        let emit_ws_meta_str = |f: &mut Function, hdr_str: u32, qp_str: u32, dst_local: u32| {
+            f.instruction(&Instruction::I32Const(hdr_str as i32));
+            f.instruction(&Instruction::Call(self.fn_http_req_header.unwrap()));
+            f.instruction(&Instruction::LocalSet(dst_local));
+            f.instruction(&Instruction::LocalGet(dst_local));
+            f.instruction(&Instruction::I32Load(mem(0, 2)));
+            f.instruction(&Instruction::I32Eqz);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::I32Const(qp_str as i32));
+            f.instruction(&Instruction::Call(self.fn_http_req_query_get.unwrap()));
+            f.instruction(&Instruction::LocalSet(dst_local));
+            f.instruction(&Instruction::End);
+        };
+
         // 6. Auto-route inbound WebSocket gateway events (/_solid/ws/{connect,message,disconnect})
         let emit_ws_dispatch = |f: &mut Function,
                                 ws: WsHandlerSpec,
@@ -3943,10 +3959,8 @@ impl<'a> CodegenCtx<'a> {
                         f.instruction(&Instruction::LocalSet(13));
                         f.instruction(&Instruction::LocalGet(13));
                     } else {
-                        // First arg is conn_id
-                        f.instruction(&Instruction::I32Const(self.str_hdr_ws_conn_id as i32));
-                        f.instruction(&Instruction::Call(self.fn_http_req_header.unwrap()));
-                        f.instruction(&Instruction::LocalSet(12));
+                        // First arg is conn_id (header `x-solid-ws-connection-id` or query `connection_id`)
+                        emit_ws_meta_str(f, self.str_hdr_ws_conn_id, self.str_qp_ws_conn_id, 12);
                         f.instruction(&Instruction::LocalGet(12));
                         if ws.param_count >= 2 {
                             if is_message {
@@ -3956,16 +3970,12 @@ impl<'a> CodegenCtx<'a> {
                                 f.instruction(&Instruction::LocalSet(13));
                                 f.instruction(&Instruction::LocalGet(13));
                             } else {
-                                f.instruction(&Instruction::I32Const(self.str_hdr_ws_path as i32));
-                                f.instruction(&Instruction::Call(self.fn_http_req_header.unwrap()));
-                                f.instruction(&Instruction::LocalSet(13));
+                                emit_ws_meta_str(f, self.str_hdr_ws_path, self.str_qp_ws_path, 13);
                                 f.instruction(&Instruction::LocalGet(13));
                             }
                         }
                         if ws.param_count >= 3 {
-                            f.instruction(&Instruction::I32Const(self.str_hdr_ws_opcode as i32));
-                            f.instruction(&Instruction::Call(self.fn_http_req_header.unwrap()));
-                            f.instruction(&Instruction::LocalSet(14));
+                            emit_ws_meta_str(f, self.str_hdr_ws_opcode, self.str_qp_ws_opcode, 14);
                             f.instruction(&Instruction::LocalGet(14));
                         }
                     }
@@ -3976,6 +3986,7 @@ impl<'a> CodegenCtx<'a> {
                 } else {
                     let cap_active = self.http_capture_active_global.unwrap();
                     let cap_str = self.http_capture_str_global.unwrap();
+                    let sent_g = self.http_resp_sent_global.unwrap();
                     f.instruction(&Instruction::I32Const(self.str_empty as i32));
                     f.instruction(&Instruction::GlobalSet(cap_str));
                     f.instruction(&Instruction::I32Const(1));
@@ -3983,8 +3994,14 @@ impl<'a> CodegenCtx<'a> {
                     f.instruction(&Instruction::Call(target));
                     f.instruction(&Instruction::I32Const(0));
                     f.instruction(&Instruction::GlobalSet(cap_active));
+                    // Only treat captured stdout as WS reply when the handler did not already
+                    // stream a response via `wsSendTo` / `wsBroadcast` / `res.write`.
+                    f.instruction(&Instruction::GlobalGet(sent_g));
+                    f.instruction(&Instruction::I32Eqz);
+                    f.instruction(&Instruction::If(BlockType::Empty));
                     f.instruction(&Instruction::GlobalGet(cap_str));
                     f.instruction(&Instruction::LocalSet(3));
+                    f.instruction(&Instruction::End);
                 }
             }
             f.instruction(&Instruction::End);
@@ -3999,6 +4016,20 @@ impl<'a> CodegenCtx<'a> {
         if let Some(ws_d) = spec.ws_disconnect {
             emit_ws_dispatch(&mut f, ws_d, self.str_ws_disconnect_path, false);
         }
+
+        // Unhandled `/_solid/ws/*` lifecycle events (e.g. connect/disconnect when only on_ws_message
+        // is defined) must return an empty 200 OK and NEVER fall through to the normal HTTP handler.
+        f.instruction(&Instruction::LocalGet(11));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::I32Const(self.str_ws_prefix as i32));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::Call(self.fn_str_starts_ends));
+        f.instruction(&Instruction::I32And);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::LocalSet(11));
+        f.instruction(&Instruction::End);
 
         // 7. Call HTTP handler if not already handled by a WS lifecycle hook
         if let Some(func_id) = spec.func_id {

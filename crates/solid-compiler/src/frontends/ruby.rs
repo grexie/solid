@@ -306,11 +306,11 @@ fn parse_rb_def(
         if let Some(LangStmt::Expr(tail)) = body.last().cloned() {
             if !matches!(tail, LangExpr::Print { .. }) {
                 body.pop();
-                ret = infer_rb_expr_type(&tail);
+                ret = infer_rb_expr_type_in_body(&tail, &body);
                 body.push(LangStmt::Return(Some(tail)));
             }
-        } else if body.iter().any(|s| matches!(s, LangStmt::Return(Some(_)))) {
-            ret = LangType::F64;
+        } else if let Some(LangStmt::Return(Some(e))) = body.iter().find(|s| matches!(s, LangStmt::Return(Some(_)))) {
+            ret = infer_rb_expr_type_in_body(e, &body);
         }
     }
 
@@ -329,8 +329,55 @@ fn infer_rb_expr_type(e: &LangExpr) -> LangType {
     match e {
         LangExpr::Str(_) | LangExpr::FormatStr { .. } | LangExpr::ToString(_) => LangType::Str,
         LangExpr::Bool(_) => LangType::Bool,
+        LangExpr::Binary(crate::ir::BinaryOp::Add, l, r)
+            if infer_rb_expr_type(l) == LangType::Str || infer_rb_expr_type(r) == LangType::Str =>
+        {
+            LangType::Str
+        }
+        LangExpr::Call { callee, .. } => {
+            let norm: String = callee
+                .chars()
+                .filter(|c| *c != '_')
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if matches!(
+                norm.as_str(),
+                "getenv" | "solidenv" | "httpquery" | "httpheader" | "httpbody" | "httpget" | "fetch" | "jsonget"
+            ) {
+                LangType::Str
+            } else {
+                LangType::F64
+            }
+        }
         _ => LangType::F64,
     }
+}
+
+fn infer_rb_expr_type_in_body(e: &LangExpr, body: &[LangStmt]) -> LangType {
+    let direct = infer_rb_expr_type(e);
+    if direct != LangType::F64 {
+        return direct;
+    }
+    if let LangExpr::Ident(vname, _) = e {
+        for stmt in body {
+            match stmt {
+                LangStmt::Var { name, init, .. } if name == vname => {
+                    let t = infer_rb_expr_type(init);
+                    if t != LangType::F64 {
+                        return t;
+                    }
+                }
+                LangStmt::Assign { target: LangAssignTarget::Var(name), value, .. } if name == vname => {
+                    let t = infer_rb_expr_type(value);
+                    if t != LangType::F64 {
+                        return t;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    LangType::F64
 }
 
 fn parse_rb_block(

@@ -79,20 +79,92 @@ def wait_http(
     return False, f"timeout after {timeout_s}s: {last_err}"
 
 
+def http_req(
+    url: str,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    data: bytes | None = None,
+) -> tuple[int, str, str]:
+    hdrs = {"User-Agent": "SolidQuickstartE2E/1.0"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    with urllib.request.urlopen(req, timeout=5.0) as resp:
+        body = resp.read().decode("utf-8", errors="replace")
+        ct = resp.headers.get("Content-Type", "")
+        return resp.status, ct, body
+
+
+def verify_language_http_matrix(
+    port: int,
+    slug: str,
+    greeting: str | None,
+) -> tuple[bool, str]:
+    suffix = ""
+    if slug == "apl":
+        suffix = " (APL +/⍳10 = 55)"
+    elif slug == "prolog":
+        suffix = " (Prolog fib(10) = 55)"
+
+    base_default = f"{greeting}{suffix}\n" if greeting else f"Hello from Solid!{suffix}\n"
+    base_named = f"{greeting}{suffix}\n" if greeting else f"Hello, Tim B!{suffix}\n"
+
+    # 1. Byte-exact GET /
+    st, _, b1 = http_req(f"http://127.0.0.1:{port}/")
+    if st != 200 or b1 != base_default:
+        return False, f"GET / (GREETING={greeting!r}) expected {base_default!r}, got {st} {b1!r}"
+
+    # 2. Query decoding (`?name=Tim%20B&x=1`) + custom header (`X-Test-Header: solid-header-42`)
+    exp2 = f"{base_named}X-Test-Header: solid-header-42\n"
+    st, _, b2 = http_req(
+        f"http://127.0.0.1:{port}/?name=Tim%20B&x=1",
+        headers={"X-Test-Header": "solid-header-42"},
+    )
+    if st != 200 or b2 != exp2:
+        return False, f"GET /?name=Tim%20B (GREETING={greeting!r}) expected {exp2!r}, got {st} {b2!r}"
+
+    # 3. POST /echo with body `posted-body-123`
+    exp3 = f"{base_default}Body: posted-body-123\n"
+    st, _, b3 = http_req(
+        f"http://127.0.0.1:{port}/echo",
+        method="POST",
+        headers={"Content-Type": "text/plain"},
+        data=b"posted-body-123",
+    )
+    if st != 200 or b3 != exp3:
+        return False, f"POST /echo (GREETING={greeting!r}) expected {exp3!r}, got {st} {b3!r}"
+
+    return True, "3/3 byte-exact HTTP checks ok"
+
+
 def run_process_http_test(
     cmd: list[str],
     env: dict[str, str],
     expected_substr: str,
     expected_ct: str,
+    slug: str | None = None,
+    greeting: str | None = None,
 ) -> tuple[bool, str]:
     port = free_port()
     c = [arg.replace("__PORT__", str(port)) for arg in cmd]
     e = dict(env)
     e["PORT"] = str(port)
     e["SOLID_BIND"] = f"127.0.0.1:{port}"
+    if greeting is not None:
+        e["GREETING"] = greeting
+    else:
+        e.pop("GREETING", None)
     proc = subprocess.Popen(c, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        return wait_http(f"http://127.0.0.1:{port}/", expected_substr, expected_ct, proc=proc)
+        ok, msg = wait_http(f"http://127.0.0.1:{port}/", expected_substr, expected_ct, proc=proc)
+        if not ok:
+            return False, msg
+        if slug and slug != "pages":
+            ok_m, msg_m = verify_language_http_matrix(port, slug, greeting)
+            if not ok_m:
+                return False, msg_m
+            return True, f"{msg}; {msg_m}"
+        return True, msg
     finally:
         proc.terminate()
         try:
@@ -368,7 +440,16 @@ def main() -> int:
             ok_run, msg_run = run_process_http_test(
                 [solid_bin, "run", str(work / "app.solid"), "--bind", "127.0.0.1:__PORT__"],
                 env, e["expected_body"], e["expected_content_type"],
+                slug=slug, greeting=None,
             )
+            if ok_run and slug != "pages":
+                ok_g, msg_g = run_process_http_test(
+                    [solid_bin, "run", str(work / "app.solid"), "--bind", "127.0.0.1:__PORT__"],
+                    env, "Hello again from Solid", e["expected_content_type"],
+                    slug=slug, greeting="Hello again from Solid",
+                )
+                if not ok_g:
+                    ok_run, msg_run = False, f"custom GREETING: {msg_g}"
             if ok_run:
                 rec["run"] = "PASS"
                 rec["http"] = "PASS"

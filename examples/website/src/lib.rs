@@ -503,6 +503,9 @@ fn route_request(
     // `/quickstart/<slug>/<path>`, `/quickstart/quickstart-data.json`, etc.)
     // Note: intentionally allows `.dockerignore` and `.env.example` under `/quickstart/`.
     if let Some(rest) = path.strip_prefix("/quickstart/") {
+        if rest == "erlang/rebar.config" {
+            return redirect_outcome(301, "/quickstart/erlang/rebar.config.txt", query);
+        }
         if !rest.is_empty() && !rest.ends_with('/') {
             let candidate = Path::new(public_root).join("quickstart").join(rest);
             if let Ok(meta) = fs::metadata(&candidate) {
