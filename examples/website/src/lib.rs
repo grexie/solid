@@ -24,7 +24,7 @@ use wasi::http::types::{
 
 const MAX_INDEX_HTML_BYTES: usize = 2 * 1024 * 1024;
 
-const BLOG_CSP: &str = "default-src 'self'; img-src 'self' data: https:; style-src 'self'; script-src 'self' https://p.grexie.com; connect-src 'self' https://p.grexie.com; font-src 'self'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
+const BLOG_CSP: &str = "default-src 'self'; img-src 'self' data: https:; style-src 'self' https://hello.grexie.com; script-src 'self' https://p.grexie.com https://hello.grexie.com; connect-src 'self' https://p.grexie.com https://hello.grexie.com wss://hello.grexie.com; font-src 'self'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 const SVG_SANDBOX_CSP: &str = "default-src 'none'; sandbox";
 
@@ -235,14 +235,15 @@ const SOLID_FOOTER_HTML: &str = r##"<footer class="solid-footer">
   </footer>"##;
 
 const SOLID_HEAD_EXTRA_HTML: &str = r##"<meta name="theme-color" content="#ffffff">
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20270101e">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d">
   <meta name="posthog-token" content="phc_tSF2nrSdG2W2uPfxxtgde7UYxqQZSD6PSs4MvJdoETLx">
   <meta name="posthog-host" content="https://p.grexie.com">
   <meta name="posthog-ui-host" content="https://us.posthog.com">
   <meta name="posthog-app" content="solid-hosted">
   <script src="/console-guard.js"></script>
-  <script defer src="/posthog.js?v=20261231"></script>"##;
+  <script defer src="/posthog.js?v=20261231"></script>
+  <script defer src="https://hello.grexie.com/support.js"></script>"##;
 
 pub const SOLID_BLOG_CONFIG: blog::BlogSiteConfig<'static> = blog::BlogSiteConfig {
     site_name: "Solid",
