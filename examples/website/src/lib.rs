@@ -78,80 +78,97 @@ const SOLID_THEME_CSS: &str = r#":root {
 .solid-nav {
   position: sticky;
   top: 0;
-  z-index: 50;
-  background: rgba(255, 255, 255, 0.88);
+  z-index: 100;
+  height: 52px;
+  background: rgba(251, 251, 253, 0.78);
   backdrop-filter: saturate(180%) blur(20px);
   -webkit-backdrop-filter: saturate(180%) blur(20px);
   border-bottom: 1px solid rgba(0, 0, 0, 0.08);
 }
 
 .solid-nav-inner {
-  max-width: 1120px;
+  max-width: 1140px;
+  height: 100%;
   margin: 0 auto;
   padding: 0 24px;
-  height: 56px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 20px;
 }
 
-.solid-brand {
+body.blog-reader .solid-brand,
+body.blog-reader .solid-brand:visited,
+body.blog-reader .solid-brand:hover {
   display: inline-flex;
   align-items: center;
   gap: 9px;
-  font-weight: 700;
-  font-size: 16px;
+  font-weight: 600;
+  font-size: 17px;
   letter-spacing: -0.02em;
   color: #1d1d1f;
   text-decoration: none;
   flex-shrink: 0;
 }
-.solid-brand:hover { color: #1d1d1f; text-decoration: none; }
+body.blog-reader .solid-brand img {
+  width: 26px;
+  height: 26px;
+  display: block;
+  flex-shrink: 0;
+}
 
 .solid-nav-links {
   display: flex;
   align-items: center;
-  gap: 20px;
-  font-size: 14px;
-  font-weight: 500;
+  gap: 26px;
   flex-wrap: wrap;
 }
-.solid-nav-links a {
-  color: #3a3a3c;
+body.blog-reader .solid-nav-links a,
+body.blog-reader .solid-nav-links a:visited {
+  font-size: 13px;
+  font-weight: 400;
+  color: #6e6e73;
   text-decoration: none;
-  transition: color 150ms ease;
+  transition: color 0.18s ease;
 }
-.solid-nav-links a:hover,
-.solid-nav-links a.is-active {
-  color: #0071e3;
+body.blog-reader .solid-nav-links a:hover {
+  color: #1d1d1f;
   text-decoration: none;
 }
-.solid-nav-links a.is-active { font-weight: 600; }
+body.blog-reader .solid-nav-links a.is-active {
+  color: #1d1d1f;
+  font-weight: 600;
+}
 
-.solid-nav-cta {
+body.blog-reader .solid-nav-links a.solid-nav-cta,
+body.blog-reader .solid-nav-links a.solid-nav-cta:visited {
   display: inline-flex;
   align-items: center;
-  padding: 7px 14px;
+  padding: 6px 14px;
   border-radius: 980px;
   background: #0071e3;
-  color: #ffffff !important;
-  font-weight: 600;
-  font-size: 13px;
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background 0.18s ease, transform 0.18s ease;
 }
-.solid-nav-cta:hover { background: #005bb5; color: #ffffff !important; }
+body.blog-reader .solid-nav-links a.solid-nav-cta:hover {
+  background: #0077ed;
+  color: #ffffff;
+  transform: translateY(-0.5px);
+}
 
 .solid-footer {
   border-top: 1px solid rgba(0, 0, 0, 0.08);
   background: #f5f5f7;
   padding: 32px 24px;
-  margin-top: 56px;
+  margin-top: auto;
   font-size: 13px;
   color: #6e6e73;
   text-align: center;
 }
 .solid-footer-inner {
-  max-width: 1120px;
+  max-width: 1140px;
   margin: 0 auto;
   display: flex;
   flex-wrap: wrap;
@@ -159,15 +176,17 @@ const SOLID_THEME_CSS: &str = r#":root {
   gap: 8px 14px;
   align-items: center;
 }
-.solid-footer a {
-  color: #1d1d1f;
+body.blog-reader .solid-footer a,
+body.blog-reader .solid-footer a:visited {
+  color: #6e6e73;
   text-decoration: none;
 }
-.solid-footer a:hover { color: #0071e3; text-decoration: underline; }
+body.blog-reader .solid-footer a:hover { color: #1d1d1f; text-decoration: none; }
 
-@media (max-width: 820px) {
-  .solid-nav-inner { height: auto; padding: 12px 16px; flex-wrap: wrap; }
-  .solid-nav-links { gap: 12px; font-size: 13px; }
+@media (max-width: 920px) {
+  .solid-nav { height: auto; }
+  .solid-nav-inner { height: auto; padding: 10px 16px; flex-wrap: wrap; gap: 10px 16px; }
+  .solid-nav-links { gap: 14px; }
 }
 @media print {
   .solid-nav, .solid-footer { display: none; }
@@ -177,11 +196,13 @@ const SOLID_THEME_CSS: &str = r#":root {
 const SOLID_NAV_HTML: &str = r##"<header class="solid-nav">
     <div class="solid-nav-inner">
       <a class="solid-brand" href="/">
-        <img src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24">
+        <img src="/solid-mark.svg?v=20261224d" alt="" width="26" height="26">
         <span>Solid Hosted</span>
       </a>
-      <nav class="solid-nav-links" aria-label="Main navigation">
+      <nav class="solid-nav-links" aria-label="Primary">
         <a href="/quickstart">Quickstart</a>
+        <a href="/#capabilities">Platform</a>
+        <a href="/#skills">Skills &amp; MCP</a>
         <a href="/#pricing">Pricing</a>
         <a href="/runtime/">Solid Runtime</a>
         <a href="/langs/">Languages</a>

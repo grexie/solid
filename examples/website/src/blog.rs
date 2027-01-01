@@ -1457,7 +1457,7 @@ fn render_blog_shell(
   <meta name="twitter:image" content="{og_image}">
   <link rel="canonical" href="{origin}/{canonical_path}">
   <link rel="alternate" type="application/rss+xml" title="{blog_title}" href="{origin}/blog/rss.xml">
-  <link rel="stylesheet" href="/blog/blog.css">
+  <link rel="stylesheet" href="/blog/blog.css?v=2">
   {head_extra}
   <script defer src="/blog/blog.js"></script>
 </head>
@@ -2053,15 +2053,29 @@ const BASE_BLOG_CSS: &str = r#":root {
 }
 
 *, *::before, *::after { box-sizing: border-box; }
-html { scroll-behavior: smooth; }
+html { height: 100%; scroll-behavior: smooth; }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
 
 body.blog-reader {
   margin: 0;
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
   background: var(--blog-bg);
   color: var(--blog-ink);
   font-family: var(--blog-font-sans);
   -webkit-font-smoothing: antialiased;
+}
+
+body.blog-reader > main {
+  flex: 1 0 auto;
+  width: 100%;
+}
+
+body.blog-reader > footer {
+  margin-top: auto;
+  flex-shrink: 0;
 }
 
 .blog-reader a {
