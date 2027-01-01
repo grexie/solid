@@ -28,6 +28,7 @@ DOCKERIGNORE_CONTENT = """.git
 .env
 *.key
 *.solid
+solid-app
 dist/
 target/
 node_modules/

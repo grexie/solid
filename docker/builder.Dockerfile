@@ -21,8 +21,8 @@ RUN --mount=type=cache,id=solid-cargo-reg-plugins,target=/usr/local/cargo/regist
     --mount=type=cache,id=solid-plugins-target,target=/build/target,sharing=locked \
     cargo build --release -p solid-cli --bin solid \
     && cp target/release/solid /usr/local/bin/solid \
-    && bash scripts/build-lang-plugins.sh /plugins \
-    && bash scripts/build-pkg-plugins.sh /plugins
+    && SOLID_BIN=/usr/local/bin/solid bash scripts/build-lang-plugins.sh /plugins \
+    && SOLID_BIN=/usr/local/bin/solid bash scripts/build-pkg-plugins.sh /plugins
 
 FROM rust:1-bookworm AS cli-builder
 RUN apt-get update && apt-get install -y --no-install-recommends \

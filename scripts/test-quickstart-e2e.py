@@ -380,7 +380,8 @@ def main() -> int:
                 continue
 
             ba = subprocess.run(pre_cmd, cwd=work, env=env, capture_output=True, text=True, timeout=60)
-            bin_path = work / "solid-app"
+            (work / "dist").mkdir(exist_ok=True)
+            bin_path = work / "dist" / "solid-app"
             if ba.returncode == 0:
                 pkg = subprocess.run(
                     [solid_bin, "pkg", str(work / "app.solid"), "-o", str(bin_path), "--sign-key", sign_key],

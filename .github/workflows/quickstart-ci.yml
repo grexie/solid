@@ -8,16 +8,19 @@ on:
     - cron: "0 4 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
-  group: quickstart-ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: quickstart-ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   registry-and-drift:
     name: Registry & Quickstart Download Drift Check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify registry counts, shared Docker/Compose files, zips & quickstart-data.json
         run: |
           python3 scripts/generate-quickstart-assets.py --check \
@@ -31,27 +34,28 @@ jobs:
       matrix:
         include:
           - arch: linux-amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
             platform: linux/amd64
           - arch: linux-arm64
             runner: ubuntu-24.04-arm
             platform: linux/arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain & wasm32-wasip2 target
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           targets: wasm32-wasip2
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build solid CLI and all 23 compiler/site plugins
         run: |
           cargo build --release -p solid-cli --bin solid
-          bash scripts/build-lang-plugins.sh target/release
+          SOLID_BIN="$PWD/target/release/solid" bash scripts/build-lang-plugins.sh target/release
 
       - name: Build official local Solid Docker images (${{ matrix.platform }})
         run: |
@@ -71,7 +75,7 @@ jobs:
 
       - name: Upload machine-readable E2E results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: quickstart-results-${{ matrix.arch }}
           path: quickstart-results-${{ matrix.arch }}.json
@@ -80,18 +84,19 @@ jobs:
     name: Solid Hosted Deployment Smoke (main & nightly)
     needs: registry-and-drift
     if: github.event_name != 'pull_request' && github.repository == 'grexie/solid'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust & wasm32-wasip2
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           targets: wasm32-wasip2
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build CLI & plugins
         run: |
           cargo build --release -p solid-cli --bin solid
-          bash scripts/build-lang-plugins.sh target/release
+          SOLID_BIN="$PWD/target/release/solid" bash scripts/build-lang-plugins.sh target/release
       - name: Deploy quickstart apps to test org and clean up
         if: env.SOLID_HOSTED_CI_TOKEN != ''
         env:
@@ -105,7 +110,7 @@ jobs:
             --json-out quickstart-hosted-results.json
       - name: Upload hosted E2E results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: quickstart-hosted-results
           path: quickstart-hosted-results.json
