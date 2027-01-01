@@ -1,0 +1,22 @@
+[package]
+name = "solid-rt-s3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "S3/R2/MinIO solid-storage VFS backend piece for Solid packaged executables"
+
+[dependencies]
+solid-rt-core.workspace = true
+solid-rt-net.workspace = true
+solid-rt-vfs.workspace = true
+tokio = { workspace = true, features = ["net"] }
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hex.workspace = true
+anyhow.workspace = true

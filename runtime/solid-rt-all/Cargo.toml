@@ -1,0 +1,17 @@
+[package]
+name = "solid-rt-all"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Single-graph umbrella crate compiling all composable Solid runtime pieces with unified Rust ABI"
+
+[dependencies]
+solid-rt-core.workspace = true
+solid-rt-net.workspace = true
+solid-rt-outbound-http.workspace = true
+solid-rt-inbound-http.workspace = true
+solid-rt-vfs.workspace = true
+solid-rt-s3.workspace = true
+solid-rt-crypto.workspace = true
+solid-rt-ml.workspace = true
+solid-rt-ui.workspace = true

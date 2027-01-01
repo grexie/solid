@@ -459,6 +459,63 @@ fn route_request(
             body: blog::render_blog_script().as_bytes().to_vec(),
         };
     }
+    if path == "/install.sh" {
+        let p = Path::new(public_root).join("install.sh");
+        if let Ok(meta) = fs::metadata(&p) {
+            if meta.is_file() {
+                return Outcome::File {
+                    status: 200,
+                    content_type: "text/x-shellscript; charset=utf-8",
+                    cache_control: Some("public, max-age=60, must-revalidate"),
+                    path: p,
+                    len: meta.len(),
+                };
+            }
+        }
+        return not_found_outcome();
+    }
+
+    // Versioned, immutable downloads under `/downloads/*` (backed by `/downloads` S3 VFS mount,
+    // falling back to `<public_root>/downloads` for local tests).
+    if let Some(rest) = path.strip_prefix("/downloads/") {
+        return route_downloads_subpath(rest, public_root);
+    }
+
+    // Legacy unversioned `/plugins/<lang>.solid-plugin` URLs are retired in favour of
+    // versioned immutable `/downloads/solid-plugin-<lang>-<ver>.solid-plugin`.
+    if path.starts_with("/plugins/") {
+        return Outcome::Bytes {
+            status: 410,
+            content_type: "text/plain; charset=utf-8",
+            cache_control: Some("no-store"),
+            csp: None,
+            location: None,
+            body: b"Unversioned /plugins/ URLs have been replaced by versioned immutable downloads under /downloads/ (see /downloads/latest.json and /install.sh).\n".to_vec(),
+        };
+    }
+
+    // Legacy unversioned `/compilers/solid-<lang>.wasm` -> short-lived 302 redirect to
+    // versioned immutable `/downloads/solid-compiler-<lang>-<ver>.wasm` (max-age=60).
+    if let Some(rest) = path.strip_prefix("/compilers/") {
+        if let Some(lang) = rest
+            .strip_prefix("solid-")
+            .and_then(|s| s.strip_suffix(".wasm"))
+        {
+            if !lang.is_empty() && !lang.contains('/') {
+                if let Some(ver) = read_latest_release_version(public_root) {
+                    return Outcome::Bytes {
+                        status: 302,
+                        content_type: "text/plain; charset=utf-8",
+                        cache_control: Some("public, max-age=60, must-revalidate"),
+                        csp: None,
+                        location: Some(format!("/downloads/solid-compiler-{lang}-{ver}.wasm")),
+                        body: Vec::new(),
+                    };
+                }
+            }
+        }
+    }
+
     if path == "/blog" {
         return redirect_outcome(301, "/blog/", query);
     }
@@ -670,6 +727,136 @@ fn route_request(
             len: meta.len(),
         },
         _ => not_found_outcome(),
+    }
+}
+
+fn is_versioned_download_filename(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains("..") {
+        return false;
+    }
+    // Checksum manifests: SHA256SUMS-<x.y.z>.txt(.sig)
+    if let Some(rest) = name.strip_prefix("SHA256SUMS-") {
+        if let Some(ver) = rest
+            .strip_suffix(".txt.sig")
+            .or_else(|| rest.strip_suffix(".txt"))
+        {
+            return is_semver_token(ver);
+        }
+        return false;
+    }
+    // Versioned tarballs, plugins, and browser compilers:
+    //   solid-<platform>-<ver>.tar.gz
+    //   solid-pkg-<platform>-<ver>.tar.gz
+    //   solid-plugins-<ver>.tar.gz
+    //   solid-plugin-<lang>-<ver>.solid-plugin
+    //   solid-compiler-<lang>-<ver>.wasm
+    let stem = name
+        .strip_suffix(".tar.gz")
+        .or_else(|| name.strip_suffix(".solid-plugin"))
+        .or_else(|| name.strip_suffix(".wasm"));
+    let Some(stem) = stem else {
+        return false;
+    };
+    if let Some((_, ver)) = stem.rsplit_once('-') {
+        return is_semver_token(ver);
+    }
+    false
+}
+
+fn is_semver_token(s: &str) -> bool {
+    let mut parts = s.split('.');
+    let (Some(a), Some(b), Some(c)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    let valid_num = |p: &str| !p.is_empty() && p.bytes().all(|x| x.is_ascii_digit());
+    let c_num = c.split('-').next().unwrap_or(c);
+    valid_num(a) && valid_num(b) && valid_num(c_num)
+}
+
+fn find_download_file(name: &str, public_root: &str) -> Option<(PathBuf, u64)> {
+    // Prefer dedicated S3 VFS `/downloads` mount; fall back to `<public_root>/downloads` for local tests.
+    for root in [Path::new("/downloads"), &Path::new(public_root).join("downloads")] {
+        let cand = root.join(name);
+        if let Ok(meta) = fs::metadata(&cand) {
+            if meta.is_file() {
+                return Some((cand, meta.len()));
+            }
+        }
+    }
+    None
+}
+
+fn read_latest_release_version(public_root: &str) -> Option<String> {
+    let (p, _) = find_download_file("latest.json", public_root)?;
+    let raw = fs::read_to_string(p).ok()?;
+    let idx = raw.find("\"version\"")?;
+    let rest = &raw[idx + 9..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let after = after.strip_prefix('"')?;
+    let end = after.find('"')?;
+    let ver = &after[..end];
+    if is_semver_token(ver) {
+        Some(ver.to_string())
+    } else {
+        None
+    }
+}
+
+fn route_downloads_subpath(rest: &str, public_root: &str) -> Outcome {
+    if rest.is_empty() || rest.contains('/') || rest.starts_with('.') {
+        return not_found_outcome();
+    }
+    if rest == "latest.json" {
+        if let Some((path, len)) = find_download_file("latest.json", public_root) {
+            return Outcome::File {
+                status: 200,
+                content_type: "application/json; charset=utf-8",
+                cache_control: Some("public, max-age=60, must-revalidate"),
+                path,
+                len,
+            };
+        }
+        return not_found_outcome();
+    }
+
+    if is_versioned_download_filename(rest) {
+        if let Some((path, len)) = find_download_file(rest, public_root) {
+            let ct = if rest.ends_with(".sig") {
+                "text/plain; charset=utf-8"
+            } else {
+                content_type_for(rest)
+            };
+            return Outcome::File {
+                status: 200,
+                content_type: ct,
+                cache_control: Some("public, max-age=31536000, immutable"),
+                path,
+                len,
+            };
+        }
+        return Outcome::Bytes {
+            status: 404,
+            content_type: "text/plain; charset=utf-8",
+            cache_control: Some("no-store"),
+            csp: None,
+            location: None,
+            body: b"Versioned download artefact not found.\n".to_vec(),
+        };
+    }
+
+    // Legacy unversioned download URLs (e.g. SHA256SUMS, solid-linux-amd64.tar.gz, solid-plugins.tar.gz):
+    // return 410 Gone with `no-store` so mutable legacy URLs are never cached long-term.
+    Outcome::Bytes {
+        status: 410,
+        content_type: "text/plain; charset=utf-8",
+        cache_control: Some("no-store"),
+        csp: None,
+        location: None,
+        body: b"Unversioned download URLs have been retired. Use https://solid.grexie.com/install.sh or read https://solid.grexie.com/downloads/latest.json for immutable versioned artefact URLs.\n".to_vec(),
     }
 }
 
@@ -1123,6 +1310,98 @@ mod tests {
                 assert!(xml.contains("https://solid.grexie.com/blog/hello-solid/"));
             }
             other => panic!("expected 200 sitemap, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn versioned_immutable_downloads_and_mutable_cache_headers_enforced() {
+        let dir = mk_tmp("downloads_cache");
+        let pub_dir = dir.join("public");
+        let dl_dir = pub_dir.join("downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        fs::write(pub_dir.join("install.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        fs::write(
+            dl_dir.join("latest.json"),
+            r#"{"version":"0.9.1","checksums":"/downloads/SHA256SUMS-0.9.1.txt"}"#,
+        )
+        .unwrap();
+        for f in [
+            "solid-linux-amd64-0.9.1.tar.gz",
+            "solid-pkg-windows-arm64-0.9.1.tar.gz",
+            "solid-plugin-typescript-0.9.1.solid-plugin",
+            "solid-plugins-0.9.1.tar.gz",
+            "solid-compiler-typescript-0.9.1.wasm",
+            "SHA256SUMS-0.9.1.txt",
+            "SHA256SUMS-0.9.1.txt.sig",
+        ] {
+            fs::write(dl_dir.join(f), b"test").unwrap();
+        }
+        let p = pub_dir.to_string_lossy().to_string();
+        let b = dir.join("blog").to_string_lossy().to_string();
+
+        // Mutable discovery files MUST have max-age<=60 and NEVER immutable.
+        for mutable in ["/downloads/latest.json", "/install.sh"] {
+            match route_request(true, mutable, &p, &b) {
+                Outcome::File {
+                    status: 200,
+                    cache_control: Some(cc),
+                    ..
+                } => {
+                    assert_eq!(cc, "public, max-age=60, must-revalidate", "bad cc for {mutable}");
+                    assert!(!cc.contains("immutable"));
+                }
+                other => panic!("expected 200 file for {mutable}, got {other:?}"),
+            }
+        }
+
+        // Every versioned download MUST be served immutable (max-age=31536000, immutable).
+        for versioned in [
+            "/downloads/solid-linux-amd64-0.9.1.tar.gz",
+            "/downloads/solid-pkg-windows-arm64-0.9.1.tar.gz",
+            "/downloads/solid-plugin-typescript-0.9.1.solid-plugin",
+            "/downloads/solid-plugins-0.9.1.tar.gz",
+            "/downloads/solid-compiler-typescript-0.9.1.wasm",
+            "/downloads/SHA256SUMS-0.9.1.txt",
+            "/downloads/SHA256SUMS-0.9.1.txt.sig",
+        ] {
+            match route_request(true, versioned, &p, &b) {
+                Outcome::File {
+                    status: 200,
+                    cache_control: Some(cc),
+                    ..
+                } => assert_eq!(cc, "public, max-age=31536000, immutable", "bad cc for {versioned}"),
+                other => panic!("expected 200 immutable file for {versioned}, got {other:?}"),
+            }
+        }
+
+        // Legacy unversioned URLs MUST return 410 Gone with `no-store`.
+        for legacy in [
+            "/downloads/SHA256SUMS",
+            "/downloads/solid-linux-amd64.tar.gz",
+            "/downloads/solid-plugins.tar.gz",
+            "/plugins/typescript.solid-plugin",
+        ] {
+            match route_request(true, legacy, &p, &b) {
+                Outcome::Bytes {
+                    status: 410,
+                    cache_control: Some("no-store"),
+                    ..
+                } => {}
+                other => panic!("expected 410 no-store for {legacy}, got {other:?}"),
+            }
+        }
+
+        // Legacy /compilers/solid-<lang>.wasm returns short-lived 302 redirect (max-age=60).
+        match route_request(true, "/compilers/solid-typescript.wasm", &p, &b) {
+            Outcome::Bytes {
+                status: 302,
+                cache_control: Some("public, max-age=60, must-revalidate"),
+                location: Some(loc),
+                ..
+            } => assert_eq!(loc, "/downloads/solid-compiler-typescript-0.9.1.wasm"),
+            other => panic!("expected 302 short-lived redirect for legacy compiler, got {other:?}"),
         }
 
         let _ = fs::remove_dir_all(&dir);

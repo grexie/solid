@@ -1,4 +1,4 @@
-name: Release CLI Tarballs & Official Multi-Arch Docker Images
+name: Release Versioned Immutable Artefacts & Multi-Arch Docker Images
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release version tag (e.g. 0.9.0)"
+        description: "Release version tag (e.g. 0.9.2)"
         required: true
-        default: "0.9.0"
+        default: "0.9.2"
 
 permissions:
   contents: write
@@ -29,64 +29,87 @@ jobs:
           bash scripts/ci-release-gate.sh --repo "${{ github.repository }}" --sha "${{ github.sha }}"
 
   build-cli:
-    name: Build CLI (${{ matrix.target }})
+    name: Build Versioned CLI (${{ matrix.target }})
     needs: [verify-ci]
     strategy:
       matrix:
         include:
           - target: darwin-arm64
             runner: macos-14
+            rust_target: aarch64-apple-darwin
+          - target: darwin-amd64
+            runner: macos-14
+            rust_target: x86_64-apple-darwin
           - target: linux-arm64
             runner: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
           - target: linux-amd64
             runner: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-          targets: wasm32-wasip2
+          targets: wasm32-wasip2,${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build release solid binary
         run: |
-          cargo build --release -p solid-cli --bin solid
-          tar -czf "solid-${{ matrix.target }}.tar.gz" -C target/release solid
+          cargo build --release --target "${{ matrix.rust_target }}" -p solid-cli --bin solid
+          mkdir -p out-cli
+          cp "target/${{ matrix.rust_target }}/release/solid" "out-cli/solid-${{ matrix.target }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cli-${{ matrix.target }}
-          path: solid-${{ matrix.target }}.tar.gz
+          path: out-cli/solid-${{ matrix.target }}
 
   build-plugins:
-    name: Build Portable .solid-plugin Bundle (23 lang/site + 6 pkg)
+    name: Build 23 Lang/Pages + 6 Signed Composable Platform Plugins
     needs: [verify-ci]
-    runs-on: ubuntu-24.04
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install lld & Zig
+        run: brew install lld llvm zig
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-          targets: wasm32-wasip2
+          targets: wasm32-wasip2,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-apple-darwin,aarch64-apple-darwin,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Build all plugins
+      - name: Build & sign all plugins in lockstep with CLI release
+        env:
+          SOLID_RELEASE_SIGNING_KEY_HEX: ${{ secrets.SOLID_RELEASE_SIGNING_KEY }}
         run: |
           cargo build --release -p solid-cli --bin solid
-          export PATH="$PWD/target/release:$PATH"
-          mkdir -p dist-plugins
-          SOLID_BIN="$PWD/target/release/solid" bash scripts/build-lang-plugins.sh dist-plugins
-          SOLID_BIN="$PWD/target/release/solid" bash scripts/build-pkg-plugins.sh dist-plugins
-          tar -czf solid-plugins.tar.gz -C dist-plugins .
+          mkdir -p dist-lang dist-pkg
+          SOLID_BIN="$PWD/target/release/solid" bash scripts/build-lang-plugins.sh dist-lang
+          if [ -n "$SOLID_RELEASE_SIGNING_KEY_HEX" ]; then
+            printf '%s\n' "$SOLID_RELEASE_SIGNING_KEY_HEX" > /tmp/release-signing.key
+            chmod 600 /tmp/release-signing.key
+            python3 scripts/build-pkg-plugins.py --out-dir dist-pkg --signing-key /tmp/release-signing.key
+            rm -f /tmp/release-signing.key
+          else
+            echo "error: SOLID_RELEASE_SIGNING_KEY secret is required to sign official platform plugins" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: plugins-bundle
-          path: solid-plugins.tar.gz
+          name: release-plugins
+          path: |
+            dist-lang/*.solid-plugin
+            dist-pkg/pkg-*.solid-plugin
 
   publish-docker:
-    name: Build, Test & Publish Multi-Arch GHCR Images
-    needs: [verify-ci]
+    name: Build, Test & Publish Multi-Arch GHCR Images (Offline Builder + Runtime)
+    needs: [verify-ci, build-plugins]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-plugins
+          path: release-plugins
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -116,11 +139,13 @@ jobs:
             ghcr.io/grexie/solid-runtime:${{ steps.tags.outputs.minor }}
             ghcr.io/grexie/solid-runtime:latest
 
-      - name: Build & push ghcr.io/grexie/solid-builder (linux/arm64, linux/amd64)
+      - name: Build & push ghcr.io/grexie/solid-builder (linux/arm64, linux/amd64) with all 6 signed platform plugins
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: docker/builder.Dockerfile
+          build-contexts: |
+            pkg-plugins=release-plugins/dist-pkg
           platforms: linux/arm64,linux/amd64
           push: true
           tags: |

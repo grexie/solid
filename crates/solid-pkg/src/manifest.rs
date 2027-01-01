@@ -17,6 +17,31 @@ pub struct SolidManifest {
     pub signing: Option<SigningSection>,
     #[serde(default)]
     pub playground: Option<PlaygroundSection>,
+    #[serde(default)]
+    pub storage: Option<StorageSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_meta: Option<PackageBuildMeta>,
+}
+
+/// Build and composition metadata embedded into packaged executables for `solid inspect`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageBuildMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_triple: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packaging_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aot_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +102,30 @@ pub struct SigningSection {
     /// Optional NIST FIPS 204 ML-DSA-65 post-quantum verifying key (`"mldsa65:<base64-or-hex>"`, `PQ-006`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_public_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StorageSection {
+    #[serde(default)]
+    pub s3_mounts: Vec<S3MountConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct S3MountConfig {
+    pub target: String,
+    pub bucket: String,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default = "default_s3_region")]
+    pub region: String,
+    #[serde(default)]
+    pub readonly: bool,
+}
+
+fn default_s3_region() -> String {
+    "auto".to_string()
 }
 
 /// Optional zero-trust metered sandbox playground configuration for packaged HTTP apps.

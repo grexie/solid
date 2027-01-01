@@ -294,6 +294,8 @@ pub fn build_pages_bundle(
         embed: EmbedSection::default(),
         signing: None,
         playground: None,
+        storage: None,
+        build_meta: None,
     });
     if manifest.app.entry.is_empty() {
         manifest.app.entry = entry_name.clone();

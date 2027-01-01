@@ -1,0 +1,11 @@
+[package]
+name = "solid-rt-ml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "solid:ml/inference WIT piece for Solid packaged executables"
+
+[dependencies]
+solid-rt-core.workspace = true
+wasmtime.workspace = true
+anyhow.workspace = true

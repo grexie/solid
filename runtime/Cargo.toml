@@ -1,0 +1,68 @@
+[workspace]
+resolver = "2"
+members = [
+    "solid-rt-core",
+    "solid-rt-net",
+    "solid-rt-outbound-http",
+    "solid-rt-inbound-http",
+    "solid-rt-vfs",
+    "solid-rt-s3",
+    "solid-rt-crypto",
+    "solid-rt-ml",
+    "solid-rt-ui",
+    "solid-rt-all",
+]
+
+[workspace.package]
+version = "0.9.2"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Runtime-ONLY Wasmtime: NO cranelift, NO wat, NO winch, NO all-arch!
+# Packaged executables execute ONLY authenticated AOT `.cwasm` machine code.
+wasmtime = { version = "50.0.1", default-features = false, features = ["std", "runtime", "component-model", "component-model-async", "async", "call-hook", "pooling-allocator", "backtrace", "anyhow", "gc", "gc-copying", "gc-drc", "gc-null", "threads"] }
+wasmtime-wasi-io = "50.0.1"
+wasmtime-wasi-http = { version = "50.0.1", default-features = false, features = ["p2"] }
+tokio = { version = "1.45", default-features = false, features = ["rt", "rt-multi-thread", "sync", "time", "io-util"] }
+async-trait = "0.1"
+bytes = "1.10"
+http = "1.3"
+http-body-util = "0.1"
+hyper = { version = "1.6", default-features = false, features = ["http1", "server", "client"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+anyhow = "1.0"
+sha2 = "0.10"
+sha3 = "0.10"
+blake3 = "1.8"
+hmac = "0.12"
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std", "fast", "zeroize"] }
+ml-dsa = { version = "0.1.3", features = ["zeroize"] }
+k256 = { version = "0.13", features = ["ecdsa"] }
+zeroize = { version = "1.8", features = ["derive"] }
+subtle = "2.6"
+hex = "0.4"
+base64 = "0.22"
+getrandom = "0.2"
+
+solid-rt-core = { path = "solid-rt-core" }
+solid-rt-net = { path = "solid-rt-net" }
+solid-rt-outbound-http = { path = "solid-rt-outbound-http" }
+solid-rt-inbound-http = { path = "solid-rt-inbound-http" }
+solid-rt-vfs = { path = "solid-rt-vfs" }
+solid-rt-s3 = { path = "solid-rt-s3" }
+solid-rt-crypto = { path = "solid-rt-crypto" }
+solid-rt-ml = { path = "solid-rt-ml" }
+solid-rt-ui = { path = "solid-rt-ui" }
+
+[profile.release]
+opt-level = "z"
+panic = "abort"
+lto = false
+debug = 0
+strip = false

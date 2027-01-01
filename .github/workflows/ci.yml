@@ -38,7 +38,7 @@ jobs:
       - name: Build solid CLI and required test .solid-plugin fixtures
         run: |
           cargo build --locked -p solid-cli --bin solid
-          for lang in typescript ruby; do
+          for lang in typescript ruby python go rust; do
             cargo build --manifest-path crates/solid-lang-plugin/Cargo.toml --target wasm32-wasip2 --release --no-default-features --features "lang-${lang}"
             ./target/debug/solid build crates/solid-lang-plugin/target/wasm32-wasip2/release/solid-lang-plugin.wasm --name "solid-lang-${lang}" --plugin-kind "language-host" --plugin-lang "${lang}" -o "target/debug/${lang}.solid-plugin"
           done
@@ -53,3 +53,14 @@ jobs:
           cargo test --locked -p solid-db
           cargo test --locked -p solid-onnx
           cargo test --locked -p solid-ui
+
+      - name: Verify composable runtime workspace builds cleanly with zero networking crates in core/vfs
+        run: |
+          cargo check --manifest-path runtime/Cargo.toml --workspace --lib
+          if cargo tree --manifest-path runtime/Cargo.toml -p solid-rt-core -p solid-rt-vfs | grep -E '\b(tokio|mio|socket2|hyper|rustls|ring|wasmtime-wasi-http)\b'; then
+            echo "ERROR: networking crate leaked into solid-rt-core or solid-rt-vfs!"
+            exit 1
+          fi
+
+      - name: Run website router & cache-control unit tests
+        run: cargo test --manifest-path examples/website/Cargo.toml

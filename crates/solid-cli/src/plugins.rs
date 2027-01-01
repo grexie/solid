@@ -54,7 +54,7 @@ const CSOLID_HEADER_LEN: usize = 8 + 32 + 32 + 32; // magic + src_sha256 + paylo
 const CSOLID_HMAC_KEY_FILENAME: &str = ".csolid-hmac.key";
 const WASMTIME_CACHE_ABI: &str = "wt50";
 
-/// Extensible plugin classification — Language Hosts, Grexie Pages Host, Platform Assemblers, or custom plugins.
+/// Extensible plugin classification — Language Hosts, Grexie Pages Host, Platform Runtime / Assemblers, or custom plugins.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginKind {
     LanguageHost(Language),
@@ -68,7 +68,7 @@ impl PluginKind {
         match self {
             PluginKind::LanguageHost(lang) => format!("language-host({})", lang.display_name()),
             PluginKind::PagesHost => "pages-host".to_string(),
-            PluginKind::PlatformAssembler(plat) => format!("platform-assembler({plat})"),
+            PluginKind::PlatformAssembler(plat) => format!("platform-runtime({plat})"),
             PluginKind::Custom(k) => k.clone(),
         }
     }
@@ -76,6 +76,7 @@ impl PluginKind {
 
 /// Summary returned by a `platform-assembler` `.solid-plugin` (`pkg-<platform>.solid-plugin`).
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct PlatformAssembleOutput {
     pub platform: String,
     pub arch: String,
@@ -359,6 +360,84 @@ impl PluginHost {
             .contains_key(&normalize_platform_key(platform))
     }
 
+    /// Locates `pkg-<slug>.solid-plugin` in the configured plugin search directories without
+    /// skipping tampered or incompatible files (so the caller can report exact tamper,
+    /// wrong-platform, or version-mismatch errors rather than a false "not installed" error).
+    pub fn find_platform_plugin_path(&self, slug: &str) -> Option<PathBuf> {
+        let normalized = normalize_platform_key(slug);
+        let expected_fname = format!("pkg-{normalized}.solid-plugin");
+        for dir in &self.plugin_dirs {
+            let cand = dir.join(&expected_fname);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        if let Some(name) = self.platform_assemblers.get(&normalized) {
+            if let Some(desc) = self.descriptors.get(name) {
+                return Some(desc.plugin_path.clone());
+            }
+        }
+        None
+    }
+
+    /// Runs the embedded bare-metal assembler component from a verified `SOLPPLG2` platform plugin
+    /// (zero LLVM, zero network, cached in `.csolid` keyed by verified SHA-256).
+    pub async fn assemble_bare_metal_from_verified_plugin(
+        &self,
+        verified_plugin: &solid_pkg::VerifiedPlatformPlugin,
+        solid_bytes: &[u8],
+        app_name: &str,
+    ) -> Result<PlatformAssembleOutput> {
+        let Some(ref bm_entry) = verified_plugin.manifest().bare_metal_assembler else {
+            bail!("platform plugin does not embed a bare-metal assembler component");
+        };
+        let wt = self.wasmtime()?;
+        let expected_sha_bytes: [u8; 32] = hex::decode(&bm_entry.sha256)
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .unwrap_or([0u8; 32]);
+        let slug = verified_plugin.manifest().slug.as_str();
+        let sha_prefix = &bm_entry.sha256[..16.min(bm_entry.sha256.len())];
+        let cache_path = self.cache_dir.join(format!(
+            "pkg-{slug}-bm-{sha_prefix}-{}-{}-{WASMTIME_CACHE_ABI}.csolid",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+
+        let (component, cache_hit, csolid_bytes_len) =
+            if let Some((comp, len)) =
+                try_load_csolid_cache(&wt.engine, &cache_path, &expected_sha_bytes)
+            {
+                (comp, true, len)
+            } else {
+                let comp_bytes = verified_plugin.extract_verified_blob(bm_entry)?;
+                let actual_sha: [u8; 32] = Sha256::digest(&comp_bytes).into();
+                let comp = wt.engine.compile_component(&comp_bytes)?;
+                let cwasm = wt.engine.serialize_component(&comp)?;
+                let len = write_csolid_cache_atomic(&cache_path, &actual_sha, &cwasm)
+                    .unwrap_or(CSOLID_HEADER_LEN + cwasm.len());
+                (comp, false, len)
+            };
+
+        let loaded = LoadedPlugin {
+            descriptor: PluginDescriptor {
+                name: format!("pkg-{slug}"),
+                kind: PluginKind::PlatformAssembler(slug.to_string()),
+                manifest: None,
+                plugin_path: verified_plugin.path.clone(),
+                cache_path,
+                source_sha256: bm_entry.sha256.clone(),
+                plugin_file_bytes: verified_plugin.header.file_bytes,
+                csolid_cached_on_disk: true,
+            },
+            component,
+            cache_hit,
+            csolid_bytes_len,
+        };
+        self.run_platform_assembler_loaded(&loaded, &verified_plugin.manifest().platform, solid_bytes, app_name)
+            .await
+    }
+
     pub fn ensure_platform_assembler(&self, platform: &str) -> Result<LoadedPlugin> {
         let key = normalize_platform_key(platform);
         let name = self.platform_assemblers.get(&key).cloned().ok_or_else(|| {
@@ -380,6 +459,17 @@ impl PluginHost {
         app_name: &str,
     ) -> Result<PlatformAssembleOutput> {
         let plugin = self.ensure_platform_assembler(platform)?;
+        self.run_platform_assembler_loaded(&plugin, platform, solid_bytes, app_name)
+            .await
+    }
+
+    async fn run_platform_assembler_loaded(
+        &self,
+        plugin: &LoadedPlugin,
+        platform: &str,
+        solid_bytes: &[u8],
+        app_name: &str,
+    ) -> Result<PlatformAssembleOutput> {
         let in_mem = Arc::new(MemFs::with_limits(128 * 1024 * 1024, 64 * 1024 * 1024));
         in_mem.insert_file("app.solid", Bytes::copy_from_slice(solid_bytes));
         let out_mem = Arc::new(MemFs::with_limits(128 * 1024 * 1024, 64 * 1024 * 1024));
@@ -449,7 +539,7 @@ impl PluginHost {
             functions_compiled: resp.functions_compiled.unwrap_or(0),
             sha256: resp.sha256.unwrap_or_default(),
             binary_bytes,
-            plugin_name: plugin.descriptor.name,
+            plugin_name: plugin.descriptor.name.clone(),
             cache_hit: plugin.cache_hit,
         })
     }
@@ -517,6 +607,12 @@ impl PluginHost {
         }
 
         // 2. Cache miss: read THIS plugin's `.solid-plugin`, compile via Wasmtime, write `.csolid` in `tmp`!
+        if solid_pkg::is_platform_plugin_file(&desc.plugin_path) {
+            bail!(
+                "platform runtime plugin '{}' is invoked automatically by `solid pkg --platform <target>`",
+                desc.name
+            );
+        }
         let raw = std::fs::read(&desc.plugin_path)
             .with_context(|| format!("failed to read plugin '{}'", desc.plugin_path.display()))?;
         let comp_bytes = if SolidArtifact::is_solid_envelope(&raw) {
@@ -572,7 +668,10 @@ impl PluginHost {
     /// Pre-warms all discovered plugins into `.csolid` files in `tmp` (`solid plugins --warm`).
     pub fn warm_all(&self) -> Result<Vec<LoadedPlugin>> {
         let mut out = Vec::new();
-        for name in self.descriptors.keys() {
+        for (name, desc) in &self.descriptors {
+            if solid_pkg::is_platform_plugin_file(&desc.plugin_path) {
+                continue;
+            }
             out.push(self.ensure_loaded(name)?);
         }
         Ok(out)
@@ -1095,6 +1194,8 @@ impl PluginHost {
             embed: EmbedSection::default(),
             signing: None,
             playground: None,
+            storage: None,
+            build_meta: None,
         });
         if solid_manifest.app.entry.is_empty() {
             solid_manifest.app.entry = entry_name.clone();
@@ -1171,6 +1272,45 @@ impl PluginHost {
 /// Fast header-only read of a `.solid-plugin` file (~300 bytes JSON, never reads Wasm payload!).
 fn read_plugin_descriptor(plugin_path: &Path, cache_dir: &Path) -> Result<PluginDescriptor> {
     let file_len = std::fs::metadata(plugin_path)?.len();
+    if solid_pkg::is_platform_plugin_file(plugin_path) {
+        let hdr = solid_pkg::read_platform_plugin_header(plugin_path)?;
+        let m = &hdr.manifest;
+        let name = format!("pkg-{}", m.slug);
+        let sha_prefix = &m.runtime_hash[..16.min(m.runtime_hash.len())];
+        let cache_path = cache_dir.join(format!(
+            "pkg-{}-{sha_prefix}-{}-{}-{WASMTIME_CACHE_ABI}.csolid",
+            m.slug,
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+        let cap_names: Vec<&str> = m.capabilities.iter().map(|c| c.slug()).collect();
+        let meta = PluginManifestMeta {
+            protocol: "solid-plugin/2".to_string(),
+            kind: "platform-runtime".to_string(),
+            language: Some(m.platform.clone()),
+            cli_flags: vec![format!("--platform {}", m.platform)],
+            extensions: vec![],
+            manifests: vec![],
+            description: format!(
+                "Composable signed native runtime (Solid {}, {}, {} pieces: {})",
+                m.cli_version,
+                m.target_triple,
+                cap_names.len(),
+                cap_names.join(",")
+            ),
+        };
+        return Ok(PluginDescriptor {
+            name,
+            kind: PluginKind::PlatformAssembler(normalize_platform_key(&m.slug)),
+            manifest: Some(meta),
+            plugin_path: plugin_path.to_path_buf(),
+            cache_path: cache_path.clone(),
+            source_sha256: m.runtime_hash.clone(),
+            plugin_file_bytes: file_len,
+            csolid_cached_on_disk: cache_path.is_file(),
+        });
+    }
+
     let meta = SolidArtifact::read_metadata_from_file(plugin_path)?;
     let kind = detect_plugin_kind(&meta.name, meta.plugin.as_ref(), plugin_path);
     let safe_name = manifest::sanitize_artifact_name(&meta.name);

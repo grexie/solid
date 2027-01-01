@@ -661,6 +661,8 @@ pub fn bundle_solids(
         },
         signing,
         playground: None,
+        storage: None,
+        build_meta: None,
     };
     let manifest_raw = toml::to_string_pretty(&manifest)?;
 
@@ -1120,6 +1122,8 @@ pub fn package_executable_from_solid_for_target(
             embed: Default::default(),
             signing: None,
             playground: None,
+            storage: None,
+            build_meta: None,
         };
         let mut mods = BTreeMap::new();
         mods.insert(entry_name, raw);
@@ -1202,25 +1206,39 @@ pub fn load_embedded_bundle(exe_path: impl AsRef<Path>) -> Result<Option<PackedB
         return Ok(None);
     }
 
-    // Fast path: footer is at the exact end of file.
+    // Fast path 1: footer is at the exact end of file (ELF, PE, portable bundle, or legacy stub).
     file.seek(SeekFrom::End(-(FOOTER_SIZE as i64)))?;
     let mut tail = [0u8; FOOTER_SIZE];
     file.read_exact(&mut tail)?;
 
-    let footer_and_pos = if let Some(f) = PackageFooter::from_bytes(&tail) {
-        Some((f, file_len - FOOTER_SIZE as u64))
-    } else {
-        // Fallback: scan up to the last 256 KiB in case a platform code-signing tool
-        // appended a signature blob after our footer.
-        let scan_len = file_len.min(256 * 1024) as usize;
-        let window_start = file_len - scan_len as u64;
-        file.seek(SeekFrom::End(-(scan_len as i64)))?;
-        let mut window = vec![0u8; scan_len];
-        file.read_exact(&mut window)?;
-        find_footer_in_window(&window).map(|(f, rel_pos)| (f, window_start + rel_pos as u64))
-    };
+    let region_and_footer: Option<(u64, PackageFooter, u64)> =
+        if let Some(f) = PackageFooter::from_bytes(&tail) {
+            Some((0, f, file_len - FOOTER_SIZE as u64))
+        } else if let Some((sect_off, sect_len)) =
+            crate::platform_plugin::find_macho_solid_pkg_section(&mut file, file_len)?
+        {
+            // Fast path 2: Mach-O 64-bit `__SOLID,__pkg` section (ad-hoc / Developer ID code-signed Darwin executable).
+            if sect_len >= FOOTER_SIZE as u64 {
+                file.seek(SeekFrom::Start(sect_off + sect_len - FOOTER_SIZE as u64))?;
+                file.read_exact(&mut tail)?;
+                PackageFooter::from_bytes(&tail)
+                    .map(|f| (sect_off, f, sect_len - FOOTER_SIZE as u64))
+            } else {
+                None
+            }
+        } else {
+            // Fallback: scan up to the last 256 KiB in case a platform code-signing tool
+            // appended a signature blob after our footer.
+            let scan_len = file_len.min(256 * 1024) as usize;
+            let window_start = file_len - scan_len as u64;
+            file.seek(SeekFrom::End(-(scan_len as i64)))?;
+            let mut window = vec![0u8; scan_len];
+            file.read_exact(&mut window)?;
+            find_footer_in_window(&window)
+                .map(|(f, rel_pos)| (0, f, window_start + rel_pos as u64))
+        };
 
-    let Some((footer, footer_offset)) = footer_and_pos else {
+    let Some((base_offset, mut footer, footer_offset)) = region_and_footer else {
         return Ok(None);
     };
 
@@ -1241,7 +1259,7 @@ pub fn load_embedded_bundle(exe_path: impl AsRef<Path>) -> Result<Option<PackedB
         bail!("corrupt Solid package footer: archive bounds are not contiguous with footer");
     }
 
-    file.seek(SeekFrom::Start(footer.archive_offset))?;
+    file.seek(SeekFrom::Start(base_offset + footer.archive_offset))?;
     let mut archive_bytes = vec![0u8; archive_len];
     file.read_exact(&mut archive_bytes)?;
 
@@ -1266,6 +1284,12 @@ pub fn load_embedded_bundle(exe_path: impl AsRef<Path>) -> Result<Option<PackedB
         bail!("Solid package archive SHA-256 integrity check failed");
     }
 
+    // Preserve >0 archive_offset for Mach-O section-embedded executables so callers can distinguish
+    // packaged executables from portable `.solid` bundles (`archive_offset == 0`).
+    if base_offset > 0 && footer.archive_offset == 0 {
+        footer.archive_offset = base_offset;
+    }
+
     let (manifest_raw, modules, mounts, runtimes) = decode_archive(&archive_bytes)?;
     let manifest = SolidManifest::from_toml_str(&manifest_raw)?;
 
@@ -1278,6 +1302,341 @@ pub fn load_embedded_bundle(exe_path: impl AsRef<Path>) -> Result<Option<PackedB
         footer,
         pq_signature,
     }))
+}
+
+/// Decoded application inputs ready for capability analysis, AOT compilation, and native linking.
+#[derive(Debug, Clone)]
+pub struct PreparedPackageInputs {
+    pub manifest: SolidManifest,
+    pub modules: BTreeMap<String, Vec<u8>>,
+    pub mounts: Vec<PackedMount>,
+    pub analysis: crate::capabilities::CapabilityAnalysis,
+}
+
+/// Loads a `.solid` artifact, portable `.solid` bundle, or `solid.toml` manifest with ALL
+/// embedded modules & VFS mounts and analyzes EVERY component's WIT imports/exports + manifest
+/// capabilities. Fails closed if any component imports an unsupported WIT interface.
+pub fn prepare_package_inputs(input_path: impl AsRef<Path>) -> Result<PreparedPackageInputs> {
+    let input_path = input_path.as_ref();
+    let is_toml = input_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("toml"))
+        .unwrap_or(false);
+
+    let (manifest, modules, mounts) = if !is_toml {
+        let raw = fs::read(input_path)
+            .with_context(|| format!("failed to read '{}'", input_path.display()))?;
+        if is_solid_bundle(&raw) {
+            let bundle = load_solid_bundle_bytes(&raw)?
+                .ok_or_else(|| anyhow::anyhow!("invalid .solid bundle '{}'", input_path.display()))?;
+            let mut mods = BTreeMap::new();
+            for name in bundle.modules.keys() {
+                let art = bundle.module_artifact(name)?;
+                mods.insert(name.clone(), art.to_bytes()?);
+            }
+            (bundle.manifest, mods, bundle.mounts)
+        } else if SolidArtifact::is_solid_envelope(&raw) {
+            let art = SolidArtifact::from_bytes(&raw)?;
+            let entry_name = "app.solid".to_string();
+            let manifest = SolidManifest {
+                app: crate::manifest::AppSection {
+                    name: art.metadata.name.clone(),
+                    entry: entry_name.clone(),
+                    mode: crate::manifest::AppMode::Auto,
+                    http_bind: Some("0.0.0.0:8080".to_string()),
+                },
+                metering: crate::manifest::MeteringSection {
+                    fuel_default: Some(10_000_000),
+                    epoch_interval_ms: Some(10),
+                    timeout_ms: Some(2_000),
+                    max_memory_bytes: Some(33_554_432),
+                },
+                embed: Default::default(),
+                signing: None,
+                playground: None,
+                storage: None,
+                build_meta: None,
+            };
+            let mut mods = BTreeMap::new();
+            mods.insert(entry_name, raw);
+            (manifest, mods, Vec::new())
+        } else {
+            bail!(
+                "'{}' is neither a valid .solid artifact, .solid bundle, nor solid.toml manifest",
+                input_path.display()
+            );
+        }
+    } else {
+        let base_dir = input_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let initial_raw = fs::read_to_string(input_path)
+            .with_context(|| format!("failed to read {}", input_path.display()))?;
+        let manifest = SolidManifest::from_toml_str(&initial_raw)?;
+
+        let mut modules = BTreeMap::<String, Vec<u8>>::new();
+        let mut module_names = vec![manifest.app.entry.clone()];
+        for m in &manifest.embed.modules {
+            if !module_names.contains(m) {
+                module_names.push(m.clone());
+            }
+        }
+        for rel in &module_names {
+            let full = resolve_confined_path(base_dir, rel)?;
+            let data = fs::read(&full)
+                .with_context(|| format!("failed to read module '{}'", full.display()))?;
+            modules.insert(rel.clone(), data);
+        }
+
+        let mut mounts = Vec::new();
+        for m in &manifest.embed.mounts {
+            let src = resolve_confined_path(base_dir, &m.source)?;
+            let meta = fs::symlink_metadata(&src)
+                .with_context(|| format!("embedded mount source '{}' does not exist", src.display()))?;
+            if meta.file_type().is_symlink() {
+                bail!("symlinks are forbidden in embedded mount sources: '{}'", src.display());
+            }
+            let mut files = BTreeMap::new();
+            if meta.is_dir() {
+                collect_dir_files(&src, &src, &mut files)?;
+            } else if meta.is_file() {
+                let data = fs::read(&src)
+                    .with_context(|| format!("failed to read embedded file '{}'", src.display()))?;
+                let (mount_target, file_rel) = split_single_file_mount(&m.target, &src);
+                files.insert(file_rel, Bytes::from(data));
+                mounts.push(PackedMount {
+                    target: mount_target,
+                    readonly: m.readonly,
+                    files,
+                });
+                continue;
+            } else {
+                bail!(
+                    "embedded mount source '{}' is neither a regular file nor directory",
+                    src.display()
+                );
+            }
+            mounts.push(PackedMount {
+                target: m.target.clone(),
+                readonly: m.readonly,
+                files,
+            });
+        }
+        (manifest, modules, mounts)
+    };
+
+    let analysis = crate::capabilities::analyze_package_capabilities(&manifest, &modules)?;
+    analysis.ensure_supported()?;
+
+    Ok(PreparedPackageInputs {
+        manifest,
+        modules,
+        mounts,
+        analysis,
+    })
+}
+
+/// Packages a prepared application offline into a native executable by:
+/// 1. Ahead-of-time compiling EVERY module to `.cwasm` for `target` (never falling back to JIT),
+/// 2. Embedding `[build_meta]` (target triple, AOT status, runtime version/hash, tier, capabilities),
+/// 3. Synthesizing `solid_app_glue.o` in pure Rust and invoking `lld` offline to link ONLY
+///    the selected verified capability pieces from `plugin`,
+/// 4. Atomically installing the resulting executable (zero partial output on error).
+#[allow(clippy::too_many_arguments)]
+pub fn package_native_composed(
+    mut prepared: PreparedPackageInputs,
+    plugin: &crate::platform_plugin::VerifiedPlatformPlugin,
+    target: crate::platform_plugin::NativeTarget,
+    selected_caps: &std::collections::BTreeSet<crate::capabilities::Capability>,
+    output_path: impl AsRef<Path>,
+    signing_key: Option<&SigningKey>,
+    pq_signing_seed: Option<&[u8; 32]>,
+) -> Result<(PackageFooter, Vec<String>)> {
+    let (wt_triple, wt_label) = target.wasmtime_target();
+    let ordered_caps = crate::capabilities::topological_order(selected_caps);
+    let tier = crate::capabilities::tier_name(selected_caps);
+
+    precompile_modules_for_target(
+        &prepared.manifest,
+        &mut prepared.modules,
+        wt_triple,
+        wt_label,
+        signing_key,
+    )?;
+
+    let pm = plugin.manifest();
+    prepared.manifest.build_meta = Some(crate::manifest::PackageBuildMeta {
+        target_triple: Some(pm.target_triple.clone()),
+        platform: Some(target.label().to_string()),
+        packaging_mode: Some("native-aot-embedded-runtime".to_string()),
+        aot_status: Some("precompiled-cwasm".to_string()),
+        runtime_version: Some(pm.runtime_version.clone()),
+        runtime_hash: Some(pm.runtime_hash.clone()),
+        tier: Some(tier),
+        capabilities: ordered_caps.iter().map(|c| c.slug().to_string()).collect(),
+    });
+
+    let initial_raw = toml::to_string_pretty(&prepared.manifest)?;
+    let manifest_raw = ensure_manifest_signing_keys(
+        &initial_raw,
+        &mut prepared.manifest,
+        signing_key,
+        pq_signing_seed,
+    )?;
+    let (deduped_modules, runtimes) = deduplicate_module_runtimes(&prepared.modules);
+    let archive_bytes = encode_archive_with_runtimes(
+        &manifest_raw,
+        &deduped_modules,
+        &prepared.mounts,
+        &runtimes,
+    );
+    let archive_sha256: [u8; 32] = Sha256::digest(&archive_bytes).into();
+
+    let (mut sig_flags, signature) = if let Some(sk) = signing_key {
+        let sig = sk.sign(&archive_sha256);
+        (SIG_FLAG_ED25519, sig.to_bytes())
+    } else {
+        (0u32, [0u8; 64])
+    };
+
+    let pq_trailer = if let Some(seed) = pq_signing_seed {
+        let pq_sig = crate::manifest::sign_mldsa65(seed, &archive_sha256)?;
+        sig_flags |= SIG_FLAG_MLDSA65;
+        Some(encode_pq_trailer(&pq_sig))
+    } else {
+        None
+    };
+
+    crate::platform_plugin::link_composed_executable(
+        plugin,
+        target,
+        selected_caps,
+        &archive_bytes,
+        &archive_sha256,
+        pq_trailer.as_deref(),
+        sig_flags,
+        signature,
+        output_path.as_ref(),
+    )
+}
+
+/// Packages a prepared application offline onto a user-supplied `--stub <local-path>` binary
+/// after verifying the stub's target format/architecture and supported capabilities.
+#[allow(clippy::too_many_arguments)]
+pub fn package_native_with_stub(
+    mut prepared: PreparedPackageInputs,
+    stub_path: impl AsRef<Path>,
+    target: crate::platform_plugin::NativeTarget,
+    stub_caps: &std::collections::BTreeSet<crate::capabilities::Capability>,
+    output_path: impl AsRef<Path>,
+    signing_key: Option<&SigningKey>,
+    pq_signing_seed: Option<&[u8; 32]>,
+) -> Result<PackageFooter> {
+    let stub_path = stub_path.as_ref();
+    let (wt_triple, wt_label) = target.wasmtime_target();
+    let ordered_caps = crate::capabilities::topological_order(stub_caps);
+    let tier = crate::capabilities::tier_name(stub_caps);
+
+    precompile_modules_for_target(
+        &prepared.manifest,
+        &mut prepared.modules,
+        wt_triple,
+        wt_label,
+        signing_key,
+    )?;
+
+    let raw_stub = fs::read(stub_path)
+        .with_context(|| format!("failed to read --stub '{}'", stub_path.display()))?;
+    let stub_len = strip_existing_trailer_len(&raw_stub);
+    let stub_bytes = &raw_stub[..stub_len];
+    let stub_hash = hex::encode(Sha256::digest(stub_bytes));
+
+    prepared.manifest.build_meta = Some(crate::manifest::PackageBuildMeta {
+        target_triple: Some(target.rust_target_triple().to_string()),
+        platform: Some(target.label().to_string()),
+        packaging_mode: Some("native-aot-stub-override".to_string()),
+        aot_status: Some("precompiled-cwasm".to_string()),
+        runtime_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        runtime_hash: Some(stub_hash),
+        tier: Some(tier),
+        capabilities: ordered_caps.iter().map(|c| c.slug().to_string()).collect(),
+    });
+
+    let initial_raw = toml::to_string_pretty(&prepared.manifest)?;
+    let manifest_raw = ensure_manifest_signing_keys(
+        &initial_raw,
+        &mut prepared.manifest,
+        signing_key,
+        pq_signing_seed,
+    )?;
+    let (deduped_modules, runtimes) = deduplicate_module_runtimes(&prepared.modules);
+    let archive_bytes = encode_archive_with_runtimes(
+        &manifest_raw,
+        &deduped_modules,
+        &prepared.mounts,
+        &runtimes,
+    );
+    let archive_sha256: [u8; 32] = Sha256::digest(&archive_bytes).into();
+
+    let (mut sig_flags, signature) = if let Some(sk) = signing_key {
+        let sig = sk.sign(&archive_sha256);
+        (SIG_FLAG_ED25519, sig.to_bytes())
+    } else {
+        (0u32, [0u8; 64])
+    };
+    let pq_trailer = if let Some(seed) = pq_signing_seed {
+        let pq_sig = crate::manifest::sign_mldsa65(seed, &archive_sha256)?;
+        sig_flags |= SIG_FLAG_MLDSA65;
+        Some(encode_pq_trailer(&pq_sig))
+    } else {
+        None
+    };
+
+    let footer = PackageFooter {
+        version: FOOTER_VERSION,
+        archive_offset: stub_bytes.len() as u64,
+        archive_len: archive_bytes.len() as u64,
+        archive_sha256,
+        sig_flags,
+        signature,
+    };
+
+    let output_path = output_path.as_ref();
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut rnd = [0u8; 8];
+    getrandom::getrandom(&mut rnd)
+        .map_err(|e| anyhow::anyhow!("OS CSPRNG unavailable: {e}"))?;
+    let staged = parent.join(format!(
+        ".solid-stub-tmp-{}-{}",
+        std::process::id(),
+        hex::encode(rnd)
+    ));
+    let write_res = (|| -> Result<()> {
+        let mut out = File::create(&staged)?;
+        out.write_all(stub_bytes)?;
+        out.write_all(&archive_bytes)?;
+        if let Some(ref pqt) = pq_trailer {
+            out.write_all(pqt)?;
+        }
+        out.write_all(&footer.to_bytes())?;
+        out.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&staged);
+        return Err(e);
+    }
+    let install_res =
+        crate::platform_plugin::atomic_install_executable(&staged, output_path, !target.is_windows());
+    let _ = fs::remove_file(&staged);
+    install_res?;
+    Ok(footer)
 }
 
 fn strip_existing_trailer_len(raw: &[u8]) -> usize {

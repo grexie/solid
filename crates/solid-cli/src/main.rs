@@ -1,7 +1,14 @@
 mod deploy;
 mod playground;
+mod plugin_installer;
 mod plugins;
 mod stack_runner;
+
+/// Embedded capability marker so passing the `solid` binary itself as `--stub <local-path>`
+/// verifies as supporting all runtime capabilities.
+#[used]
+static SOLID_CLI_STUB_CAPS: &[u8] =
+    b"\0SOLID_STUB_CAPS_V1:core,net-tcp-tls,outbound-http,inbound-http,vfs,s3,crypto,ml-onnx,ui\0";
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -186,6 +193,8 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Run a .solid artifact, .wasm component, .wat file, or watch-and-run a source project (--typescript, --rust, --go, ...).
+    /// Portable .solid components execute via Wasmtime JIT (`jit`) for fast local edit-compile-run iteration;
+    /// artifacts built with `solid build --precompile` or packaged with `solid pkg` execute ahead-of-time native `.cwasm`.
     Run {
         /// Path to the .solid, .wasm, .wat, solid.toml, or source directory/file.
         input: PathBuf,
@@ -238,7 +247,7 @@ enum Commands {
         args: Vec<String>,
     },
 
-    /// Compile a .wat, .wasm, solid.toml, or source language project (--typescript, --rust, --go, --c, --cpp, --swift, --java, --python, --cs, --vb, --ruby, --fortran, --haskell, --apl) into a compact .solid artifact.
+    /// Compile a .wat, .wasm, solid.toml, Grexie Pages site (--pages), or source language project across all 22 languages (--typescript, --rust, --go, --c, --cpp, --swift, --java, --python, --cs, --vb, --ruby, --fortran, --haskell, --apl, --cobol, --kotlin, --zig, --erlang, --lua, --pascal, --ada, --prolog) into a compact .solid artifact.
     Build {
         /// Input .wat, .wasm, solid.toml, or source project directory/file.
         input: PathBuf,
@@ -285,27 +294,36 @@ enum Commands {
     },
 
     /// Package a .solid artifact or solid.toml manifest (with embedded modules and VFS mounts)
-    /// into a native executable or a portable runtime-less .solid bundle (--bundle or -o *.solid).
+    /// offline into a native ahead-of-time compiled executable using installed platform runtime
+    /// plugins (`pkg-<platform>.solid-plugin`), or a portable runtime-less .solid bundle (--bundle / -o *.solid).
     Pkg {
-        /// Path to a .solid artifact or solid.toml manifest.
+        /// Path to a .solid artifact, portable .solid bundle, or solid.toml manifest.
         #[arg(value_name = "INPUT")]
         manifest: PathBuf,
 
-        /// Output executable or .solid bundle path.
+        /// Output native executable or .solid bundle path (`.exe` is added automatically for Windows targets).
         #[arg(short, long)]
         output: PathBuf,
 
-        /// Emit a portable runtime-less .solid bundle (no native executable stub).
+        /// Emit a portable runtime-less .solid bundle (no native executable runtime).
         #[arg(long)]
         bundle: bool,
 
-        /// Optional local runtime stub binary override (must match target platform and required capabilities).
+        /// Explicit local runtime stub override (verified for target architecture and required capabilities).
         #[arg(long)]
         stub: Option<PathBuf>,
 
-        /// Target platform for packaged output (e.g. linux/arm64, linux/amd64, darwin/arm64, darwin/amd64, windows/amd64, windows/arm64, wasm).
+        /// Target platform (defaults to host): linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64, windows/arm64, or wasm.
         #[arg(long)]
         platform: Option<String>,
+
+        /// Explicit comma-separated capability override (e.g. `outbound-http,vfs`); dependency pieces are added automatically.
+        #[arg(long)]
+        capabilities: Option<String>,
+
+        /// Print detailed capability attribution showing which component and WIT import/manifest setting selected each piece.
+        #[arg(short, long)]
+        verbose: bool,
 
         /// Optional 32-byte hex Ed25519 signing seed to sign the embedded archive.
         #[arg(long)]
@@ -369,16 +387,20 @@ enum Commands {
         token: Option<String>,
     },
 
-    /// List discovered .solid-plugin extensions (fast header-only enumeration) or execute one via Wasmtime.
+    /// List discovered .solid-plugin extensions, install platform/language plugins (`solid plugins install [--from <dir>] pkg-<platform>`), or execute a plugin via Wasmtime.
     Plugins {
-        /// Optional plugin name (or language) to execute directly via Wasmtime (`solid plugins <name> [args...]`).
+        /// Subcommand (`install`) or plugin name/language to execute (`solid plugins <name> [args...]`).
         name: Option<String>,
 
-        /// Precompile all discovered plugins into `.csolid` cache files in tmp.
+        /// Precompile all discovered Wasm plugins into `.csolid` cache files.
         #[arg(long)]
         warm: bool,
 
-        /// Arguments passed to the plugin when executing directly.
+        /// Local directory or archive path for offline `solid plugins install --from <path> <plugin...>`.
+        #[arg(long)]
+        from: Option<PathBuf>,
+
+        /// Arguments passed to `install` (plugin names) or to the executed plugin.
         #[arg(trailing_var_arg = true)]
         args: Vec<String>,
     },
@@ -568,11 +590,24 @@ async fn main() -> Result<()> {
             bundle,
             stub,
             platform,
+            capabilities,
+            verbose,
             sign_key,
             sign_key_file,
         } => {
             let resolved_sign_key = resolve_sign_key_opt(sign_key, sign_key_file)?;
-            cmd_pkg(plugin_host, manifest, output, bundle, stub, platform, resolved_sign_key).await
+            cmd_pkg(
+                plugin_host,
+                manifest,
+                output,
+                bundle,
+                stub,
+                platform,
+                capabilities,
+                verbose,
+                resolved_sign_key,
+            )
+            .await
         }
         Commands::Bundle {
             entry,
@@ -588,7 +623,12 @@ async fn main() -> Result<()> {
         }
         Commands::Inspect { path, json } => cmd_inspect(path, json),
         Commands::Debug { url, action, token } => cmd_debug(url, action, token).await,
-        Commands::Plugins { name, warm, args } => cmd_plugins(&plugin_host, name, warm, args).await,
+        Commands::Plugins {
+            name,
+            warm,
+            from,
+            args,
+        } => cmd_plugins(&plugin_host, name, warm, from, args).await,
         Commands::Deploy {
             path,
             endpoint,
@@ -2330,484 +2370,36 @@ async fn cmd_build(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TargetPlatform {
-    DarwinArm64,
-    DarwinAmd64,
-    LinuxArm64,
-    LinuxAmd64,
-    WindowsAmd64,
-    WindowsArm64,
-    Wasm,
-}
-
-impl TargetPlatform {
-    fn parse(raw: &str) -> Result<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "darwin/arm64" | "darwin-arm64" | "macos/arm64" | "macos-arm64"
-            | "aarch64-apple-darwin" => Ok(Self::DarwinArm64),
-            "darwin/amd64" | "darwin-amd64" | "darwin/x86_64" | "macos/amd64"
-            | "macos-amd64" | "macos/x86_64" | "x86_64-apple-darwin" => Ok(Self::DarwinAmd64),
-            "linux/arm64" | "linux-arm64" | "linux/aarch64" | "aarch64-unknown-linux-gnu"
-            | "aarch64-unknown-linux-musl" => Ok(Self::LinuxArm64),
-            "linux/amd64" | "linux-amd64" | "linux/x86_64" | "x86_64-unknown-linux-gnu"
-            | "x86_64-unknown-linux-musl" => Ok(Self::LinuxAmd64),
-            "windows/amd64" | "windows-amd64" | "windows/x86_64" | "win/amd64" | "win-amd64"
-            | "x86_64-pc-windows-msvc" | "x86_64-pc-windows-gnu" => Ok(Self::WindowsAmd64),
-            "windows/arm64" | "windows-arm64" | "win/arm64" | "win-arm64"
-            | "aarch64-pc-windows-msvc" => Ok(Self::WindowsArm64),
-            "wasm" | "wasm32" | "wasip2" | "wasm/wasip2" | "wasm32/wasip2" | "wasm32-wasip2"
-            | "browser" | "portable" => Ok(Self::Wasm),
-            other => bail!(
-                "unsupported platform '{other}'; supported platforms: \
-                 darwin/arm64, darwin/amd64, linux/arm64, linux/amd64, \
-                 windows/amd64, windows/arm64, wasm"
-            ),
-        }
-    }
-
-    fn host() -> Option<Self> {
-        match (std::env::consts::OS, std::env::consts::ARCH) {
-            ("macos", "aarch64") => Some(Self::DarwinArm64),
-            ("macos", "x86_64") => Some(Self::DarwinAmd64),
-            ("linux", "aarch64") => Some(Self::LinuxArm64),
-            ("linux", "x86_64") => Some(Self::LinuxAmd64),
-            ("windows", "x86_64") => Some(Self::WindowsAmd64),
-            ("windows", "aarch64") => Some(Self::WindowsArm64),
-            _ => None,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::DarwinArm64 => "darwin/arm64",
-            Self::DarwinAmd64 => "darwin/amd64",
-            Self::LinuxArm64 => "linux/arm64",
-            Self::LinuxAmd64 => "linux/amd64",
-            Self::WindowsAmd64 => "windows/amd64",
-            Self::WindowsArm64 => "windows/arm64",
-            Self::Wasm => "wasm32/wasip2",
-        }
-    }
-
-    fn wasmtime_target(self) -> Option<(&'static str, &'static str)> {
-        match self {
-            Self::DarwinArm64 => Some(("aarch64-apple-darwin", "aarch64-macos")),
-            Self::DarwinAmd64 => Some(("x86_64-apple-darwin", "x86_64-macos")),
-            Self::LinuxArm64 => Some(("aarch64-unknown-linux-gnu", "aarch64-linux")),
-            Self::LinuxAmd64 => Some(("x86_64-unknown-linux-gnu", "x86_64-linux")),
-            Self::WindowsAmd64 => Some(("x86_64-pc-windows-msvc", "x86_64-windows")),
-            Self::WindowsArm64 => Some(("aarch64-pc-windows-msvc", "aarch64-windows")),
-            Self::Wasm => None,
-        }
-    }
-
-    fn slug(self) -> &'static str {
-        match self {
-            Self::DarwinArm64 => "darwin-arm64",
-            Self::DarwinAmd64 => "darwin-amd64",
-            Self::LinuxArm64 => "linux-arm64",
-            Self::LinuxAmd64 => "linux-amd64",
-            Self::WindowsAmd64 => "windows-amd64",
-            Self::WindowsArm64 => "windows-arm64",
-            Self::Wasm => "wasm32-wasip2",
-        }
-    }
-
-    fn is_windows(self) -> bool {
-        matches!(self, Self::WindowsAmd64 | Self::WindowsArm64)
-    }
-
-    fn verify_binary_magic(self, bytes: &[u8]) -> Result<()> {
-        if bytes.len() < 4 {
-            bail!("runtime stub for {} is truncated", self.label());
-        }
-        let ok = match self {
-            Self::LinuxArm64 | Self::LinuxAmd64 => &bytes[..4] == b"\x7fELF",
-            Self::DarwinArm64 | Self::DarwinAmd64 => {
-                matches!(
-                    &bytes[..4],
-                    [0xCF, 0xFA, 0xED, 0xFE]
-                        | [0xFE, 0xED, 0xFA, 0xCF]
-                        | [0xCA, 0xFE, 0xBA, 0xBE]
-                        | [0xBE, 0xBA, 0xFE, 0xCA]
-                )
+fn reject_obsolete_stub_env_vars() -> Result<()> {
+    for var in [
+        "SOLID_ALLOW_UNVERIFIED_STUB",
+        "SOLID_STUB_SHA256",
+        "SOLID_STUB_VERIFYING_KEY",
+        "SOLID_STUBS_DIR",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            if !val.trim().is_empty() {
+                bail!(
+                    "environment variable {var} is obsolete and no longer supported: \
+                     `solid pkg` never downloads remote runtime stubs. \
+                     Install platform runtime plugins explicitly with `solid plugins install pkg-<platform>` \
+                     (or pass `--stub <local-path>` for an explicit verified local override)."
+                );
             }
-            Self::WindowsAmd64 | Self::WindowsArm64 => &bytes[..2] == b"MZ",
-            Self::Wasm => true,
-        };
-        if !ok {
-            bail!(
-                "runtime stub binary header does not match target platform {}",
-                self.label()
-            );
         }
-        Ok(())
     }
-}
-
-const MAX_STUB_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
-const MAX_STUB_BINARY_BYTES: usize = 256 * 1024 * 1024;
-
-/// Creates an isolated owner-only (`0700` on Unix) temporary directory with a CSPRNG suffix
-/// so predictable `/tmp` paths cannot be pre-created or raced (`SOLID-017`).
-fn create_isolated_temp_dir(prefix: &str) -> Result<PathBuf> {
-    let mut rnd = [0u8; 16];
-    getrandom::getrandom(&mut rnd)
-        .map_err(|e| anyhow::anyhow!("OS CSPRNG unavailable while creating temp dir: {e}"))?;
-    let name = format!("{prefix}-{}-{}", std::process::id(), hex::encode(rnd));
-    let dir = std::env::temp_dir().join(name);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .with_context(|| format!("failed to create isolated temp dir '{}'", dir.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir(&dir)
-            .with_context(|| format!("failed to create isolated temp dir '{}'", dir.display()))?;
-    }
-    Ok(dir)
-}
-
-/// Cryptographically verifies a downloaded runtime stub archive before extraction (`SOLID-017`).
-///
-/// Fails closed unless at least one of the following holds:
-/// 1. `expected_sha256` matches the archive's SHA-256 digest (constant-time comparison).
-/// 2. `verifying_key` + `sig_bytes` pass strict Ed25519 verification (`verify_strict`).
-/// 3. `allow_unverified` is explicitly enabled (`SOLID_ALLOW_UNVERIFIED_STUB=1`).
-fn verify_stub_archive_bytes(
-    archive_bytes: &[u8],
-    expected_sha256: Option<&str>,
-    verifying_key: Option<&ed25519_dalek::VerifyingKey>,
-    sig_bytes: Option<&[u8]>,
-    allow_unverified: bool,
-) -> Result<()> {
-    use subtle::ConstantTimeEq;
-
-    let actual_sha: [u8; 32] = Sha256::digest(archive_bytes).into();
-    let actual_hex = hex::encode(actual_sha);
-    let mut verified = false;
-
-    if let Some(expected_hex) = expected_sha256 {
-        let cleaned = expected_hex
-            .trim()
-            .strip_prefix("sha256:")
-            .unwrap_or(expected_hex.trim());
-        let expected_raw = hex::decode(cleaned)
-            .with_context(|| format!("invalid hex in SOLID_STUB_SHA256 '{expected_hex}'"))?;
-        if expected_raw.len() != 32 {
-            bail!("SOLID_STUB_SHA256 must be a 32-byte (64-hex-char) SHA-256 digest");
-        }
-        if !bool::from(actual_sha.ct_eq(expected_raw.as_slice())) {
-            bail!(
-                "runtime stub archive SHA-256 mismatch: expected {cleaned}, got {actual_hex}"
-            );
-        }
-        verified = true;
-    }
-
-    if let Some(vk) = verifying_key {
-        let raw_sig = sig_bytes.ok_or_else(|| {
-            anyhow::anyhow!(
-                "SOLID_STUB_VERIFYING_KEY is set but runtime stub .sig signature is missing"
-            )
-        })?;
-        let sig_arr: [u8; 64] = if raw_sig.len() == 64 {
-            raw_sig.try_into().unwrap()
-        } else {
-            let s = std::str::from_utf8(raw_sig)
-                .context("runtime stub signature must be 64 raw bytes or 128 hex chars")?
-                .trim();
-            let decoded = hex::decode(s).context("invalid hex in runtime stub signature")?;
-            decoded
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("Ed25519 signature must be 64 bytes"))?
-        };
-        let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
-        vk.verify_strict(archive_bytes, &sig)
-            .context("runtime stub archive Ed25519 strict signature verification failed")?;
-        verified = true;
-    }
-
-    if !verified {
-        if allow_unverified {
-            eprintln!(
-                "WARNING: SOLID_ALLOW_UNVERIFIED_STUB=1 set — skipping cryptographic verification for downloaded stub (sha256={actual_hex})"
-            );
-            return Ok(());
-        }
-        bail!(
-            "refusing to extract unverified remote runtime stub (sha256={actual_hex}). \
-             Supply --stub <local-path>, pin SOLID_STUB_SHA256=<sha256>, pin SOLID_STUB_VERIFYING_KEY=ed25519:<key>, \
-             or set SOLID_ALLOW_UNVERIFIED_STUB=1 to explicitly opt in."
-        );
-    }
-
     Ok(())
 }
 
-/// Safely extracts a single matching binary directly into memory from a `.tar.gz` archive
-/// without writing untrusted paths to disk, rejecting Tar-Slip (`..`), absolute paths,
-/// symlinks, hardlinks, device nodes, and decompression bombs (`SOLID-017`).
-fn extract_stub_binary_from_targz(
-    tgz_bytes: &[u8],
-    candidate_names: &[&str],
-    max_binary_bytes: usize,
-) -> Result<Vec<u8>> {
-    use std::io::Read;
-    use std::path::Component;
-
-    let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(tgz_bytes));
-    let limited = gz.take((MAX_STUB_ARCHIVE_BYTES + 1) as u64);
-    let mut archive = tar::Archive::new(limited);
-    let entries = archive
-        .entries()
-        .context("failed to parse runtime stub tar.gz archive")?;
-
-    let mut found: Option<Vec<u8>> = None;
-    for entry_res in entries {
-        let mut entry = entry_res.context("corrupt entry in runtime stub archive")?;
-        let entry_type = entry.header().entry_type();
-        // Reject symlinks, hardlinks, FIFOs, character/block devices, and GNU extensions!
-        if !(entry_type.is_file() || entry_type.is_dir()) {
-            bail!(
-                "runtime stub archive contains disallowed non-regular entry type ({entry_type:?})"
-            );
-        }
-
-        let path = entry
-            .path()
-            .context("invalid path in runtime stub archive")?
-            .into_owned();
-        let path_str = path.to_string_lossy();
-        if path_str.contains('\0') || path_str.contains('\\') {
-            bail!("runtime stub archive entry contains invalid characters: '{path_str}'");
-        }
-        let mut clean_components: Vec<String> = Vec::new();
-        for comp in path.components() {
-            match comp {
-                Component::Normal(s) => clean_components.push(s.to_string_lossy().into_owned()),
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    bail!(
-                        "runtime stub archive entry escapes extraction root (Tar-Slip blocked): '{path_str}'"
-                    );
-                }
-            }
-        }
-
-        if !entry_type.is_file() || clean_components.is_empty() {
-            continue;
-        }
-        // Only match top-level or single-nested binary matching expected candidate filename.
-        let file_name = clean_components.last().map(String::as_str).unwrap_or("");
-        if found.is_none()
-            && clean_components.len() <= 2
-            && candidate_names.contains(&file_name)
-        {
-            let size = entry
-                .header()
-                .size()
-                .context("failed to read tar entry size")?;
-            if size as usize > max_binary_bytes {
-                bail!(
-                    "runtime stub binary '{file_name}' size {size} exceeds limit ({max_binary_bytes} bytes)"
-                );
-            }
-            let mut buf = Vec::with_capacity((size as usize).min(1024 * 1024));
-            (&mut entry)
-                .take((max_binary_bytes + 1) as u64)
-                .read_to_end(&mut buf)
-                .context("failed to read runtime stub binary from archive")?;
-            if buf.len() > max_binary_bytes {
-                bail!(
-                    "runtime stub binary '{file_name}' decompressed size exceeds limit ({max_binary_bytes} bytes)"
-                );
-            }
-            found = Some(buf);
-        }
-    }
-
-    found.ok_or_else(|| {
-        anyhow::anyhow!(
-            "downloaded runtime stub archive did not contain any of {:?}",
-            candidate_names
-        )
-    })
+fn is_wasm_platform_arg(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "wasm" | "wasm32" | "wasip2" | "wasm/wasip2" | "wasm32/wasip2" | "wasm32-wasip2"
+            | "browser" | "portable"
+    )
 }
 
-fn resolve_target_stub(platform: TargetPlatform, explicit_stub: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(p) = explicit_stub {
-        let head = std::fs::read(&p)
-            .with_context(|| format!("failed to read --stub '{}'", p.display()))?;
-        platform.verify_binary_magic(&head)?;
-        return Ok(p);
-    }
-
-    if TargetPlatform::host() == Some(platform) {
-        return std::env::current_exe().context("could not resolve current executable as stub");
-    }
-
-    let ext = if platform.is_windows() { ".exe" } else { "" };
-    let stub_filename = format!("solid-{}{}", platform.slug(), ext);
-
-    let mut search_paths = Vec::new();
-    if let Ok(dir) = std::env::var("SOLID_STUBS_DIR") {
-        if !dir.trim().is_empty() {
-            search_paths.push(PathBuf::from(dir).join(&stub_filename));
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            search_paths.push(parent.join("stubs").join(&stub_filename));
-            search_paths.push(parent.join(&stub_filename));
-        }
-    }
-    let solid_home = std::env::var("SOLID_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::env::var("HOME")
-                .map(|h| PathBuf::from(h).join(".solid"))
-                .unwrap_or_else(|_| PathBuf::from(".solid"))
-        });
-    let cache_path = solid_home.join("stubs").join(&stub_filename);
-    search_paths.push(cache_path.clone());
-
-    for cand in &search_paths {
-        if cand.is_file() {
-            if let Ok(bytes) = std::fs::read(cand) {
-                if platform.verify_binary_magic(&bytes).is_ok() {
-                    return Ok(cand.clone());
-                }
-            }
-        }
-    }
-
-    // Download official prebuilt runtime stub for the requested platform into an isolated `0700`
-    // temp directory, cryptographically verify it BEFORE extraction, and unpack safely in-process (`SOLID-017`).
-    let raw_base_url = std::env::var("SOLID_BASE_URL")
-        .unwrap_or_else(|_| "https://solid.grexie.com".to_string());
-    let base_url = validate_stub_base_url(&raw_base_url)?;
-    let url = format!("{base_url}/downloads/solid-{}.tar.gz", platform.slug());
-
-    let expected_sha256 = std::env::var("SOLID_STUB_SHA256")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let verifying_key = std::env::var("SOLID_STUB_VERIFYING_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| solid_pkg::parse_ed25519_public_key(&s))
-        .transpose()?;
-    let allow_unverified = std::env::var("SOLID_ALLOW_UNVERIFIED_STUB")
-        .ok()
-        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
-        .unwrap_or(false);
-
-    eprintln!(
-        "solid pkg: downloading runtime stub for {} from {}...",
-        platform.label(),
-        url
-    );
-    let tmp_dir = create_isolated_temp_dir(&format!("solid-stub-{}", platform.slug()))?;
-    let tgz_path = tmp_dir.join("stub.tar.gz");
-
-    let mut curl = std::process::Command::new("curl");
-    if base_url.starts_with("https://") {
-        curl.args(["--proto", "=https", "--tlsv1.2"]);
-    }
-    let status = curl
-        .args(["-fsSL", "-o"])
-        .arg(&tgz_path)
-        .arg("--")
-        .arg(&url)
-        .status()
-        .context("failed to invoke curl to fetch target platform runtime stub")?;
-    if !status.success() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        bail!(
-            "no prebuilt runtime stub available for {} at {} (pass --stub <path> to supply one locally)",
-            platform.label(),
-            url
-        );
-    }
-
-    let tgz_bytes = std::fs::read(&tgz_path)
-        .context("failed to read downloaded runtime stub archive")?;
-
-    let sig_bytes = if verifying_key.is_some() {
-        let sig_url = format!("{url}.sig");
-        let sig_path = tmp_dir.join("stub.tar.gz.sig");
-        let mut sig_curl = std::process::Command::new("curl");
-        if base_url.starts_with("https://") {
-            sig_curl.args(["--proto", "=https", "--tlsv1.2"]);
-        }
-        let sig_ok = sig_curl
-            .args(["-fsSL", "-o"])
-            .arg(&sig_path)
-            .arg("--")
-            .arg(&sig_url)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !sig_ok {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            bail!(
-                "failed to download Ed25519 signature for runtime stub from {}",
-                sig_url
-            );
-        }
-        Some(std::fs::read(&sig_path)?)
-    } else {
-        None
-    };
-
-    if let Err(e) = verify_stub_archive_bytes(
-        &tgz_bytes,
-        expected_sha256.as_deref(),
-        verifying_key.as_ref(),
-        sig_bytes.as_deref(),
-        allow_unverified,
-    ) {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        return Err(e);
-    }
-
-    let bin_name = if platform.is_windows() { "solid.exe" } else { "solid" };
-    let bin_bytes = match extract_stub_binary_from_targz(
-        &tgz_bytes,
-        &[bin_name, stub_filename.as_str()],
-        MAX_STUB_BINARY_BYTES,
-    ) {
-        Ok(b) => b,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err(e);
-        }
-    };
-
-    if let Err(e) = platform.verify_binary_magic(&bin_bytes) {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        return Err(e);
-    }
-    if let Some(parent) = cache_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&cache_path, &bin_bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&cache_path)?.permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&cache_path, perms)?;
-    }
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    Ok(cache_path)
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn cmd_pkg(
     plugin_host: Arc<plugins::PluginHost>,
     manifest: PathBuf,
@@ -2815,22 +2407,27 @@ async fn cmd_pkg(
     bundle: bool,
     stub: Option<PathBuf>,
     platform: Option<String>,
+    capabilities_flag: Option<String>,
+    verbose: bool,
     sign_key: Option<String>,
 ) -> Result<()> {
+    reject_obsolete_stub_env_vars()?;
+
     let sk = sign_key
         .as_deref()
         .map(parse_ed25519_signing_key)
         .transpose()?;
 
-    let target_platform = match platform.as_deref() {
-        Some(p) => Some(TargetPlatform::parse(p)?),
-        None => None,
-    };
+    let is_wasm_target = platform
+        .as_deref()
+        .map(is_wasm_platform_arg)
+        .unwrap_or(false);
 
     let as_bundle = bundle
-        || target_platform == Some(TargetPlatform::Wasm)
-        || (target_platform.is_none()
+        || is_wasm_target
+        || (platform.is_none()
             && stub.is_none()
+            && capabilities_flag.is_none()
             && output.extension().and_then(|s| s.to_str()) == Some("solid"));
 
     if as_bundle {
@@ -2845,181 +2442,215 @@ async fn cmd_pkg(
         return Ok(());
     }
 
-    let effective_platform = target_platform.or_else(TargetPlatform::host);
+    let target = match platform.as_deref() {
+        Some(p) => solid_pkg::NativeTarget::parse(p)?,
+        None => solid_pkg::NativeTarget::host().ok_or_else(|| {
+            anyhow::anyhow!(
+                "unsupported host platform ({}/{}); specify --platform explicitly",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )
+        })?,
+    };
 
-    let is_solid_input = manifest
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.eq_ignore_ascii_case("solid"))
-        .unwrap_or(false);
+    // Ensure Windows executables always carry the `.exe` suffix.
+    let output = if target.is_windows()
+        && output
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| !e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(true)
+    {
+        let mut os = output.into_os_string();
+        os.push(".exe");
+        PathBuf::from(os)
+    } else {
+        output
+    };
 
-    // Path A: Native Machine-Code Executable Assembly via `pkg-<platform>.solid-plugin`!
-    // Compiles CLI-only `.solid` directly to optimized native machine instructions (zero LLVM, zero external linker)
-    // and assembles the target platform executable format (ELF64 / Mach-O 64-bit / PE32+).
-    // When `--sign-key` or `--stub` is specified, or when the app requires full WASI P2 host
-    // capabilities (such as `wasi:http/incoming-handler` or embedded VFS mounts), fall through cleanly
-    // to Path B (signed stub + trailer executable with precompiled `.cwasm`).
-    if stub.is_none() && sk.is_none() {
-        if let Some(tp) = effective_platform {
-            if plugin_host.has_platform_assembler(tp.slug()) {
-                let candidate = resolve_standalone_solid_input(&manifest)?;
-                if let Some((solid_bytes, app_name)) = candidate {
-                    match plugin_host
-                        .assemble_native_via_plugin(tp.slug(), &solid_bytes, &app_name)
-                        .await
-                    {
-                        Ok(assembled) => {
-                            if let Some(parent) = output.parent() {
-                                if !parent.as_os_str().is_empty() {
-                                    std::fs::create_dir_all(parent)?;
-                                }
-                            }
-                            std::fs::write(&output, &assembled.binary_bytes).with_context(|| {
-                                format!("failed to write assembled executable '{}'", output.display())
-                            })?;
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                let mut perms = std::fs::metadata(&output)?.permissions();
-                                perms.set_mode(0o755);
-                                std::fs::set_permissions(&output, perms)?;
-                            }
-                            println!(
-                                "Assembled {} (platform={}, format={}, arch={}, {} bytes, {} text bytes, {} funcs, zero-LLVM, host={}.solid-plugin ({}), sha256={}...)",
-                                output.display(),
-                                assembled.platform,
-                                assembled.format,
-                                assembled.arch,
-                                assembled.total_bytes,
-                                assembled.text_bytes,
-                                assembled.functions_compiled,
-                                assembled.plugin_name,
-                                if assembled.cache_hit { "csolid-hit" } else { "csolid-compiled" },
-                                &assembled.sha256[..12.min(assembled.sha256.len())]
-                            );
-                            return Ok(());
-                        }
-                        Err(e) => {
-                            if !is_solid_input && manifest.extension().and_then(|s| s.to_str()) != Some("toml") {
-                                return Err(e);
-                            }
-                            eprintln!(
-                                "solid pkg: compiling WASI P2 component to native {} machine code (with embedded runtime & VFS)...",
-                                tp.label()
-                            );
-                        }
+    // 1. Inspect EVERY component (entry + embedded modules) and manifest settings.
+    //    Fails closed if any component imports an unsupported WIT interface.
+    let prepared = solid_pkg::prepare_package_inputs(&manifest)?;
+
+    // 2. Compute selected capability set (automatic union + transitive closure, or validated override).
+    let selected_caps = if let Some(ref raw_caps) = capabilities_flag {
+        let requested = solid_pkg::parse_capabilities_flag(raw_caps)?;
+        prepared
+            .analysis
+            .validate_against_allowed(&requested, "--capabilities override")?
+    } else {
+        prepared.analysis.required.clone()
+    };
+
+    let ordered_caps = solid_pkg::topological_order(&selected_caps);
+    let cap_csv = ordered_caps
+        .iter()
+        .map(|c| c.slug())
+        .collect::<Vec<_>>()
+        .join(",");
+    let tier = solid_pkg::tier_name(&selected_caps);
+
+    if verbose {
+        print!("{}", prepared.analysis.format_verbose_report(&selected_caps));
+    }
+
+    // 3. Explicit `--stub <local-path>` override (verified for target arch + required capabilities).
+    if let Some(stub_path) = stub {
+        eprintln!(
+            "solid pkg: using explicit local --stub override '{}' (bypassing installed pkg-{}.solid-plugin)",
+            stub_path.display(),
+            target.slug()
+        );
+        let stub_caps = solid_pkg::inspect_override_stub(&stub_path, target)?;
+        let stub_desc = format!("--stub '{}'", stub_path.display());
+        prepared
+            .analysis
+            .validate_against_allowed(&stub_caps, &stub_desc)?;
+        if capabilities_flag.is_some() {
+            for cap in &selected_caps {
+                if !stub_caps.contains(cap) {
+                    bail!(
+                        "refusing to package: {stub_desc} lacks explicitly requested capability '{}'",
+                        cap.slug()
+                    );
+                }
+            }
+        }
+        solid_pkg::package_native_with_stub(
+            prepared,
+            &stub_path,
+            target,
+            &stub_caps,
+            &output,
+            sk.as_ref(),
+            None,
+        )?;
+        let stub_cap_csv = solid_pkg::topological_order(&stub_caps)
+            .iter()
+            .map(|c| c.slug())
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            "Packaged {}: native AOT + embedded runtime (target={}, tier={}, capabilities={}, stub-override={})",
+            output.display(),
+            target.label(),
+            solid_pkg::tier_name(&stub_caps),
+            stub_cap_csv,
+            stub_path.display()
+        );
+        return Ok(());
+    }
+
+    // 4. Offline installed `pkg-<platform>.solid-plugin` resolution — ZERO network calls!
+    let cli_version = env!("CARGO_PKG_VERSION");
+    let slug = target.slug();
+    let Some(plugin_path) = plugin_host.find_platform_plugin_path(slug) else {
+        eprintln!(
+            "error: pkg-{slug}.solid-plugin for Solid {cli_version} is not installed in ~/.solid.\n\
+             Install it with: solid plugins install pkg-{slug}\n\
+             Offline alternative: solid plugins install --from <path> pkg-{slug}"
+        );
+        std::process::exit(1);
+    };
+
+    // 5. Strictly verify plugin Ed25519 signature, platform target, ABI, and CLI version lockstep
+    //    BEFORE touching output (guarantees zero partial output on failure).
+    let verified_plugin =
+        solid_pkg::VerifiedPlatformPlugin::open_and_verify(&plugin_path, target, cli_version)?;
+
+    // 6. Bare-metal zero-runtime fast path for simple CLI-only apps that only write to stdout
+    //    and return an exit code (skipped if signing, explicit --capabilities, mounts, or >1 module).
+    let eligible_bare_metal = sk.is_none()
+        && capabilities_flag.is_none()
+        && selected_caps.len() == 1
+        && selected_caps.contains(&solid_pkg::Capability::Core)
+        && prepared.mounts.is_empty()
+        && prepared.modules.len() == 1
+        && verified_plugin.manifest().bare_metal_assembler.is_some();
+
+    if eligible_bare_metal {
+        if let Some((entry_bytes, app_name)) = prepared
+            .modules
+            .get(&prepared.manifest.app.entry)
+            .map(|b| (b.as_slice(), prepared.manifest.app.name.as_str()))
+        {
+            if let Ok(assembled) = plugin_host
+                .assemble_bare_metal_from_verified_plugin(&verified_plugin, entry_bytes, app_name)
+                .await
+            {
+                let mut final_bytes = assembled.binary_bytes;
+                let bm_meta = solid_pkg::BareMetalMetadata {
+                    app: app_name.to_string(),
+                    format: assembled.format.clone(),
+                    arch: assembled.arch.clone(),
+                    text_bytes: assembled.text_bytes,
+                    functions_compiled: assembled.functions_compiled,
+                    sha256: assembled.sha256.clone(),
+                    build_meta: solid_pkg::PackageBuildMeta {
+                        target_triple: Some(verified_plugin.manifest().target_triple.clone()),
+                        platform: Some(target.label().to_string()),
+                        packaging_mode: Some("bare-metal".to_string()),
+                        aot_status: Some("bare-metal-native".to_string()),
+                        runtime_version: Some(verified_plugin.manifest().runtime_version.clone()),
+                        runtime_hash: Some(verified_plugin.manifest().runtime_hash.clone()),
+                        tier: Some("bare-metal".to_string()),
+                        capabilities: Vec::new(),
+                    },
+                };
+                if !target.is_darwin() {
+                    if let Ok(footer_bytes) = solid_pkg::encode_bare_metal_footer(&bm_meta) {
+                        final_bytes.extend_from_slice(&footer_bytes);
                     }
                 }
-            } else if !is_solid_input && manifest.extension().and_then(|s| s.to_str()) != Some("toml") {
-                bail!(
-                    "no platform assembler plugin discovered for {} (expected pkg-{}.solid-plugin next to solid)",
-                    tp.label(),
-                    tp.slug()
+                let tmp_path = std::env::temp_dir().join(format!(
+                    ".solid-bm-{}-{}.tmp",
+                    std::process::id(),
+                    &assembled.sha256[..12.min(assembled.sha256.len())]
+                ));
+                std::fs::write(&tmp_path, &final_bytes)?;
+                let res = solid_pkg::atomic_install_executable(
+                    &tmp_path,
+                    &output,
+                    !target.is_windows(),
                 );
+                let _ = std::fs::remove_file(&tmp_path);
+                res?;
+                println!(
+                    "Packaged {}: bare-metal (target={})",
+                    output.display(),
+                    target.label()
+                );
+                return Ok(());
             }
         }
     }
 
-    let (stub_path, plat_label) = match target_platform {
-        Some(tp) => (resolve_target_stub(tp, stub)?, tp.label().to_string()),
-        None => {
-            let p = match stub {
-                Some(p) => p,
-                None => {
-                    std::env::current_exe().context("could not resolve current executable as stub")?
-                }
-            };
-            let lbl = TargetPlatform::host()
-                .map(|h| h.label().to_string())
-                .unwrap_or_else(|| format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH));
-            (p, lbl)
-        }
-    };
+    // 7. Composed native AOT + embedded runtime linking via offline `lld` (NEVER JIT!).
+    let (_footer, linked_objects) = solid_pkg::package_native_composed(
+        prepared,
+        &verified_plugin,
+        target,
+        &selected_caps,
+        &output,
+        sk.as_ref(),
+        None,
+    )?;
 
-    let native_target = effective_platform.and_then(|tp| tp.wasmtime_target());
-    let footer = if is_solid_input {
-        solid_pkg::package_executable_from_solid_for_target(
-            &manifest,
-            &stub_path,
-            &output,
-            sk.as_ref(),
-            native_target,
-        )?
-    } else {
-        solid_pkg::package_executable_for_target(
-            &manifest,
-            &stub_path,
-            &output,
-            sk.as_ref(),
-            native_target,
-        )?
-    };
-    let aot_desc = native_target
-        .map(|(_, lbl)| format!("native-aot={lbl}"))
-        .unwrap_or_else(|| "jit".to_string());
+    if verbose {
+        println!("Linked runtime objects ({}):", linked_objects.len());
+        for obj in &linked_objects {
+            println!("  - {obj}");
+        }
+    }
+
     println!(
-        "Packaged {} (platform={}, {}, archive={} bytes, signed={}, sha256={}...)",
+        "Packaged {}: native AOT + embedded runtime (target={}, tier={}, capabilities={})",
         output.display(),
-        plat_label,
-        aot_desc,
-        footer.archive_len,
-        footer.sig_flags == 1,
-        &hex::encode(footer.archive_sha256)[..12]
+        target.label(),
+        tier,
+        cap_csv
     );
     Ok(())
-}
-
-/// Resolves a direct `.solid`/`.wasm` file or a single-module `solid.toml` (with no embedded VFS mounts
-/// or extra worker modules) for zero-runtime native machine-code assembly.
-fn resolve_standalone_solid_input(input: &Path) -> Result<Option<(Vec<u8>, String)>> {
-    let ext = input
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if ext == "solid" || ext == "wasm" {
-        let raw = std::fs::read(input)
-            .with_context(|| format!("failed to read '{}'", input.display()))?;
-        // Unwrap single-entry portable `.solid` bundles (with no VFS mounts or child modules)
-        // so `pkg-<platform>.solid-plugin` can inspect & natively assemble CLI-only bundles,
-        // and HTTP/WASI-P2 apps fall back cleanly to Path B without a misleading parse error.
-        if solid_pkg::is_solid_bundle(&raw) {
-            if let Some(bundle) = solid_pkg::load_solid_bundle_bytes(&raw)? {
-                if !bundle.mounts.is_empty() || bundle.modules.len() > 1 {
-                    return Ok(None);
-                }
-                let entry_art = bundle.entry_artifact()?;
-                let entry_bytes = entry_art.to_bytes()?;
-                return Ok(Some((entry_bytes, bundle.manifest.app.name)));
-            }
-        }
-        let name = input
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("solid-app")
-            .to_string();
-        return Ok(Some((raw, name)));
-    }
-    if ext == "toml" {
-        let raw_toml = std::fs::read_to_string(input)
-            .with_context(|| format!("failed to read '{}'", input.display()))?;
-        let manifest = solid_pkg::SolidManifest::from_toml_str(&raw_toml)?;
-        if !manifest.embed.mounts.is_empty()
-            || !manifest.embed.modules.is_empty()
-            || !matches!(manifest.app.mode, AppMode::Cli)
-        {
-            return Ok(None);
-        }
-        let base_dir = input
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let entry_path = solid_pkg::resolve_confined_path(base_dir, &manifest.app.entry)?;
-        let raw = std::fs::read(&entry_path)
-            .with_context(|| format!("failed to read entry module '{}'", entry_path.display()))?;
-        return Ok(Some((raw, manifest.app.name)));
-    }
-    Ok(None)
 }
 
 fn cmd_bundle(
@@ -3090,6 +2721,51 @@ fn cmd_inspect(path: PathBuf, json_out: bool) -> Result<()> {
         println!("Payload SHA-256: {}", cinfo.payload_sha256);
         println!("Precompiled bytes: {}", cinfo.payload_len);
         println!("Integrity OK: {}", cinfo.integrity_ok);
+        return Ok(());
+    }
+    if solid_pkg::is_platform_plugin_file(&path) {
+        let hdr = solid_pkg::read_platform_plugin_header(&path)?;
+        let m = &hdr.manifest;
+        let cap_names: Vec<&str> = m.capabilities.iter().map(|c| c.slug()).collect();
+        let sig_ok = solid_pkg::VerifiedPlatformPlugin::open_and_verify(
+            &path,
+            solid_pkg::NativeTarget::parse(&m.slug)?,
+            &m.cli_version,
+        )
+        .is_ok();
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "type": "solid-platform-plugin",
+                    "format_version": m.format_version,
+                    "cli_version": m.cli_version,
+                    "runtime_version": m.runtime_version,
+                    "runtime_hash": m.runtime_hash,
+                    "platform": m.platform,
+                    "slug": m.slug,
+                    "target_triple": m.target_triple,
+                    "wasmtime_version": m.wasmtime_version,
+                    "abi_version": m.abi_version,
+                    "capabilities": cap_names,
+                    "has_bare_metal_assembler": m.bare_metal_assembler.is_some(),
+                    "file_bytes": hdr.file_bytes,
+                    "signature_valid": sig_ok,
+                }))?
+            );
+            return Ok(());
+        }
+        println!("Type: signed platform runtime plugin (SOLPPLG2)");
+        println!("Platform: {} ({})", m.platform, m.target_triple);
+        println!("CLI version: {}", m.cli_version);
+        println!("Runtime version: {}", m.runtime_version);
+        println!("Runtime hash: {}", m.runtime_hash);
+        println!("Wasmtime version: {}", m.wasmtime_version);
+        println!("ABI version: {}", m.abi_version);
+        println!("Capabilities: {}", cap_names.join(", "));
+        println!("Bare-metal assembler embedded: {}", m.bare_metal_assembler.is_some());
+        println!("File bytes: {}", hdr.file_bytes);
+        println!("Release signature valid: {}", sig_ok);
         return Ok(());
     }
     if SolidArtifact::is_solid_envelope(&raw) {
@@ -3167,10 +2843,48 @@ fn cmd_inspect(path: PathBuf, json_out: bool) -> Result<()> {
     }
     if let Some(bundle) = load_embedded_bundle(&path)? {
         let is_portable_bundle = bundle.footer.archive_offset == 0;
-        let entry_precompiled = bundle
-            .entry_artifact()
+        let entry_art = bundle.entry_artifact().ok();
+        let entry_precompiled = entry_art
+            .as_ref()
             .map(|a| a.cwasm_bytes.is_some())
             .unwrap_or(false);
+        let bm = bundle.manifest.build_meta.as_ref();
+        let target_triple = bm
+            .and_then(|m| m.target_triple.as_deref())
+            .unwrap_or("unknown");
+        let platform = bm
+            .and_then(|m| m.platform.as_deref())
+            .unwrap_or("unknown");
+        let packaging_mode = bm
+            .and_then(|m| m.packaging_mode.as_deref())
+            .unwrap_or(if is_portable_bundle {
+                "portable-bundle"
+            } else {
+                "unknown"
+            });
+        let aot_status = bm
+            .and_then(|m| m.aot_status.as_deref())
+            .unwrap_or(if entry_precompiled {
+                "precompiled-cwasm"
+            } else {
+                "unknown"
+            });
+        let runtime_version = bm
+            .and_then(|m| m.runtime_version.as_deref())
+            .unwrap_or("unknown");
+        let runtime_hash = bm
+            .and_then(|m| m.runtime_hash.as_deref())
+            .unwrap_or("unknown");
+        let tier = bm.and_then(|m| m.tier.as_deref()).unwrap_or("unknown");
+        let capabilities: Vec<String> = bm
+            .map(|m| m.capabilities.clone())
+            .unwrap_or_default();
+        let capabilities_display = if capabilities.is_empty() {
+            "unknown".to_string()
+        } else {
+            capabilities.join(", ")
+        };
+
         if json_out {
             println!(
                 "{}",
@@ -3179,7 +2893,15 @@ fn cmd_inspect(path: PathBuf, json_out: bool) -> Result<()> {
                     "app": bundle.manifest.app.name,
                     "entry": bundle.manifest.app.entry,
                     "mode": format!("{:?}", bundle.manifest.app.mode),
+                    "target_triple": target_triple,
+                    "platform": platform,
+                    "packaging_mode": packaging_mode,
+                    "aot_status": aot_status,
                     "precompiled_cwasm": entry_precompiled,
+                    "runtime_version": runtime_version,
+                    "runtime_hash": runtime_hash,
+                    "tier": tier,
+                    "capabilities": if capabilities.is_empty() { serde_json::json!("unknown") } else { serde_json::json!(capabilities) },
                     "modules": bundle.modules.iter().map(|(n, d)| serde_json::json!({"name": n, "bytes": d.len()})).collect::<Vec<_>>(),
                     "mounts": bundle.mounts.iter().map(|m| serde_json::json!({"target": m.target, "readonly": m.readonly, "files": m.files.len()})).collect::<Vec<_>>(),
                     "signed": (bundle.footer.sig_flags & 1) != 0,
@@ -3195,7 +2917,15 @@ fn cmd_inspect(path: PathBuf, json_out: bool) -> Result<()> {
         println!("App: {}", bundle.manifest.app.name);
         println!("Entry: {}", bundle.manifest.app.entry);
         println!("Mode: {:?}", bundle.manifest.app.mode);
+        println!("Target triple: {}", target_triple);
+        println!("Platform: {}", platform);
+        println!("Packaging mode: {}", packaging_mode);
+        println!("AOT status: {}", aot_status);
         println!("Precompiled (.cwasm): {}", entry_precompiled);
+        println!("Runtime version: {}", runtime_version);
+        println!("Runtime hash: {}", runtime_hash);
+        println!("Tier: {}", tier);
+        println!("Capabilities: {}", capabilities_display);
         println!("Modules: {}", bundle.modules.len());
         for (name, data) in &bundle.modules {
             println!("  - {} ({} bytes)", name, data.len());
@@ -3215,7 +2945,98 @@ fn cmd_inspect(path: PathBuf, json_out: bool) -> Result<()> {
                 m.files.len()
             );
         }
-        println!("Signed: {}", bundle.footer.sig_flags == 1);
+        println!("Signed: {}", (bundle.footer.sig_flags & 1) != 0);
+        return Ok(());
+    }
+    if let Some(bm) = solid_pkg::read_bare_metal_footer(&raw) {
+        let m = &bm.build_meta;
+        let target_triple = m.target_triple.as_deref().unwrap_or("unknown");
+        let platform = m.platform.as_deref().unwrap_or("unknown");
+        let runtime_version = m.runtime_version.as_deref().unwrap_or("unknown");
+        let runtime_hash = m.runtime_hash.as_deref().unwrap_or("unknown");
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "type": "packaged-solid-executable",
+                    "app": bm.app,
+                    "entry": "bare-metal",
+                    "mode": "Cli",
+                    "target_triple": target_triple,
+                    "platform": platform,
+                    "packaging_mode": "bare-metal",
+                    "aot_status": "bare-metal-native",
+                    "precompiled_cwasm": false,
+                    "runtime_version": runtime_version,
+                    "runtime_hash": runtime_hash,
+                    "tier": "bare-metal",
+                    "capabilities": [],
+                    "format": bm.format,
+                    "arch": bm.arch,
+                    "text_bytes": bm.text_bytes,
+                    "functions_compiled": bm.functions_compiled,
+                    "modules": [],
+                    "mounts": [],
+                    "signed": false,
+                }))?
+            );
+            return Ok(());
+        }
+        println!("Type: packaged Solid executable (bare-metal)");
+        println!("App: {}", bm.app);
+        println!("Target triple: {}", target_triple);
+        println!("Platform: {}", platform);
+        println!("Packaging mode: bare-metal");
+        println!("AOT status: bare-metal-native");
+        println!("Precompiled (.cwasm): false");
+        println!("Runtime version: {}", runtime_version);
+        println!("Runtime hash: {}", runtime_hash);
+        println!("Tier: bare-metal");
+        println!("Capabilities: none (zero runtime)");
+        println!("Format: {} ({})", bm.format, bm.arch);
+        println!("Signed: false");
+        return Ok(());
+    }
+    // Fallback for bare-metal Mach-O executables (no trailing bytes after LC_CODE_SIGNATURE).
+    if raw.len() >= 64 && &raw[..4] == &[0xCF, 0xFA, 0xED, 0xFE] {
+        let cputype = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+        let (triple, plat) = match cputype {
+            0x0100_000C => ("aarch64-apple-darwin", "darwin/arm64"),
+            0x0100_0007 => ("x86_64-apple-darwin", "darwin/amd64"),
+            _ => ("unknown", "unknown"),
+        };
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "type": "packaged-solid-executable",
+                    "app": path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown"),
+                    "target_triple": triple,
+                    "platform": plat,
+                    "packaging_mode": "bare-metal",
+                    "aot_status": "bare-metal-native",
+                    "precompiled_cwasm": false,
+                    "runtime_version": "unknown",
+                    "runtime_hash": "unknown",
+                    "tier": "bare-metal",
+                    "capabilities": [],
+                    "modules": [],
+                    "mounts": [],
+                    "signed": false,
+                }))?
+            );
+            return Ok(());
+        }
+        println!("Type: packaged Solid executable (bare-metal Mach-O)");
+        println!("Target triple: {}", triple);
+        println!("Platform: {}", plat);
+        println!("Packaging mode: bare-metal");
+        println!("AOT status: bare-metal-native");
+        println!("Runtime version: unknown");
+        println!("Runtime hash: unknown");
+        println!("Tier: bare-metal");
+        println!("Capabilities: none (zero runtime)");
+        println!("Signed: false");
         return Ok(());
     }
     bail!(
@@ -3326,8 +3147,27 @@ async fn cmd_plugins(
     plugin_host: &plugins::PluginHost,
     name: Option<String>,
     warm: bool,
+    mut from: Option<PathBuf>,
     args: Vec<String>,
 ) -> Result<()> {
+    if name.as_deref() == Some("install") {
+        let mut install_targets = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--from" && i + 1 < args.len() {
+                from = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            } else if let Some(val) = args[i].strip_prefix("--from=") {
+                from = Some(PathBuf::from(val));
+                i += 1;
+            } else {
+                install_targets.push(args[i].clone());
+                i += 1;
+            }
+        }
+        return plugin_installer::cmd_plugins_install(from, install_targets);
+    }
+
     let native_host = solid_native_host::NativePluginHost::discover_default(
         solid_native_host::NativeAssetRegistry::new(),
     )
@@ -3661,150 +3501,9 @@ fn cmd_keygen(out: Option<PathBuf>, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Validates `SOLID_BASE_URL` before passing it to `curl`, preventing option injection
-/// (leading `-`), non-HTTP(S) schemes (`file://`, `ftp://`, `gopher://`), control characters,
-/// whitespace, and empty authorities (`SOLID-017`).
-fn validate_stub_base_url(raw: &str) -> Result<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        bail!("SOLID_BASE_URL must not be empty");
-    }
-    if trimmed.starts_with('-') {
-        bail!("SOLID_BASE_URL must not start with '-'");
-    }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace())
-    {
-        bail!("SOLID_BASE_URL must not contain control characters or whitespace");
-    }
-    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
-        r
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        r
-    } else {
-        bail!("SOLID_BASE_URL must use https:// or http:// scheme");
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        bail!("SOLID_BASE_URL has invalid host/authority");
-    }
-    Ok(trimmed.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
-
-    fn build_raw_targz(entry_name: &str, entry_type: tar::EntryType, data: &[u8]) -> Vec<u8> {
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        {
-            let mut tar_bytes = Vec::new();
-            let mut hdr = tar::Header::new_gnu();
-            hdr.set_entry_type(entry_type);
-            hdr.set_size(if entry_type.is_file() { data.len() as u64 } else { 0 });
-            hdr.set_mode(0o755);
-            // Write raw path directly into header name field so we can test `..` and `/` paths.
-            let name_bytes = entry_name.as_bytes();
-            let raw = hdr.as_gnu_mut().unwrap();
-            raw.name[..name_bytes.len()].copy_from_slice(name_bytes);
-            hdr.set_cksum();
-            tar_bytes.extend_from_slice(hdr.as_bytes());
-            if entry_type.is_file() {
-                tar_bytes.extend_from_slice(data);
-                let pad = (512 - (data.len() % 512)) % 512;
-                tar_bytes.extend(std::iter::repeat_n(0u8, pad));
-            }
-            tar_bytes.extend(std::iter::repeat_n(0u8, 1024)); // EOF blocks
-            use std::io::Write;
-            gz.write_all(&tar_bytes).unwrap();
-        }
-        gz.finish().unwrap()
-    }
-
-    #[test]
-    fn solid_017_stub_extractor_rejects_tar_slip_absolute_paths_and_symlinks() {
-        // 1. Valid archive extracts cleanly into memory.
-        let good = build_raw_targz("solid", tar::EntryType::Regular, b"\x7fELFstub");
-        let extracted = extract_stub_binary_from_targz(&good, &["solid"], 1024 * 1024).unwrap();
-        assert_eq!(extracted, b"\x7fELFstub");
-
-        // 2. Tar-Slip `../` path MUST be rejected!
-        let slip = build_raw_targz("../evil/solid", tar::EntryType::Regular, b"\x7fELF");
-        assert!(
-            extract_stub_binary_from_targz(&slip, &["solid"], 1024 * 1024).is_err(),
-            "Tar-Slip '../' entry must be rejected"
-        );
-
-        // 3. Absolute path `/etc/solid` MUST be rejected!
-        let abs = build_raw_targz("/etc/solid", tar::EntryType::Regular, b"\x7fELF");
-        assert!(
-            extract_stub_binary_from_targz(&abs, &["solid"], 1024 * 1024).is_err(),
-            "absolute tar path must be rejected"
-        );
-
-        // 4. Symlink entry MUST be rejected!
-        let sym = build_raw_targz("solid", tar::EntryType::Symlink, b"");
-        assert!(
-            extract_stub_binary_from_targz(&sym, &["solid"], 1024 * 1024).is_err(),
-            "symlink entry in stub tar must be rejected"
-        );
-
-        // 5. Hardlink entry MUST be rejected!
-        let hard = build_raw_targz("solid", tar::EntryType::Link, b"");
-        assert!(
-            extract_stub_binary_from_targz(&hard, &["solid"], 1024 * 1024).is_err(),
-            "hardlink entry in stub tar must be rejected"
-        );
-    }
-
-    #[test]
-    fn solid_017_stub_verifier_fails_closed_and_enforces_sha256_and_ed25519_strict() {
-        let payload = b"fake-stub-targz-bytes";
-        let good_sha = hex::encode(Sha256::digest(payload));
-        let bad_sha = "0".repeat(64);
-
-        // 1. No digest, no verifying key, allow_unverified=false -> MUST fail closed!
-        assert!(verify_stub_archive_bytes(payload, None, None, None, false).is_err());
-
-        // 2. Wrong SHA-256 -> MUST fail!
-        assert!(verify_stub_archive_bytes(payload, Some(&bad_sha), None, None, false).is_err());
-
-        // 3. Correct SHA-256 -> succeeds!
-        verify_stub_archive_bytes(payload, Some(&good_sha), None, None, false).unwrap();
-
-        // 4. Ed25519 strict signature check: valid passes, tampered fails!
-        let sk = SigningKey::from_bytes(&[33u8; 32]);
-        let vk = sk.verifying_key();
-        let sig = sk.sign(payload);
-        verify_stub_archive_bytes(payload, None, Some(&vk), Some(&sig.to_bytes()), false).unwrap();
-        assert!(
-            verify_stub_archive_bytes(b"tampered", None, Some(&vk), Some(&sig.to_bytes()), false)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn solid_017_stub_base_url_validation_blocks_injection_and_non_http_schemes() {
-        assert_eq!(
-            validate_stub_base_url("https://solid.grexie.com/").unwrap(),
-            "https://solid.grexie.com"
-        );
-        assert_eq!(
-            validate_stub_base_url("http://127.0.0.1:8080/mirror/").unwrap(),
-            "http://127.0.0.1:8080/mirror"
-        );
-        // Option injection, file://, ftp://, control chars, whitespace, empty host, userinfo
-        assert!(validate_stub_base_url("-K /etc/passwd").is_err());
-        assert!(validate_stub_base_url("--config=evil").is_err());
-        assert!(validate_stub_base_url("file:///etc/passwd").is_err());
-        assert!(validate_stub_base_url("ftp://evil.example").is_err());
-        assert!(validate_stub_base_url("https://evil.example\n-o /tmp/pwn").is_err());
-        assert!(validate_stub_base_url("https://evil.example -o /tmp/pwn").is_err());
-        assert!(validate_stub_base_url("https://").is_err());
-        assert!(validate_stub_base_url("https://user@evil.example").is_err());
-    }
 
     #[tokio::test]
     async fn solid_015_cli_sandbox_uses_sandboxed_ceiling_and_empty_env() {

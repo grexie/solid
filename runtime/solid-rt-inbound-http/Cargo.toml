@@ -1,0 +1,18 @@
+[package]
+name = "solid-rt-inbound-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Inbound wasi:http/incoming-handler HTTP server and Lambda-model WebSocket piece for Solid packaged executables"
+
+[dependencies]
+solid-rt-core.workspace = true
+solid-rt-net.workspace = true
+wasmtime.workspace = true
+wasmtime-wasi-http.workspace = true
+tokio = { workspace = true, features = ["net", "signal", "macros"] }
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+anyhow.workspace = true

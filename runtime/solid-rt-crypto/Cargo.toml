@@ -1,0 +1,17 @@
+[package]
+name = "solid-rt-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "solid:crypto WIT primitives piece for Solid packaged executables"
+
+[dependencies]
+solid-rt-core.workspace = true
+wasmtime.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+k256.workspace = true
+zeroize.workspace = true
+anyhow.workspace = true

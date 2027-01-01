@@ -1,0 +1,194 @@
+name: Offline Native Packaging Matrix & Size CI
+
+on:
+  pull_request:
+  push:
+    branches: [master, main]
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pkg-matrix-ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-ephemeral-plugins:
+    name: Build 6 Signed Composable Platform Plugins (Linux & Windows targets)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install lld, llvm & Zig
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends lld llvm strace file
+          curl -fsSL "https://ziglang.org/download/0.14.0/zig-linux-x86_64-0.14.0.tar.xz" -o /tmp/zig.tar.xz
+          sudo tar -xJf /tmp/zig.tar.xz -C /usr/local
+          sudo ln -sf /usr/local/zig-linux-x86_64-0.14.0/zig /usr/local/bin/zig
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          targets: wasm32-wasip2,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build CLI, language plugins & signed composable runtime plugins
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, tempfile
+          seed = os.urandom(32)
+          open("/tmp/ci-key", "w").write(seed.hex() + "\n")
+          os.chmod("/tmp/ci-key", 0o600)
+          der = bytes.fromhex("302e020100300506032b657004220420") + seed
+          with tempfile.NamedTemporaryFile(delete=False) as f:
+              f.write(der); p = f.name
+          pub = subprocess.check_output(["openssl", "pkey", "-inform", "DER", "-in", p, "-pubout", "-outform", "DER"])[-32:].hex()
+          open("/tmp/ci-pub", "w").write(pub + "\n")
+          PY
+          PUB="$(cat /tmp/ci-pub)"
+          SOLID_BUILD_RELEASE_PUBKEY_HEX="$PUB" cargo build --release -p solid-cli --bin solid
+          SOLID_BUILD_RELEASE_PUBKEY_HEX="$PUB" cargo build --release -p solid-pkg --bin solid-pkg-pack
+          mkdir -p dist-ci-plugins
+          for lang in typescript rust python go; do
+            cargo build --manifest-path crates/solid-lang-plugin/Cargo.toml --target wasm32-wasip2 --release --no-default-features --features "lang-${lang}"
+            ./target/release/solid build crates/solid-lang-plugin/target/wasm32-wasip2/release/solid-lang-plugin.wasm --name "solid-lang-${lang}" --plugin-kind "language-host" --plugin-lang "${lang}" -o "dist-ci-plugins/${lang}.solid-plugin"
+          done
+          cargo build --manifest-path crates/solid-pages-plugin/Cargo.toml --target wasm32-wasip2 --release
+          ./target/release/solid build crates/solid-pages-plugin/target/wasm32-wasip2/release/solid-pages-plugin.wasm --name "solid-pages" --plugin-kind "pages-host" --plugin-lang "pages" -o "dist-ci-plugins/pages.solid-plugin"
+          python3 scripts/build-pkg-plugins.py \
+            --out-dir dist-ci-plugins \
+            --targets linux-amd64,linux-arm64,windows-amd64,windows-arm64 \
+            --signing-key /tmp/ci-key \
+            --skip-pack-build
+
+      - name: Run network-disabled offline packaging matrix, strace zero-net & size checks (Linux amd64)
+        run: |
+          mkdir -p win-exec-export
+          # Run packaging inside an isolated network namespace (`sudo -E unshare -rn`) with zero network access
+          sudo -E unshare -rn bash -euo pipefail -c '
+            ip link set lo up || true
+            python3 scripts/test-pkg-matrix.py \
+              --solid "$PWD/target/release/solid" \
+              --lld /usr/bin/lld \
+              --plugin-dir "$PWD/dist-ci-plugins" \
+              --host-label linux/amd64 \
+              --targets linux/amd64,linux/arm64,windows/amd64,windows/arm64 \
+              --skip-docker-exec \
+              --export-windows-dir "$PWD/win-exec-export" \
+              --report-out "$PWD/matrix-linux-amd64.json"
+          '
+          sudo chmod -R a+rX win-exec-export matrix-linux-amd64.json
+
+      - name: Upload Linux amd64 matrix report & Windows execution artefacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: matrix-linux-amd64
+          path: |
+            matrix-linux-amd64.json
+            win-exec-export/
+
+  windows-native-exec:
+    name: Execute Cross-Packaged Windows amd64 Binaries Natively
+    needs: build-ephemeral-plugins
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: matrix-linux-amd64
+          path: downloaded
+
+      - name: Run cross-packaged Windows amd64 CLI and HTTP executables natively
+        shell: pwsh
+        run: |
+          if (Test-Path downloaded/win-exec-export/typescript-cli-windows-amd64.exe) {
+            $out = & downloaded/win-exec-export/typescript-cli-windows-amd64.exe
+            if ($out -notmatch "cli-ts-ok") { throw "Unexpected CLI output: $out" }
+            Write-Host "Windows native bare-metal CLI PASS: $out"
+          }
+          if (Test-Path downloaded/win-exec-export/cap-rt-cli-windows-amd64.exe) {
+            $out2 = & downloaded/win-exec-export/cap-rt-cli-windows-amd64.exe
+            if ($out2 -notmatch "cli-ts-ok") { throw "Unexpected rt-cli output: $out2" }
+            Write-Host "Windows native runtime-backed CLI PASS: $out2"
+          }
+          if (Test-Path downloaded/win-exec-export/typescript-http-windows-amd64.exe) {
+            $env:SOLID_HTTP_BIND = "127.0.0.1:18998"
+            $p = Start-Process -FilePath downloaded/win-exec-export/typescript-http-windows-amd64.exe -NoNewWindow -PassThru -RedirectStandardError win-http.err
+            try {
+              Start-Sleep -Seconds 2
+              $resp = Invoke-WebRequest -Uri "http://127.0.0.1:18998/" -UseBasicParsing
+              if ($resp.StatusCode -ne 200 -or $resp.Content -notmatch "http-ts-ok") {
+                throw "Unexpected HTTP response: $($resp.StatusCode) $($resp.Content)"
+              }
+              Write-Host "Windows native HTTP PASS: $($resp.Content)"
+            } finally {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            }
+            $err = Get-Content win-http.err -Raw
+            if ($err -notmatch "\(precompiled \.cwasm\)") { throw "Missing (precompiled .cwasm) log: $err" }
+          }
+
+  macos-arm64-full-matrix:
+    name: Full 6-Target Offline Packaging Matrix (macOS arm64)
+    if: github.event_name != 'pull_request'
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install lld & Zig on macOS arm64
+        run: |
+          brew install lld llvm zig
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          targets: wasm32-wasip2,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-apple-darwin,aarch64-apple-darwin,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build CLI, language plugins & all 6 signed composable runtime plugins and run 96-combo offline matrix
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, tempfile
+          seed = os.urandom(32)
+          open("/tmp/ci-key", "w").write(seed.hex() + "\n")
+          os.chmod("/tmp/ci-key", 0o600)
+          der = bytes.fromhex("302e020100300506032b657004220420") + seed
+          with tempfile.NamedTemporaryFile(delete=False) as f:
+              f.write(der); p = f.name
+          pub = subprocess.check_output(["openssl", "pkey", "-inform", "DER", "-in", p, "-pubout", "-outform", "DER"])[-32:].hex()
+          open("/tmp/ci-pub", "w").write(pub + "\n")
+          PY
+          PUB="$(cat /tmp/ci-pub)"
+          SOLID_BUILD_RELEASE_PUBKEY_HEX="$PUB" cargo build --release -p solid-cli --bin solid
+          SOLID_BUILD_RELEASE_PUBKEY_HEX="$PUB" cargo build --release -p solid-pkg --bin solid-pkg-pack
+          mkdir -p dist-ci-plugins
+          for lang in typescript rust python go; do
+            cargo build --manifest-path crates/solid-lang-plugin/Cargo.toml --target wasm32-wasip2 --release --no-default-features --features "lang-${lang}"
+            ./target/release/solid build crates/solid-lang-plugin/target/wasm32-wasip2/release/solid-lang-plugin.wasm --name "solid-lang-${lang}" --plugin-kind "language-host" --plugin-lang "${lang}" -o "dist-ci-plugins/${lang}.solid-plugin"
+          done
+          cargo build --manifest-path crates/solid-pages-plugin/Cargo.toml --target wasm32-wasip2 --release
+          ./target/release/solid build crates/solid-pages-plugin/target/wasm32-wasip2/release/solid-pages-plugin.wasm --name "solid-pages" --plugin-kind "pages-host" --plugin-lang "pages" -o "dist-ci-plugins/pages.solid-plugin"
+          python3 scripts/build-pkg-plugins.py \
+            --out-dir dist-ci-plugins \
+            --targets all \
+            --signing-key /tmp/ci-key \
+            --skip-pack-build
+          export PATH="$(brew --prefix llvm)/bin:$PATH"
+          python3 scripts/test-pkg-matrix.py \
+            --solid "$PWD/target/release/solid" \
+            --lld "$(brew --prefix lld)/bin/lld" \
+            --plugin-dir "$PWD/dist-ci-plugins" \
+            --host-label darwin/arm64 \
+            --skip-docker-exec \
+            --report-out "$PWD/matrix-macos-arm64.json"
+
+      - name: Upload macOS arm64 full matrix & size report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: matrix-macos-arm64
+          path: matrix-macos-arm64.json

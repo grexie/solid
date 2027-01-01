@@ -1,0 +1,21 @@
+[package]
+name = "solid-rt-outbound-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Outbound wasi:http/outgoing-handler and solid:net/websocket client piece for Solid packaged executables"
+
+[dependencies]
+solid-rt-core.workspace = true
+solid-rt-net.workspace = true
+wasmtime.workspace = true
+wasmtime-wasi-http.workspace = true
+tokio = { workspace = true, features = ["net"] }
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+getrandom.workspace = true
+anyhow.workspace = true

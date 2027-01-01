@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "solid-pkg-pack"
+path = "src/bin/solid_pkg_pack.rs"
+
 [dependencies]
 solid-core.workspace = true
 tokio.workspace = true
@@ -13,6 +17,11 @@ wat.workspace = true
 wasmparser.workspace = true
 wasm-encoder.workspace = true
 wit-component.workspace = true
+cranelift-codegen.workspace = true
+cranelift-frontend.workspace = true
+cranelift-module.workspace = true
+cranelift-object.workspace = true
+target-lexicon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
@@ -21,6 +30,8 @@ sha2.workspace = true
 ed25519-dalek.workspace = true
 ml-dsa.workspace = true
 zeroize.workspace = true
+subtle.workspace = true
+flate2.workspace = true
 getrandom = "0.2"
 hex.workspace = true
 base64.workspace = true

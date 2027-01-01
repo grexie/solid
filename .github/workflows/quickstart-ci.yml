@@ -36,36 +36,80 @@ jobs:
           - arch: linux-amd64
             runner: ubuntu-24.04
             platform: linux/amd64
+            rust_musl_target: x86_64-unknown-linux-musl
           - arch: linux-arm64
             runner: ubuntu-24.04-arm
             platform: linux/arm64
+            rust_musl_target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Rust toolchain & wasm32-wasip2 target
+      - name: Install offline lld linker & Zig C/musl toolchain for composable platform plugin build
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends lld llvm binutils
+          ZIG_ARCH="$(uname -m)"
+          curl -fsSL "https://ziglang.org/download/0.14.0/zig-linux-${ZIG_ARCH}-0.14.0.tar.xz" -o /tmp/zig.tar.xz
+          sudo tar -xJf /tmp/zig.tar.xz -C /usr/local
+          sudo ln -sf "/usr/local/zig-linux-${ZIG_ARCH}-0.14.0/zig" /usr/local/bin/zig
+
+      - name: Install Rust toolchain & targets
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-          targets: wasm32-wasip2
+          targets: wasm32-wasip2,${{ matrix.rust_musl_target }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Build solid CLI and all 23 compiler/site plugins
+      - name: Generate ephemeral CI Ed25519 keypair, build solid CLI, 23 lang plugins & host composable pkg plugin
         run: |
+          python3 - <<'PY'
+          import os, subprocess
+          # Generate a throwaway 32-byte Ed25519 seed for this CI job only (never committed)
+          seed = os.urandom(32)
+          open("/tmp/ci-release-signing.key", "w").write(seed.hex() + "\n")
+          os.chmod("/tmp/ci-release-signing.key", 0o600)
+          PY
           cargo build --release -p solid-cli --bin solid
+          PUB_HEX="$(./target/release/solid keygen --from-seed-file /tmp/ci-release-signing.key 2>/dev/null || python3 - <<'PY'
+          import subprocess, tempfile
+          seed = bytes.fromhex(open("/tmp/ci-release-signing.key").read().strip())
+          # Derive Ed25519 pubkey via openssl PKCS8 DER wrapper for RFC 8410 Ed25519
+          der = bytes.fromhex("302e020100300506032b657004220420") + seed
+          with tempfile.NamedTemporaryFile(delete=False) as f:
+              f.write(der); p = f.name
+          out = subprocess.check_output(["openssl", "pkey", "-inform", "DER", "-in", p, "-pubout", "-outform", "DER"])
+          print(out[-32:].hex())
+          PY
+          )"
+          echo "CI_PUB_HEX=${PUB_HEX}" >> "$GITHUB_ENV"
+          SOLID_BUILD_RELEASE_PUBKEY_HEX="${PUB_HEX}" cargo build --release -p solid-cli --bin solid
+          SOLID_BUILD_RELEASE_PUBKEY_HEX="${PUB_HEX}" cargo build --release -p solid-pkg --bin solid-pkg-pack
           SOLID_BIN="$PWD/target/release/solid" bash scripts/build-lang-plugins.sh target/release
+          mkdir -p /tmp/ci-pkg-plugins
+          python3 scripts/build-pkg-plugins.py \
+            --out-dir /tmp/ci-pkg-plugins \
+            --targets "${{ matrix.arch }}" \
+            --signing-key /tmp/ci-release-signing.key \
+            --skip-pack-build
+          cp /tmp/ci-pkg-plugins/pkg-*.solid-plugin target/release/
 
       - name: Build official local Solid Docker images (${{ matrix.platform }})
         run: |
           docker build -f docker/runtime.Dockerfile -t ghcr.io/grexie/solid-runtime:0.9 .
-          docker build -f docker/builder.Dockerfile -t ghcr.io/grexie/solid-builder:0.9 .
+          docker buildx build --load \
+            -f docker/builder.Dockerfile \
+            --build-arg "SOLID_BUILD_RELEASE_PUBKEY_HEX=${CI_PUB_HEX}" \
+            --build-context pkg-plugins=/tmp/ci-pkg-plugins \
+            -t ghcr.io/grexie/solid-builder:0.9 .
 
-      - name: Run 23-language build, local HTTP, signed AOT, Docker & Compose verification
+      - name: Run 23-language build, local HTTP, signed offline AOT, Docker & Compose verification
         env:
           SOLID_BIN: ${{ github.workspace }}/target/release/solid
           SOLID_HOME: ${{ github.workspace }}/target/release
+          SOLID_LLD: /usr/bin/lld
         run: |
           python3 scripts/test-quickstart-e2e.py \
             --arch "${{ matrix.arch }}" \
@@ -81,37 +125,21 @@ jobs:
           path: quickstart-results-${{ matrix.arch }}.json
 
   hosted-staging-e2e:
-    name: Solid Hosted Deployment Smoke (main & nightly)
+    name: Solid Hosted Live Distribution & Cache Smoke (nightly & manual)
     needs: registry-and-drift
-    if: github.event_name != 'pull_request' && github.repository == 'grexie/solid'
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.repository == 'grexie/solid'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust & wasm32-wasip2
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: stable
-          targets: wasm32-wasip2
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Build CLI & plugins
+      - name: Verify live distribution cache headers, immutable downloads & Erlang redirect
         run: |
-          cargo build --release -p solid-cli --bin solid
-          SOLID_BIN="$PWD/target/release/solid" bash scripts/build-lang-plugins.sh target/release
-      - name: Deploy quickstart apps to test org and clean up
-        if: env.SOLID_HOSTED_CI_TOKEN != ''
-        env:
-          SOLID_HOSTED_CI_TOKEN: ${{ secrets.SOLID_HOSTED_CI_TOKEN }}
-          SOLID_BIN: ${{ github.workspace }}/target/release/solid
-          SOLID_HOME: ${{ github.workspace }}/target/release
-        run: |
-          python3 scripts/test-quickstart-e2e.py \
-            --arch linux-amd64 \
-            --hosted \
-            --json-out quickstart-hosted-results.json
-      - name: Upload hosted E2E results
+          python3 scripts/test-distribution-cache.py \
+            --base-url https://solid.grexie.com \
+            --json-out distribution-cache-report.json
+      - name: Upload distribution & cache verification report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: quickstart-hosted-results
-          path: quickstart-hosted-results.json
+          name: distribution-cache-report
+          path: distribution-cache-report.json
           if-no-files-found: ignore

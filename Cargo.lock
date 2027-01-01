@@ -596,6 +596,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "90c8e10ae21b731f3c4a6e4c01de4a6b7254136c505bb4d1bac6c7814506d327"
 
 [[package]]
+name = "cranelift-module"
+version = "0.137.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0920a16d8db430bc6163be06ff3f38e48cd7ae1903b915cb5e5589f0cf78cf1a"
+dependencies = [
+ "anyhow",
+ "cranelift-codegen",
+ "cranelift-control",
+ "hashbrown 0.17.2",
+]
+
+[[package]]
 name = "cranelift-native"
 version = "0.137.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -604,6 +616,22 @@ dependencies = [
  "cranelift-codegen",
  "libc",
  "mach2",
+ "target-lexicon",
+]
+
+[[package]]
+name = "cranelift-object"
+version = "0.137.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "045ad8ccc5ae94d7285d0528d8e1c41d621bba56fabf2a5e7d6f2e772a5d11c6"
+dependencies = [
+ "anyhow",
+ "cranelift-codegen",
+ "cranelift-control",
+ "cranelift-module",
+ "gimli",
+ "log",
+ "object",
  "target-lexicon",
 ]
 
@@ -3161,7 +3189,7 @@ dependencies = [
 
 [[package]]
 name = "solid-cli"
-version = "0.9.0"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3204,7 +3232,7 @@ dependencies = [
 
 [[package]]
 name = "solid-compiler"
-version = "0.9.0"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3232,7 +3260,7 @@ dependencies = [
 
 [[package]]
 name = "solid-core"
-version = "0.9.0"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3262,7 +3290,7 @@ dependencies = [
 
 [[package]]
 name = "solid-crypto"
-version = "0.9.0"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3279,7 +3307,7 @@ dependencies = [
 
 [[package]]
 name = "solid-db"
-version = "0.9.0"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3296,7 +3324,7 @@ dependencies = [
 
 [[package]]
 name = "solid-gpu"
-version = "0.9.0"
+version = "0.9.2"
 dependencies = [
  "objc2",
  "objc2-foundation",
@@ -3310,7 +3338,7 @@ dependencies = [
 
 [[package]]
 name = "solid-integration-tests"
-version = "0.9.0"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3338,7 +3366,7 @@ dependencies = [
 
 [[package]]
 name = "solid-native-abi"
-version = "0.9.0"
+version = "0.9.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3346,7 +3374,7 @@ dependencies = [
 
 [[package]]
 name = "solid-native-asm"
-version = "0.9.0"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "cranelift-codegen",
@@ -3362,7 +3390,7 @@ dependencies = [
 
 [[package]]
 name = "solid-native-host"
-version = "0.9.0"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
@@ -3382,7 +3410,7 @@ dependencies = [
 
 [[package]]
 name = "solid-onnx"
-version = "0.9.0"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3401,12 +3429,17 @@ dependencies = [
 
 [[package]]
 name = "solid-pkg"
-version = "0.9.0"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "base64",
  "bytes",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-module",
+ "cranelift-object",
  "ed25519-dalek",
+ "flate2",
  "getrandom 0.2.17",
  "hex",
  "ml-dsa",
@@ -3415,6 +3448,8 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "solid-core",
+ "subtle",
+ "target-lexicon",
  "thiserror 2.0.21",
  "tokio",
  "toml 0.8.23",
@@ -3429,7 +3464,7 @@ dependencies = [
 
 [[package]]
 name = "solid-ui"
-version = "0.9.0"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "serde",

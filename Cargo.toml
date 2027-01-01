@@ -16,6 +16,7 @@ members = [
     "tests/integration",
 ]
 exclude = [
+    "runtime",
     "tests/test-guest",
     "examples/cli",
     "examples/agent",
@@ -30,7 +31,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.9.2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/grexie/solid"
@@ -69,6 +70,14 @@ wasm-encoder = "0.225"
 wit-component = "0.225"
 wit-parser = "0.225"
 
+# Native object synthesis for composable platform runtime linking (pure Rust, zero C compiler)
+cranelift-codegen = { version = "0.137.5", features = ["all-arch"] }
+cranelift-frontend = "0.137.5"
+cranelift-module = "0.137.5"
+cranelift-object = "0.137.5"
+target-lexicon = "0.13.6"
+subtle = "2.6"
+
 # TypeScript parsing
 oxc_allocator = "0.164"
 oxc_ast = "0.164"
@@ -102,7 +111,6 @@ solid-core = { path = "crates/solid-core" }
 solid-pkg = { path = "crates/solid-pkg" }
 solid-native-abi = { path = "crates/solid-native-abi" }
 solid-native-host = { path = "crates/solid-native-host" }
-solid-native-asm = { path = "crates/solid-native-asm" }
 solid-compiler = { path = "crates/solid-compiler" }
 solid-crypto = { path = "crates/solid-crypto" }
 solid-db = { path = "crates/solid-db", default-features = false }
