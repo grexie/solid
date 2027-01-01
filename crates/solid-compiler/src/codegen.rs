@@ -36,6 +36,18 @@ struct CodegenCtx<'a> {
     wasi_exit: Option<u32>,
     wasi_get_args: Option<u32>,
     wasi_get_env: Option<u32>,
+    // WASI HTTP Preview 2 imports (when program exports an HTTP handler)
+    http_handler: Option<HttpHandlerSpec>,
+    wasi_http_fields_new: Option<u32>,
+    wasi_http_fields_append: Option<u32>,
+    wasi_http_outgoing_resp_new: Option<u32>,
+    wasi_http_outgoing_resp_body: Option<u32>,
+    wasi_http_response_outparam_set: Option<u32>,
+    wasi_http_outgoing_body_write: Option<u32>,
+    wasi_http_outgoing_body_finish: Option<u32>,
+    wasi_http_drop_incoming_req: Option<u32>,
+    wasi_http_req_path: Option<u32>,
+    wasi_http_req_method: Option<u32>,
 
     // Builtin helper function indices
     fn_alloc: u32,
@@ -72,13 +84,27 @@ struct CodegenCtx<'a> {
     user_fn_base: u32,
     // Entrypoint wasi:cli/run#run function index
     fn_entry_run: u32,
+    // HTTP entrypoint functions (when http_handler is Some)
+    fn_http_init: Option<u32>,
+    fn_http_handle: Option<u32>,
     // Indirect function table: Ir FuncId -> table slot index
     closure_table_slots: HashMap<FuncId, u32>,
     closure_table_funcs: Vec<u32>,
 
-    // Globals: 0 is $__heap_ptr, 1.. are program globals
+    // Globals: 0 is $__heap_ptr, 1.. are program globals, followed by optional HTTP globals
     heap_ptr_global: u32,
     user_global_base: u32,
+    http_init_done_global: Option<u32>,
+    http_capture_active_global: Option<u32>,
+    http_capture_str_global: Option<u32>,
+
+    // Pre-interned HTTP strings
+    str_hdr_ct: u32,
+    str_ct_text: u32,
+    str_ct_json: u32,
+    str_ct_html: u32,
+    str_slash: u32,
+    str_http_methods: [u32; 9],
 
     // Pre-interned common strings
     str_empty: u32,
@@ -131,6 +157,17 @@ impl<'a> CodegenCtx<'a> {
             wasi_exit: None,
             wasi_get_args: None,
             wasi_get_env: None,
+            http_handler: program.find_http_handler(),
+            wasi_http_fields_new: None,
+            wasi_http_fields_append: None,
+            wasi_http_outgoing_resp_new: None,
+            wasi_http_outgoing_resp_body: None,
+            wasi_http_response_outparam_set: None,
+            wasi_http_outgoing_body_write: None,
+            wasi_http_outgoing_body_finish: None,
+            wasi_http_drop_incoming_req: None,
+            wasi_http_req_path: None,
+            wasi_http_req_method: None,
             fn_alloc: 0,
             fn_cabi_realloc: 0,
             fn_str_concat: 0,
@@ -162,10 +199,21 @@ impl<'a> CodegenCtx<'a> {
             fn_write_stream: None,
             user_fn_base: 0,
             fn_entry_run: 0,
+            fn_http_init: None,
+            fn_http_handle: None,
             closure_table_slots: HashMap::new(),
             closure_table_funcs: Vec::new(),
             heap_ptr_global: 0,
             user_global_base: 1,
+            http_init_done_global: None,
+            http_capture_active_global: None,
+            http_capture_str_global: None,
+            str_hdr_ct: 0,
+            str_ct_text: 0,
+            str_ct_json: 0,
+            str_ct_html: 0,
+            str_slash: 0,
+            str_http_methods: [0; 9],
             str_empty: 0,
             str_space: 0,
             str_newline: 0,
@@ -203,6 +251,19 @@ impl<'a> CodegenCtx<'a> {
         ctx.str_comma = ctx.intern_string(",");
         ctx.str_colon = ctx.intern_string(":");
         ctx.str_quote = ctx.intern_string("\"");
+        if ctx.http_handler.is_some() {
+            ctx.str_hdr_ct = ctx.intern_string("content-type");
+            ctx.str_ct_text = ctx.intern_string("text/plain; charset=utf-8");
+            ctx.str_ct_json = ctx.intern_string("application/json; charset=utf-8");
+            ctx.str_ct_html = ctx.intern_string("text/html; charset=utf-8");
+            ctx.str_slash = ctx.intern_string("/");
+            let method_names = [
+                "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH",
+            ];
+            for (i, m) in method_names.iter().enumerate() {
+                ctx.str_http_methods[i] = ctx.intern_string(m);
+            }
+        }
         ctx
     }
 
@@ -254,7 +315,8 @@ impl<'a> CodegenCtx<'a> {
     fn compile(&mut self) -> CompilerResult<Vec<u8>> {
         // 1. Register WASI Preview 2 imports strictly based on `program.wasi_usage`.
         let wasi = &self.program.wasi_usage;
-        if wasi.stdout || wasi.stderr {
+        let http_spec = self.http_handler;
+        if wasi.stdout || wasi.stderr || http_spec.is_some() {
             self.wasi_write_flush = Some(self.add_import(
                 "wasi:io/streams@0.2.0",
                 "[method]output-stream.blocking-write-and-flush",
@@ -267,6 +329,89 @@ impl<'a> CodegenCtx<'a> {
                 vec![ValType::I32],
                 vec![],
             ));
+        }
+        if let Some(http) = http_spec {
+            self.wasi_http_fields_new = Some(self.add_import(
+                "wasi:http/types@0.2.0",
+                "[constructor]fields",
+                vec![],
+                vec![ValType::I32],
+            ));
+            self.wasi_http_fields_append = Some(self.add_import(
+                "wasi:http/types@0.2.0",
+                "[method]fields.append",
+                vec![
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                ],
+                vec![],
+            ));
+            self.wasi_http_outgoing_resp_new = Some(self.add_import(
+                "wasi:http/types@0.2.0",
+                "[constructor]outgoing-response",
+                vec![ValType::I32],
+                vec![ValType::I32],
+            ));
+            self.wasi_http_outgoing_resp_body = Some(self.add_import(
+                "wasi:http/types@0.2.0",
+                "[method]outgoing-response.body",
+                vec![ValType::I32, ValType::I32],
+                vec![],
+            ));
+            self.wasi_http_response_outparam_set = Some(self.add_import(
+                "wasi:http/types@0.2.0",
+                "[static]response-outparam.set",
+                vec![
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I64,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I32,
+                ],
+                vec![],
+            ));
+            self.wasi_http_outgoing_body_write = Some(self.add_import(
+                "wasi:http/types@0.2.0",
+                "[method]outgoing-body.write",
+                vec![ValType::I32, ValType::I32],
+                vec![],
+            ));
+            self.wasi_http_outgoing_body_finish = Some(self.add_import(
+                "wasi:http/types@0.2.0",
+                "[static]outgoing-body.finish",
+                vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+                vec![],
+            ));
+            self.wasi_http_drop_incoming_req = Some(self.add_import(
+                "wasi:http/types@0.2.0",
+                "[resource-drop]incoming-request",
+                vec![ValType::I32],
+                vec![],
+            ));
+            if http.param_count >= 1 {
+                self.wasi_http_req_path = Some(self.add_import(
+                    "wasi:http/types@0.2.0",
+                    "[method]incoming-request.path-with-query",
+                    vec![ValType::I32, ValType::I32],
+                    vec![],
+                ));
+            }
+            if http.param_count >= 2 {
+                self.wasi_http_req_method = Some(self.add_import(
+                    "wasi:http/types@0.2.0",
+                    "[method]incoming-request.method",
+                    vec![ValType::I32, ValType::I32],
+                    vec![],
+                ));
+            }
         }
         if wasi.stdout {
             self.wasi_get_stdout = Some(self.add_import(
@@ -345,8 +490,16 @@ impl<'a> CodegenCtx<'a> {
         self.fn_arr_slice = alloc_fn();
         self.fn_arr_concat = alloc_fn();
         self.fn_arr_reverse = alloc_fn();
-        if wasi.stdout || wasi.stderr {
+        if wasi.stdout || wasi.stderr || http_spec.is_some() {
             self.fn_write_stream = Some(alloc_fn());
+        }
+
+        // Assign internal HTTP globals after user globals so user global indices never shift.
+        if http_spec.is_some() {
+            let base = self.user_global_base + self.program.globals.len() as u32;
+            self.http_init_done_global = Some(base);
+            self.http_capture_active_global = Some(base + 1);
+            self.http_capture_str_global = Some(base + 2);
         }
 
         // 3. Assign indices to user functions and closure table slots.
@@ -360,8 +513,15 @@ impl<'a> CodegenCtx<'a> {
                 self.closure_table_funcs.push(wasm_idx);
             }
         }
-        self.fn_entry_run = next_fn;
-        next_fn += 1;
+        if http_spec.is_some() {
+            self.fn_http_init = Some(next_fn);
+            next_fn += 1;
+            self.fn_http_handle = Some(next_fn);
+            next_fn += 1;
+        } else {
+            self.fn_entry_run = next_fn;
+            next_fn += 1;
+        }
         let _ = next_fn;
 
         // 4. Register function signatures and compile all bodies!
@@ -381,11 +541,23 @@ impl<'a> CodegenCtx<'a> {
             bodies.push(body);
         }
 
-        // Entrypoint: `wasi:cli/run@0.2.0#run` () -> i32
-        let entry_tidx = self.intern_type(vec![], vec![ValType::I32]);
-        func_type_indices.push(entry_tidx);
-        let entry_body = self.compile_entry_run()?;
-        bodies.push(entry_body);
+        if let Some(http) = http_spec {
+            let init_tidx = self.intern_type(vec![], vec![]);
+            func_type_indices.push(init_tidx);
+            let init_body = self.compile_http_init()?;
+            bodies.push(init_body);
+
+            let handle_tidx = self.intern_type(vec![ValType::I32, ValType::I32], vec![]);
+            func_type_indices.push(handle_tidx);
+            let handle_body = self.compile_http_handle(http);
+            bodies.push(handle_body);
+        } else {
+            // Entrypoint: `wasi:cli/run@0.2.0#run` () -> i32
+            let entry_tidx = self.intern_type(vec![], vec![ValType::I32]);
+            func_type_indices.push(entry_tidx);
+            let entry_body = self.compile_entry_run()?;
+            bodies.push(entry_body);
+        }
 
         // 5. Assemble Wasm module sections in exact spec order!
         let mut module = Module::new();
@@ -465,28 +637,44 @@ impl<'a> CodegenCtx<'a> {
                 &init,
             );
         }
+        if http_spec.is_some() {
+            for _ in 0..3 {
+                glob_sec.global(
+                    GlobalType {
+                        val_type: ValType::I32,
+                        mutable: true,
+                        shared: false,
+                    },
+                    &ConstExpr::i32_const(0),
+                );
+            }
+        }
         module.section(&glob_sec);
 
         // Export section
         let mut exp_sec = ExportSection::new();
         exp_sec.export("memory", ExportKind::Memory, 0);
         exp_sec.export("cabi_realloc", ExportKind::Func, self.fn_cabi_realloc);
-        exp_sec.export("wasi:cli/run@0.2.0#run", ExportKind::Func, self.fn_entry_run);
+        if let Some(fn_http) = self.fn_http_handle {
+            exp_sec.export("wasi:http/incoming-handler@0.2.0#handle", ExportKind::Func, fn_http);
+        } else {
+            exp_sec.export("wasi:cli/run@0.2.0#run", ExportKind::Func, self.fn_entry_run);
 
-        let mut exported_names = HashSet::new();
-        for exp in &self.program.exports {
-            if !is_wit_exportable_sig(&exp.sig) {
-                continue;
-            }
-            let Some(wit_name) = to_wit_kebab(&exp.name) else {
-                continue;
-            };
-            if exported_names.insert(wit_name.clone()) {
-                exp_sec.export(
-                    &wit_name,
-                    ExportKind::Func,
-                    self.user_fn_base + exp.func_id as u32,
-                );
+            let mut exported_names = HashSet::new();
+            for exp in &self.program.exports {
+                if !is_wit_exportable_sig(&exp.sig) {
+                    continue;
+                }
+                let Some(wit_name) = to_wit_kebab(&exp.name) else {
+                    continue;
+                };
+                if exported_names.insert(wit_name.clone()) {
+                    exp_sec.export(
+                        &wit_name,
+                        ExportKind::Func,
+                        self.user_fn_base + exp.func_id as u32,
+                    );
+                }
             }
         }
         module.section(&exp_sec);
@@ -3372,6 +3560,22 @@ impl<'a> CodegenCtx<'a> {
         let drop_stream = self.wasi_drop_stream.unwrap();
         let mut f = Function::new([(3, ValType::I32)]);
 
+        // If HTTP stdout-capture mode is active, append str_ptr to the capture buffer instead of writing to stdout.
+        if let (Some(cap_active), Some(cap_str)) =
+            (self.http_capture_active_global, self.http_capture_str_global)
+        {
+            f.instruction(&Instruction::GlobalGet(cap_active));
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::GlobalGet(cap_str));
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::Call(self.fn_str_concat));
+            f.instruction(&Instruction::GlobalSet(cap_str));
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::Call(drop_stream));
+            f.instruction(&Instruction::Return);
+            f.instruction(&Instruction::End);
+        }
+
         f.instruction(&Instruction::LocalGet(1));
         f.instruction(&Instruction::I32Load(mem(0, 2)));
         f.instruction(&Instruction::LocalSet(2));
@@ -3464,6 +3668,243 @@ impl<'a> CodegenCtx<'a> {
         fc.instr(Instruction::I32Const(0)); // Ok(())
         fc.instr(Instruction::End);
         Ok(fc.finish())
+    }
+
+    fn compile_http_init(&mut self) -> CompilerResult<Function> {
+        let mut init_locals: Vec<(String, IrType)> = Vec::new();
+        let init_stmts = self.program.init_stmts.clone();
+        collect_init_locals(&init_stmts, &mut init_locals);
+        let mut fc = FnCompiler::new(self, &[], &init_locals, &IrType::Void);
+        for stmt in &init_stmts {
+            fc.emit_stmt(stmt)?;
+        }
+        fc.instr(Instruction::End);
+        Ok(fc.finish())
+    }
+
+    fn compile_http_handle(&self, spec: HttpHandlerSpec) -> Function {
+        // params: 0=req, 1=resp_out
+        // locals:
+        //  2=scratch, 3=body_str, 4=headers, 5=resp, 6=out_body, 7=out_stream,
+        //  8=ct_str, 9=method_str, 10=path_str, 11=tmp_ptr, 12=tmp_len, 13=dst_str, 14=disc
+        let mut f = Function::new([(13, ValType::I32)]);
+
+        // 1. Run one-time module initialization
+        let init_done = self.http_init_done_global.unwrap();
+        let fn_init = self.fn_http_init.unwrap();
+        f.instruction(&Instruction::GlobalGet(init_done));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::GlobalSet(init_done));
+        f.instruction(&Instruction::Call(fn_init));
+        f.instruction(&Instruction::End);
+
+        // 2. Allocate 64-byte scratch buffer for WASI out-pointers
+        f.instruction(&Instruction::I32Const(64));
+        f.instruction(&Instruction::Call(self.fn_alloc));
+        f.instruction(&Instruction::LocalSet(2));
+
+        // 3. Optionally extract path_with_query (if param_count >= 1)
+        if let Some(req_path_fn) = self.wasi_http_req_path {
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::Call(req_path_fn));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I32Load(mem(0, 2)));
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I32Load(mem(4, 2)));
+            f.instruction(&Instruction::LocalSet(11));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I32Load(mem(8, 2)));
+            f.instruction(&Instruction::LocalSet(12));
+            f.instruction(&Instruction::LocalGet(12));
+            f.instruction(&Instruction::I32Const(4));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::Call(self.fn_alloc));
+            f.instruction(&Instruction::LocalTee(13));
+            f.instruction(&Instruction::LocalGet(12));
+            f.instruction(&Instruction::I32Store(mem(0, 2)));
+            f.instruction(&Instruction::LocalGet(13));
+            f.instruction(&Instruction::I32Const(4));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalGet(11));
+            f.instruction(&Instruction::LocalGet(12));
+            f.instruction(&Instruction::MemoryCopy { src_mem: 0, dst_mem: 0 });
+            f.instruction(&Instruction::LocalGet(13));
+            f.instruction(&Instruction::LocalSet(10));
+            f.instruction(&Instruction::Else);
+            f.instruction(&Instruction::I32Const(self.str_slash as i32));
+            f.instruction(&Instruction::LocalSet(10));
+            f.instruction(&Instruction::End);
+        }
+
+        // 4. Optionally extract HTTP method (if param_count >= 2)
+        if let Some(req_method_fn) = self.wasi_http_req_method {
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::Call(req_method_fn));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I32Load(mem(0, 2)));
+            f.instruction(&Instruction::LocalSet(14));
+            f.instruction(&Instruction::I32Const(self.str_http_methods[0] as i32));
+            f.instruction(&Instruction::LocalSet(9));
+            for (disc, &sptr) in self.str_http_methods.iter().enumerate().skip(1) {
+                f.instruction(&Instruction::LocalGet(14));
+                f.instruction(&Instruction::I32Const(disc as i32));
+                f.instruction(&Instruction::I32Eq);
+                f.instruction(&Instruction::If(BlockType::Empty));
+                f.instruction(&Instruction::I32Const(sptr as i32));
+                f.instruction(&Instruction::LocalSet(9));
+                f.instruction(&Instruction::End);
+            }
+            f.instruction(&Instruction::LocalGet(14));
+            f.instruction(&Instruction::I32Const(9));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I32Load(mem(4, 2)));
+            f.instruction(&Instruction::LocalSet(11));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I32Load(mem(8, 2)));
+            f.instruction(&Instruction::LocalSet(12));
+            f.instruction(&Instruction::LocalGet(12));
+            f.instruction(&Instruction::I32Const(4));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::Call(self.fn_alloc));
+            f.instruction(&Instruction::LocalTee(13));
+            f.instruction(&Instruction::LocalGet(12));
+            f.instruction(&Instruction::I32Store(mem(0, 2)));
+            f.instruction(&Instruction::LocalGet(13));
+            f.instruction(&Instruction::I32Const(4));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalGet(11));
+            f.instruction(&Instruction::LocalGet(12));
+            f.instruction(&Instruction::MemoryCopy { src_mem: 0, dst_mem: 0 });
+            f.instruction(&Instruction::LocalGet(13));
+            f.instruction(&Instruction::LocalSet(9));
+            f.instruction(&Instruction::End);
+        }
+
+        // 5. Drop incoming-request resource handle
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::Call(self.wasi_http_drop_incoming_req.unwrap()));
+
+        // 6. Call user handler function
+        let target_fn = self.user_fn_base + spec.func_id as u32;
+        if spec.returns_string {
+            if spec.param_count == 2 {
+                f.instruction(&Instruction::LocalGet(9));
+                f.instruction(&Instruction::LocalGet(10));
+            } else if spec.param_count == 1 {
+                f.instruction(&Instruction::LocalGet(10));
+            }
+            f.instruction(&Instruction::Call(target_fn));
+            f.instruction(&Instruction::LocalSet(3));
+        } else {
+            let cap_active = self.http_capture_active_global.unwrap();
+            let cap_str = self.http_capture_str_global.unwrap();
+            f.instruction(&Instruction::I32Const(self.str_empty as i32));
+            f.instruction(&Instruction::GlobalSet(cap_str));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::GlobalSet(cap_active));
+            f.instruction(&Instruction::Call(target_fn));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::GlobalSet(cap_active));
+            f.instruction(&Instruction::GlobalGet(cap_str));
+            f.instruction(&Instruction::LocalSet(3));
+        }
+
+        // 7. Pick Content-Type from body first byte ('{' / '[' -> JSON, '<' -> HTML, else text/plain)
+        f.instruction(&Instruction::I32Const(self.str_ct_text as i32));
+        f.instruction(&Instruction::LocalSet(8));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Load(mem(0, 2)));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32GtU);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32Load8U(mem(4, 0)));
+        f.instruction(&Instruction::LocalTee(14));
+        f.instruction(&Instruction::I32Const(b'{' as i32));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::LocalGet(14));
+        f.instruction(&Instruction::I32Const(b'[' as i32));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::I32Or);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(self.str_ct_json as i32));
+        f.instruction(&Instruction::LocalSet(8));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(14));
+        f.instruction(&Instruction::I32Const(b'<' as i32));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(self.str_ct_html as i32));
+        f.instruction(&Instruction::LocalSet(8));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+
+        // 8. Build HTTP headers (Fields) with content-type
+        f.instruction(&Instruction::Call(self.wasi_http_fields_new.unwrap()));
+        f.instruction(&Instruction::LocalSet(4));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32Const((self.str_hdr_ct + 4) as i32));
+        f.instruction(&Instruction::I32Const(12));
+        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&Instruction::I32Const(4));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&Instruction::I32Load(mem(0, 2)));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::Call(self.wasi_http_fields_append.unwrap()));
+
+        // 9. Create OutgoingResponse (200 OK default), take body, send via response-outparam.set
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::Call(self.wasi_http_outgoing_resp_new.unwrap()));
+        f.instruction(&Instruction::LocalSet(5));
+
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::Call(self.wasi_http_outgoing_resp_body.unwrap()));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Load(mem(4, 2)));
+        f.instruction(&Instruction::LocalSet(6));
+
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I64Const(0));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::Call(
+            self.wasi_http_response_outparam_set.unwrap(),
+        ));
+
+        // 10. Write body bytes via fn_write_stream (writes & drops out_stream), then finish body
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::Call(self.wasi_http_outgoing_body_write.unwrap()));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Load(mem(4, 2)));
+        f.instruction(&Instruction::LocalSet(7));
+
+        f.instruction(&Instruction::LocalGet(7));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::Call(self.fn_write_stream.unwrap()));
+
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::Call(self.wasi_http_outgoing_body_finish.unwrap()));
+
+        f.instruction(&Instruction::End);
+        f
     }
 }
 

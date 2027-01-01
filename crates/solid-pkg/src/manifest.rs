@@ -47,6 +47,7 @@ pub enum AppMode {
 pub struct MeteringSection {
     pub fuel_default: Option<u64>,
     pub epoch_interval_ms: Option<u64>,
+    pub timeout_ms: Option<u64>,
     pub max_memory_bytes: Option<usize>,
 }
 

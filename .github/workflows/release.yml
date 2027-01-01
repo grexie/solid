@@ -1,0 +1,112 @@
+name: Release CLI Tarballs & Official Multi-Arch Docker Images
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release version tag (e.g. 0.9)"
+        required: true
+        default: "0.9"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-cli:
+    name: Build CLI (${{ matrix.target }})
+    strategy:
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-14
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+          - target: linux-amd64
+            runner: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release solid binary
+        run: |
+          cargo build --release -p solid-cli --bin solid
+          tar -czf "solid-${{ matrix.target }}.tar.gz" -C target/release solid
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: solid-${{ matrix.target }}.tar.gz
+
+  build-plugins:
+    name: Build Portable .solid-plugin Bundle (23 lang/site + 6 pkg)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+      - uses: Swatinem/rust-cache@v2
+      - name: Build all plugins
+        run: |
+          cargo build --release -p solid-cli --bin solid
+          export PATH="$PWD/target/release:$PATH"
+          mkdir -p dist-plugins
+          bash scripts/build-lang-plugins.sh dist-plugins
+          bash scripts/build-pkg-plugins.sh dist-plugins
+          tar -czf solid-plugins.tar.gz -C dist-plugins .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugins-bundle
+          path: solid-plugins.tar.gz
+
+  publish-docker:
+    name: Build, Test & Publish Multi-Arch GHCR Images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve image tags
+        id: tags
+        run: |
+          VER="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="${VER#v}"
+          MINOR="$(echo "$VER" | cut -d. -f1,2)"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "minor=$MINOR" >> "$GITHUB_OUTPUT"
+
+      - name: Build & push ghcr.io/grexie/solid-runtime (linux/arm64, linux/amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/runtime.Dockerfile
+          platforms: linux/arm64,linux/amd64
+          push: true
+          tags: |
+            ghcr.io/grexie/solid-runtime:${{ steps.tags.outputs.version }}
+            ghcr.io/grexie/solid-runtime:${{ steps.tags.outputs.minor }}
+            ghcr.io/grexie/solid-runtime:latest
+
+      - name: Build & push ghcr.io/grexie/solid-builder (linux/arm64, linux/amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/builder.Dockerfile
+          platforms: linux/arm64,linux/amd64
+          push: true
+          tags: |
+            ghcr.io/grexie/solid-builder:${{ steps.tags.outputs.version }}
+            ghcr.io/grexie/solid-builder:${{ steps.tags.outputs.minor }}
+            ghcr.io/grexie/solid-builder:latest

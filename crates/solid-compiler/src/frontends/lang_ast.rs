@@ -960,6 +960,21 @@ fn lower_expr(
                 }
             }
 
+            // Builtin environment lookup (`solid_env(key)` / `getenv(key)`).
+            if matches!(callee.as_str(), "solid_env" | "getenv" | "get_env") && args.len() == 1 {
+                let key = lower_expr(b, &args[0], structs)?;
+                let key_str = if matches!(key.ty, IrType::String) {
+                    key
+                } else {
+                    IrExpr::new(IrType::String, IrExprKind::ToString(Box::new(key)))
+                };
+                b.wasi_usage.env = true;
+                return Ok(IrExpr::new(
+                    IrType::String,
+                    IrExprKind::ProcessEnvGet(Box::new(key_str)),
+                ));
+            }
+
             if let Some((fid, sig)) = b.fn_map.get(callee).cloned() {
                 let mut lowered_args = Vec::new();
                 for (i, p) in sig.params.iter().enumerate() {

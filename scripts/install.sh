@@ -106,7 +106,9 @@ SUMS_FILE="$TMP_DIR/SHA256SUMS"
 curl --proto '=https' --tlsv1.2 -fsSL "$BASE_URL/downloads/SHA256SUMS?v=${CACHE_BUST}" -o "$SUMS_FILE" 2>/dev/null || rm -f "$SUMS_FILE"
 
 # 1. Install `solid` binary (prebuilt tarball if available, else build from source)
-if curl --proto '=https' --tlsv1.2 -fsSL "$BASE_URL/downloads/solid-${PLATFORM}.tar.gz?v=${CACHE_BUST}" -o "$TMP_DIR/solid.tar.gz" 2>/dev/null; then
+DL_URL="$BASE_URL/downloads/solid-${PLATFORM}.tar.gz?v=${CACHE_BUST}"
+HTTP_CODE="$(curl --proto '=https' --tlsv1.2 -sSL -w '%{http_code}' -o "$TMP_DIR/solid.tar.gz" "$DL_URL" 2>/dev/null || echo "000")"
+if [ "$HTTP_CODE" = "200" ] && [ -s "$TMP_DIR/solid.tar.gz" ]; then
   verify_sha256 "$TMP_DIR/solid.tar.gz" "solid-${PLATFORM}.tar.gz" "$SUMS_FILE"
   validate_tarball "$TMP_DIR/solid.tar.gz"
   EXTRACT_BIN_DIR="$TMP_DIR/extract-bin"
@@ -120,7 +122,13 @@ if curl --proto '=https' --tlsv1.2 -fsSL "$BASE_URL/downloads/solid-${PLATFORM}.
   cp "$BIN_SRC" "$SOLID_HOME/solid"
   chmod 0755 "$SOLID_HOME/solid"
 else
-  command -v cargo >/dev/null 2>&1 || { echo "error: Rust/Cargo required on $PLATFORM (https://rustup.rs)" >&2; exit 1; }
+  rm -f "$TMP_DIR/solid.tar.gz"
+  if [ "$HTTP_CODE" = "404" ]; then
+    printf 'warning: no prebuilt solid CLI binary published for %s (HTTP 404); falling back to building from source with Cargo...\n' "$PLATFORM" >&2
+  else
+    printf 'warning: failed to download prebuilt solid CLI for %s (HTTP %s from %s); falling back to building from source with Cargo...\n' "$PLATFORM" "$HTTP_CODE" "$BASE_URL/downloads/solid-${PLATFORM}.tar.gz" >&2
+  fi
+  command -v cargo >/dev/null 2>&1 || { echo "error: Rust/Cargo required on $PLATFORM when prebuilt download is unavailable (https://rustup.rs)" >&2; exit 1; }
   SRC_DIR="$SOLID_HOME/src"
   if [ -d "$SRC_DIR/.git" ]; then
     git -C "$SRC_DIR" pull --ff-only -q origin master
@@ -166,8 +174,8 @@ case ":${PATH:-}:" in
   *":$BIN_DIR:"*|*":$SOLID_HOME:"*) ;;
   *)
     for rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.profile"; do
-      if [ -f "$rc" ] && ! grep -q "$SOLID_HOME" "$rc" 2>/dev/null; then
-        printf '\nexport PATH="$HOME/.local/bin:$HOME/.solid:$PATH"\n' >> "$rc"
+      if [ -f "$rc" ] && ! grep -qF "$SOLID_HOME" "$rc" 2>/dev/null; then
+        printf '\nexport PATH="%s:%s:$PATH"\n' "$BIN_DIR" "$SOLID_HOME" >> "$rc"
       fi
     done
     ;;

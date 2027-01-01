@@ -812,7 +812,7 @@ impl IrBuilder {
                     .collect(),
             });
         }
-        IrProgram {
+        let mut prog = IrProgram {
             globals: self.globals,
             classes,
             functions: self.functions,
@@ -820,7 +820,11 @@ impl IrBuilder {
             main_func: self.main_func,
             exports: self.exports,
             wasi_usage: self.wasi_usage,
+        };
+        if prog.find_http_handler().is_some() {
+            prog.wasi_usage.http_handler = true;
         }
+        prog
     }
 }
 

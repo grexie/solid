@@ -258,6 +258,11 @@ enum Commands {
         #[arg(long)]
         precompile: bool,
 
+        /// Additional language source files to cross-language link into canonical Solid IR
+        /// (repeatable, format `<lang>:<path>`, e.g. `--link apl:calc.apl` or `--link prolog:rules.pl`).
+        #[arg(long = "link")]
+        links: Vec<String>,
+
         /// Optional 32-byte hex Ed25519 signing seed to sign the .solid envelope.
         #[arg(long)]
         sign_key: Option<String>,
@@ -423,7 +428,8 @@ async fn main() -> Result<()> {
     if let Ok(exe_path) = std::env::current_exe() {
         if let Ok(Some(bundle)) = load_embedded_bundle(&exe_path) {
             let cli_args: Vec<String> = std::env::args().skip(1).collect();
-            return boot_embedded_bundle(bundle, true, cli_args, false).await;
+            return boot_embedded_bundle(bundle, true, cli_args, false, RunOverrides::default())
+                .await;
         }
     }
 
@@ -504,6 +510,7 @@ async fn main() -> Result<()> {
             output,
             name,
             precompile,
+            links,
             sign_key,
             plugin_kind,
             plugin_lang,
@@ -517,6 +524,7 @@ async fn main() -> Result<()> {
                 output,
                 name,
                 precompile,
+                links,
                 sign_key,
                 plugin_kind,
                 plugin_lang,
@@ -829,12 +837,104 @@ fn build_cli_run_spec(
     Ok(spec)
 }
 
+#[derive(Debug, Clone, Default)]
+struct RunOverrides {
+    fuel: Option<u64>,
+    timeout_ms: Option<u64>,
+    epoch_ms: Option<u64>,
+    max_memory: Option<usize>,
+    bind: Option<String>,
+    ui: Option<UiModeArg>,
+    debug_addr: Option<String>,
+    debug_token: Option<String>,
+}
+
+fn parse_env_u64(key: &str) -> Option<u64> {
+    std::env::var(key).ok().and_then(|v| v.trim().parse().ok())
+}
+
+fn parse_env_usize(key: &str) -> Option<usize> {
+    std::env::var(key).ok().and_then(|v| v.trim().parse().ok())
+}
+
+fn parse_runtime_host_mounts() -> Result<Vec<solid_core::MountEntry>> {
+    let mut entries = Vec::new();
+    let Ok(raw) = std::env::var("SOLID_MOUNT") else {
+        return Ok(entries);
+    };
+    for spec in raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let parts: Vec<&str> = spec.split(':').collect();
+        if parts.len() < 2 || parts.len() > 3 {
+            bail!(
+                "invalid SOLID_MOUNT entry '{spec}' (expected '<host_dir>:<guest_path>[:ro|:rw]')"
+            );
+        }
+        let host_dir = PathBuf::from(parts[0]);
+        let guest_path = parts[1].to_string();
+        let readonly = match parts.get(2).copied() {
+            Some("ro") => true,
+            Some("rw") | None => false,
+            Some(other) => bail!("invalid SOLID_MOUNT mode '{other}' in '{spec}' (use 'ro' or 'rw')"),
+        };
+        if !host_dir.exists() {
+            std::fs::create_dir_all(&host_dir).with_context(|| {
+                format!("failed to create SOLID_MOUNT host dir '{}'", host_dir.display())
+            })?;
+        }
+        let fs = Arc::new(
+            solid_core::HostDirFs::new(&host_dir, readonly)
+                .map_err(|e| anyhow::anyhow!("SOLID_MOUNT '{}': {e}", host_dir.display()))?,
+        );
+        entries.push(solid_core::MountEntry::new(guest_path, fs, readonly));
+    }
+    Ok(entries)
+}
+
+fn load_component_with_aot(
+    engine: &SolidEngine,
+    art: &SolidArtifact,
+    trust_cwasm: bool,
+) -> Result<(wasmtime::component::Component, bool)> {
+    let host_target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    if trust_cwasm {
+        if let Some(cwasm) = &art.cwasm_bytes {
+            if art.metadata.cwasm_target.as_deref() == Some(host_target.as_str()) {
+                if let Ok(comp) = unsafe { engine.deserialize_component(cwasm) } {
+                    return Ok((comp, true));
+                }
+            }
+        }
+    }
+    let comp = engine.compile_component(&art.component_bytes)?;
+    Ok((comp, false))
+}
+
+async fn wait_for_shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
+}
+
 async fn boot_embedded_bundle(
     bundle: PackedBundle,
     verify_sig: bool,
     extra_args: Vec<String>,
     sandbox: bool,
+    overrides: RunOverrides,
 ) -> Result<()> {
+    let mut sig_verified = false;
     if verify_sig {
         let mut verified_any = false;
         if let Ok(trusted_str) = std::env::var("SOLID_TRUSTED_KEY") {
@@ -854,29 +954,51 @@ async fn boot_embedded_bundle(
         if !verified_any {
             bundle.verify_self_signed()?;
         }
+        sig_verified = true;
     }
 
-    let mut metering = bundle.manifest.metering_config();
-    if sandbox {
-        let sb = build_cli_metering(
-            metering.fuel,
-            None,
-            metering.epoch_interval.map(|d| d.as_millis() as u64),
-            metering.max_memory_bytes,
-            true,
-        );
-        metering = sb;
-    }
+    let fuel_eff = overrides
+        .fuel
+        .or_else(|| parse_env_u64("SOLID_FUEL_DEFAULT"))
+        .or(bundle.manifest.metering.fuel_default);
+    let timeout_ms_eff = overrides
+        .timeout_ms
+        .or_else(|| parse_env_u64("SOLID_TIMEOUT_MS"))
+        .or(bundle.manifest.metering.timeout_ms);
+    let epoch_ms_eff = overrides
+        .epoch_ms
+        .or_else(|| parse_env_u64("SOLID_EPOCH_INTERVAL_MS"))
+        .or(bundle.manifest.metering.epoch_interval_ms)
+        .or_else(|| timeout_ms_eff.map(|_| 10));
+    let max_mem_eff = overrides
+        .max_memory
+        .or_else(|| parse_env_usize("SOLID_MAX_MEMORY_BYTES"))
+        .or(bundle.manifest.metering.max_memory_bytes);
+
+    let metering = if sandbox {
+        build_cli_metering(fuel_eff, timeout_ms_eff, epoch_ms_eff, max_mem_eff, true)
+    } else {
+        MeteringConfig {
+            fuel: fuel_eff,
+            epoch_interval: epoch_ms_eff.map(Duration::from_millis),
+            max_memory_bytes: max_mem_eff,
+        }
+    };
     let engine = SolidEngine::new(metering)?;
     let supervisor = build_cli_supervisor(engine.clone(), sandbox);
-    let _debug_srv = maybe_start_debug_server(&supervisor, None, None).await?;
+    let _debug_srv = maybe_start_debug_server(
+        &supervisor,
+        overrides.debug_addr.clone(),
+        overrides.debug_token.clone(),
+    )
+    .await?;
 
-    let ui_mode = match bundle.manifest.app.mode {
+    let ui_mode = overrides.ui.unwrap_or(match bundle.manifest.app.mode {
         AppMode::Cli => UiModeArg::Cli,
         AppMode::Dom => UiModeArg::Dom,
         AppMode::Gui => UiModeArg::Mock,
         AppMode::Auto => UiModeArg::Cli,
-    };
+    });
     attach_optional_extensions(&supervisor, ui_mode, sandbox);
 
     // Register all embedded child modules.
@@ -890,9 +1012,13 @@ async fn boot_embedded_bundle(
     }
 
     let entry_art = bundle.entry_artifact()?;
-    let component = engine.compile_component(&entry_art.component_bytes)?;
+    let (component, used_aot) = load_component_with_aot(&engine, &entry_art, sig_verified || !verify_sig)?;
 
-    let mounts = bundle.build_mount_entries();
+    let mut mounts = bundle.build_mount_entries();
+    if !sandbox {
+        let runtime_mounts = parse_runtime_host_mounts()?;
+        mounts.extend(runtime_mounts);
+    }
     let fs_policy = if mounts.is_empty() {
         if sandbox {
             FsPolicy::Deny
@@ -917,6 +1043,15 @@ async fn boot_embedded_bundle(
         .with_env(env_vars)
         .with_fs_policy(fs_policy)
         .with_net_policy(net_policy);
+    if let Some(f) = fuel_eff {
+        spec = spec.with_fuel(f);
+    }
+    if let Some(t) = timeout_ms_eff {
+        spec = spec.with_timeout(Duration::from_millis(t));
+    }
+    if let Some(m) = max_mem_eff {
+        spec = spec.with_max_memory_bytes(m);
+    }
     if sandbox {
         spec = spec.with_state_init(|st| {
             st.insert_extension(solid_native_host::WorkerNativePolicy::new(
@@ -926,9 +1061,10 @@ async fn boot_embedded_bundle(
     }
 
     if supervisor.component_exports_http(&component) {
-        let bind_str = std::env::var("PORT")
-            .ok()
-            .map(|p| format!("0.0.0.0:{p}"))
+        let bind_str = overrides
+            .bind
+            .or_else(|| std::env::var("SOLID_BIND").ok())
+            .or_else(|| std::env::var("PORT").ok().map(|p| format!("0.0.0.0:{p}")))
             .or_else(|| bundle.manifest.app.http_bind.clone())
             .unwrap_or_else(|| "0.0.0.0:8080".to_string());
         let addr: SocketAddr = bind_str
@@ -942,11 +1078,12 @@ async fn boot_embedded_bundle(
 
         let server = supervisor.serve_http(spec, addr).await?;
         eprintln!(
-            "solid: '{}' serving HTTP on http://{}",
+            "solid: '{}' serving HTTP on http://{} ({})",
             bundle.manifest.app.name,
-            server.local_addr()
+            server.local_addr(),
+            if used_aot { "precompiled .cwasm" } else { "jit" }
         );
-        tokio::signal::ctrl_c().await?;
+        wait_for_shutdown_signal().await?;
         server.shutdown().await;
         return Ok(());
     }
@@ -1052,7 +1189,23 @@ async fn cmd_run(
             },
             pq_signature: None,
         };
-        return boot_embedded_bundle(virtual_bundle, false, args, sandbox).await;
+        return boot_embedded_bundle(
+            virtual_bundle,
+            false,
+            args,
+            sandbox,
+            RunOverrides {
+                fuel,
+                timeout_ms,
+                epoch_ms,
+                max_memory,
+                bind: Some(bind),
+                ui: Some(ui),
+                debug_addr,
+                debug_token,
+            },
+        )
+        .await;
     }
 
     let raw = std::fs::read(&input)
@@ -1062,7 +1215,23 @@ async fn cmd_run(
     // load and boot the entire bundle in one go!
     if is_solid_bundle(&raw) {
         if let Some(bundle) = load_solid_bundle_bytes(&raw)? {
-            return boot_embedded_bundle(bundle, true, args, sandbox).await;
+            return boot_embedded_bundle(
+                bundle,
+                true,
+                args,
+                sandbox,
+                RunOverrides {
+                    fuel,
+                    timeout_ms,
+                    epoch_ms,
+                    max_memory,
+                    bind: Some(bind),
+                    ui: Some(ui),
+                    debug_addr,
+                    debug_token,
+                },
+            )
+            .await;
         }
     }
 
@@ -1072,21 +1241,21 @@ async fn cmd_run(
     let _debug_srv = maybe_start_debug_server(&supervisor, debug_addr, debug_token).await?;
     attach_optional_extensions(&supervisor, ui, sandbox);
 
-    let component_bytes = if SolidArtifact::is_solid_envelope(&raw) {
-        SolidArtifact::from_bytes(&raw)?.component_bytes
+    let artifact = if SolidArtifact::is_solid_envelope(&raw) {
+        SolidArtifact::from_bytes(&raw)?
     } else {
         let name = input
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("module");
-        SolidArtifact::build_from_bytes(&raw, name, None, None)?.component_bytes
+        SolidArtifact::build_from_bytes(&raw, name, None, None)?
     };
 
-    let component = engine.compile_component(&component_bytes)?;
+    let (component, used_aot) = load_component_with_aot(&engine, &artifact, !sandbox)?;
     let mut guest_args = vec![input.display().to_string()];
     guest_args.extend(args);
 
-    let spec = build_cli_run_spec(
+    let mut spec = build_cli_run_spec(
         component.clone(),
         guest_args,
         sandbox,
@@ -1094,14 +1263,24 @@ async fn cmd_run(
         timeout_ms,
         max_memory,
     )?;
+    if !sandbox {
+        let runtime_mounts = parse_runtime_host_mounts()?;
+        if !runtime_mounts.is_empty() {
+            spec = spec.with_fs_policy(FsPolicy::MountTable(runtime_mounts));
+        }
+    }
 
     if supervisor.component_exports_http(&component) {
         let addr: SocketAddr = bind
             .parse()
             .with_context(|| format!("invalid bind address '{bind}'"))?;
         let server = supervisor.serve_http(spec, addr).await?;
-        eprintln!("solid: serving HTTP on http://{}", server.local_addr());
-        tokio::signal::ctrl_c().await?;
+        eprintln!(
+            "solid: serving HTTP on http://{} ({})",
+            server.local_addr(),
+            if used_aot { "precompiled .cwasm" } else { "jit" }
+        );
+        wait_for_shutdown_signal().await?;
         server.shutdown().await;
         return Ok(());
     }
@@ -1821,6 +2000,7 @@ async fn cmd_build(
     output: Option<PathBuf>,
     name: Option<String>,
     precompile: bool,
+    links: Vec<String>,
     sign_key: Option<String>,
     plugin_kind: Option<String>,
     plugin_lang: Option<String>,
@@ -1873,6 +2053,68 @@ async fn cmd_build(
             .as_deref()
             .map(parse_ed25519_signing_key)
             .transpose()?;
+
+        // Cross-language IR linking when `--link <lang:path>` inputs are supplied (e.g. APL/Prolog + TypeScript HTTP wrapper).
+        if !links.is_empty() {
+            let primary_frontend = solid_compiler::frontends::get_frontend(lang)?;
+            let primary_res = primary_frontend.compile(&solid_compiler::BuildRequest {
+                input: &input,
+                name_override: name.as_deref(),
+            })?;
+            let mut programs = Vec::with_capacity(links.len() + 1);
+            for spec in &links {
+                let Some((l_str, l_path)) = spec.split_once(':') else {
+                    bail!("invalid --link '{spec}': expected '<language>:<path>' (e.g. '--link apl:calc.apl')");
+                };
+                let link_lang = Language::parse_name(l_str)
+                    .ok_or_else(|| anyhow::anyhow!("unknown --link language '{l_str}'"))?;
+                let link_fe = solid_compiler::frontends::get_frontend(link_lang)?;
+                let link_res = link_fe.compile(&solid_compiler::BuildRequest {
+                    input: Path::new(l_path),
+                    name_override: None,
+                })?;
+                programs.push(link_res.ir);
+            }
+            programs.push(primary_res.ir);
+            let linked_ir = solid_compiler::link_ir_programs(programs);
+            let core_wasm = solid_compiler::compile_ir_to_wasm(&linked_ir)?;
+            let component_bytes = solid_compiler::encode_wasip2_component(
+                core_wasm,
+                &linked_ir.wasi_usage,
+                &linked_ir.exports,
+            )?;
+            let engine = if precompile {
+                Some(SolidEngine::new(MeteringConfig::unmetered())?)
+            } else {
+                None
+            };
+            let artifact = SolidArtifact::build_from_bytes(
+                &component_bytes,
+                &primary_res.artifact_name,
+                engine.as_ref(),
+                sk.as_ref(),
+            )?;
+            let output_path = output.unwrap_or_else(|| {
+                PathBuf::from(format!("{}.solid", primary_res.artifact_name))
+            });
+            let encoded = artifact.to_bytes()?;
+            if let Some(parent) = output_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(&output_path, &encoded)?;
+            println!(
+                "Built cross-language linked .solid artifact {} ({} bytes, entry={}, signed={}, sha256={}...)",
+                output_path.display(),
+                encoded.len(),
+                artifact.metadata.entry,
+                artifact.signature.is_some(),
+                &artifact.metadata.component_sha256[..12],
+            );
+            return Ok(());
+        }
+
         let (summary, via_plugin) = if plugin_host.has_language_host(lang) {
             let (s, plug) = plugin_host
                 .build_project_to_disk(lang, &input, output, name.as_deref(), precompile, sk.as_ref())
@@ -2540,10 +2782,19 @@ async fn cmd_pkg(
 
     let effective_platform = target_platform.or_else(TargetPlatform::host);
 
+    let is_solid_input = manifest
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("solid"))
+        .unwrap_or(false);
+
     // Path A: Native Machine-Code Executable Assembly via `pkg-<platform>.solid-plugin`!
-    // Compiles `.solid` directly to optimized native machine instructions (zero LLVM, zero external linker)
+    // Compiles CLI-only `.solid` directly to optimized native machine instructions (zero LLVM, zero external linker)
     // and assembles the target platform executable format (ELF64 / Mach-O 64-bit / PE32+).
-    if stub.is_none() {
+    // When `--sign-key` or `--stub` is specified, or when the app requires full WASI P2 host
+    // capabilities (such as `wasi:http/incoming-handler` or embedded VFS mounts), fall through cleanly
+    // to Path B (signed stub + trailer executable with precompiled `.cwasm`).
+    if stub.is_none() && sk.is_none() {
         if let Some(tp) = effective_platform {
             if plugin_host.has_platform_assembler(tp.slug()) {
                 let candidate = resolve_standalone_solid_input(&manifest)?;
@@ -2584,18 +2835,16 @@ async fn cmd_pkg(
                             return Ok(());
                         }
                         Err(e) => {
-                            // If input was a direct `.solid`/`.wasm` file (no solid.toml), surface error directly;
-                            // if input was a solid.toml requiring full WASI P2 host (HTTP/VFS/DB/etc.), fall through cleanly.
-                            if manifest.extension().and_then(|s| s.to_str()) != Some("toml") {
+                            if !is_solid_input && manifest.extension().and_then(|s| s.to_str()) != Some("toml") {
                                 return Err(e);
                             }
                             eprintln!(
-                                "solid pkg: app requires full WASI P2 host ({e}); falling back to host-linked packaging"
+                                "solid pkg: app requires full WASI P2 host ({e}); packaging with host runtime stub"
                             );
                         }
                     }
                 }
-            } else if manifest.extension().and_then(|s| s.to_str()) != Some("toml") {
+            } else if !is_solid_input && manifest.extension().and_then(|s| s.to_str()) != Some("toml") {
                 bail!(
                     "no platform assembler plugin discovered for {} (expected pkg-{}.solid-plugin next to solid)",
                     tp.label(),
@@ -2621,7 +2870,11 @@ async fn cmd_pkg(
         }
     };
 
-    let footer = package_executable(&manifest, &stub_path, &output, sk.as_ref())?;
+    let footer = if is_solid_input {
+        solid_pkg::package_executable_from_solid(&manifest, &stub_path, &output, sk.as_ref())?
+    } else {
+        package_executable(&manifest, &stub_path, &output, sk.as_ref())?
+    };
     println!(
         "Packaged {} (platform={}, archive={} bytes, signed={}, sha256={}...)",
         output.display(),

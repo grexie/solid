@@ -211,6 +211,7 @@ pub fn link_ir_programs(programs: Vec<IrProgram>) -> IrProgram {
         linked.wasi_usage.exit |= prog.wasi_usage.exit;
         linked.wasi_usage.args |= prog.wasi_usage.args;
         linked.wasi_usage.env |= prog.wasi_usage.env;
+        linked.wasi_usage.http_handler |= prog.wasi_usage.http_handler;
 
         for mut g in prog.globals {
             g.id += g_off;
@@ -260,7 +261,301 @@ pub fn link_ir_programs(programs: Vec<IrProgram>) -> IrProgram {
         }
     }
 
+    // Resolve cross-language extern stubs (empty-body functions like TypeScript `declare function`)
+    // to matching non-empty implementations defined by another linked language frontend (e.g. APL/Prolog).
+    let mut impl_by_name: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for f in &linked.functions {
+        if !f.body.is_empty() {
+            impl_by_name.insert(f.name.clone(), f.id);
+        }
+    }
+    let mut stub_remap: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for f in &linked.functions {
+        if f.body.is_empty() {
+            if let Some(&target_id) = impl_by_name.get(&f.name) {
+                if target_id != f.id {
+                    stub_remap.insert(f.id, target_id);
+                }
+            }
+        }
+    }
+    if !stub_remap.is_empty() {
+        for f in &mut linked.functions {
+            for stmt in &mut f.body {
+                remap_func_ids_stmt(stmt, &stub_remap);
+            }
+        }
+        for stmt in &mut linked.init_stmts {
+            remap_func_ids_stmt(stmt, &stub_remap);
+        }
+    }
+
+    if linked.find_http_handler().is_some() {
+        linked.wasi_usage.http_handler = true;
+    }
+
     linked
+}
+
+fn remap_func_ids_stmt(stmt: &mut IrStmt, map: &std::collections::HashMap<usize, usize>) {
+    match stmt {
+        IrStmt::Let { init, .. } | IrStmt::SetGlobal { value: init, .. } | IrStmt::Expr(init) => {
+            remap_func_ids_expr(init, map);
+        }
+        IrStmt::Block(ss) => {
+            for s in ss {
+                remap_func_ids_stmt(s, map);
+            }
+        }
+        IrStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            remap_func_ids_expr(cond, map);
+            for s in then_body {
+                remap_func_ids_stmt(s, map);
+            }
+            for s in else_body {
+                remap_func_ids_stmt(s, map);
+            }
+        }
+        IrStmt::While { cond, body, .. } | IrStmt::DoWhile { body, cond, .. } => {
+            remap_func_ids_expr(cond, map);
+            for s in body {
+                remap_func_ids_stmt(s, map);
+            }
+        }
+        IrStmt::For {
+            init,
+            cond,
+            update,
+            body,
+            ..
+        } => {
+            if let Some(i) = init {
+                remap_func_ids_stmt(i, map);
+            }
+            if let Some(c) = cond {
+                remap_func_ids_expr(c, map);
+            }
+            if let Some(u) = update {
+                remap_func_ids_expr(u, map);
+            }
+            for s in body {
+                remap_func_ids_stmt(s, map);
+            }
+        }
+        IrStmt::Return(Some(e)) => remap_func_ids_expr(e, map),
+        IrStmt::Return(None) | IrStmt::Break(_) | IrStmt::Continue(_) => {}
+    }
+}
+
+fn remap_func_ids_expr(expr: &mut IrExpr, map: &std::collections::HashMap<usize, usize>) {
+    match &mut expr.kind {
+        IrExprKind::Call { func, args } => {
+            if let Some(&target) = map.get(func) {
+                *func = target;
+            }
+            for a in args {
+                remap_func_ids_expr(a, map);
+            }
+        }
+        IrExprKind::CallClosure { callee, args, .. } => {
+            remap_func_ids_expr(callee, map);
+            for a in args {
+                remap_func_ids_expr(a, map);
+            }
+        }
+        IrExprKind::MakeClosure { func, captures, .. } => {
+            if let Some(&target) = map.get(func) {
+                *func = target;
+            }
+            for (_, _, e) in captures {
+                remap_func_ids_expr(e, map);
+            }
+        }
+        IrExprKind::LocalSet(_, v)
+        | IrExprKind::GlobalSet(_, v)
+        | IrExprKind::Unary { expr: v, .. }
+        | IrExprKind::CastNumber { expr: v, .. }
+        | IrExprKind::FieldGet { object: v, .. }
+        | IrExprKind::CoerceObject { expr: v, .. }
+        | IrExprKind::ArrayLen(v)
+        | IrExprKind::ArrayPop { array: v, .. }
+        | IrExprKind::ArrayReverse { array: v, .. }
+        | IrExprKind::StringLen(v)
+        | IrExprKind::StringTransform { s: v, .. }
+        | IrExprKind::StringFromCharCode(v)
+        | IrExprKind::ToString(v)
+        | IrExprKind::ParseFloat(v)
+        | IrExprKind::IsNaN(v)
+        | IrExprKind::IsFinite(v)
+        | IrExprKind::IsInteger(v)
+        | IrExprKind::Truthy(v)
+        | IrExprKind::TypeOf(v)
+        | IrExprKind::JsonStringify(v)
+        | IrExprKind::UnionBox { expr: v, .. }
+        | IrExprKind::UnionUnbox { expr: v, .. }
+        | IrExprKind::UnionTag(v)
+        | IrExprKind::UnionFieldGet { expr: v, .. }
+        | IrExprKind::MathUnary(_, v)
+        | IrExprKind::ProcessExit(v)
+        | IrExprKind::ProcessEnvGet(v) => remap_func_ids_expr(v, map),
+        IrExprKind::Binary { left, right, .. }
+        | IrExprKind::Logical { left, right, .. }
+        | IrExprKind::FieldSet {
+            object: left,
+            value: right,
+            ..
+        }
+        | IrExprKind::ArrayGet {
+            array: left,
+            index: right,
+            ..
+        }
+        | IrExprKind::ArrayPush {
+            array: left,
+            value: right,
+            ..
+        }
+        | IrExprKind::ArrayConcat { left, right, .. }
+        | IrExprKind::ArrayJoin {
+            array: left,
+            sep: right,
+            ..
+        }
+        | IrExprKind::ArrayIndexOf {
+            array: left,
+            needle: right,
+            ..
+        }
+        | IrExprKind::ArrayMap {
+            array: left,
+            callback: right,
+            ..
+        }
+        | IrExprKind::ArrayFilter {
+            array: left,
+            callback: right,
+            ..
+        }
+        | IrExprKind::ArrayForEach {
+            array: left,
+            callback: right,
+            ..
+        }
+        | IrExprKind::ArraySomeEvery {
+            array: left,
+            callback: right,
+            ..
+        }
+        | IrExprKind::StringConcat(left, right)
+        | IrExprKind::StringEq(left, right)
+        | IrExprKind::StringCmp(left, right)
+        | IrExprKind::StringIndexOf {
+            s: left,
+            needle: right,
+        }
+        | IrExprKind::StringStartsEndsWith {
+            s: left,
+            needle: right,
+            ..
+        }
+        | IrExprKind::StringRepeat {
+            s: left,
+            count: right,
+        }
+        | IrExprKind::StringSplit {
+            s: left,
+            sep: right,
+        }
+        | IrExprKind::StringCharCodeAt {
+            s: left,
+            index: right,
+        }
+        | IrExprKind::StringCharAt {
+            s: left,
+            index: right,
+        }
+        | IrExprKind::NumberToFixed(left, right)
+        | IrExprKind::MathBinary(_, left, right) => {
+            remap_func_ids_expr(left, map);
+            remap_func_ids_expr(right, map);
+        }
+        IrExprKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        }
+        | IrExprKind::StringReplace {
+            s: cond,
+            from: then_expr,
+            to: else_expr,
+            ..
+        } => {
+            remap_func_ids_expr(cond, map);
+            remap_func_ids_expr(then_expr, map);
+            remap_func_ids_expr(else_expr, map);
+        }
+        IrExprKind::ArraySet {
+            array,
+            index,
+            value,
+            ..
+        } => {
+            remap_func_ids_expr(array, map);
+            remap_func_ids_expr(index, map);
+            remap_func_ids_expr(value, map);
+        }
+        IrExprKind::ArraySlice {
+            array, start, end, ..
+        } => {
+            remap_func_ids_expr(array, map);
+            remap_func_ids_expr(start, map);
+            if let Some(e) = end {
+                remap_func_ids_expr(e, map);
+            }
+        }
+        IrExprKind::ArrayReduce {
+            array,
+            callback,
+            init,
+            ..
+        } => {
+            remap_func_ids_expr(array, map);
+            remap_func_ids_expr(callback, map);
+            remap_func_ids_expr(init, map);
+        }
+        IrExprKind::StringSlice { s, start, end } => {
+            remap_func_ids_expr(s, map);
+            remap_func_ids_expr(start, map);
+            if let Some(e) = end {
+                remap_func_ids_expr(e, map);
+            }
+        }
+        IrExprKind::ParseInt(s, radix) => {
+            remap_func_ids_expr(s, map);
+            if let Some(r) = radix {
+                remap_func_ids_expr(r, map);
+            }
+        }
+        IrExprKind::Sequence(es)
+        | IrExprKind::ArrayLit { elements: es, .. }
+        | IrExprKind::NewClass { args: es, .. }
+        | IrExprKind::ConsoleLog { args: es, .. } => {
+            for e in es {
+                remap_func_ids_expr(e, map);
+            }
+        }
+        IrExprKind::ObjectLit { fields, .. } => {
+            for (_, _, e) in fields {
+                remap_func_ids_expr(e, map);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn remap_type(ty: &mut IrType, c_off: usize) {
@@ -737,5 +1032,81 @@ mod tests {
         } else {
             panic!("expected Let stmt");
         }
+    }
+
+    #[test]
+    fn link_ir_resolves_cross_language_extern_stub_and_http_flag() {
+        let wrapper = IrProgram {
+            globals: vec![],
+            classes: vec![],
+            functions: vec![
+                IrFunction {
+                    id: 0,
+                    name: "apl_sum".into(),
+                    params: vec![("n".into(), IrType::Number)],
+                    ret: IrType::Number,
+                    locals: vec![("n".into(), IrType::Number)],
+                    body: vec![],
+                    is_closure: false,
+                    env_layout: None,
+                },
+                IrFunction {
+                    id: 1,
+                    name: "handleRequest".into(),
+                    params: vec![],
+                    ret: IrType::String,
+                    locals: vec![],
+                    body: vec![IrStmt::Return(Some(IrExpr::new(
+                        IrType::String,
+                        IrExprKind::ToString(Box::new(IrExpr::new(
+                            IrType::Number,
+                            IrExprKind::Call {
+                                func: 0,
+                                args: vec![IrExpr::new(IrType::Number, IrExprKind::Number(10.0))],
+                            },
+                        ))),
+                    )))],
+                    is_closure: false,
+                    env_layout: None,
+                },
+            ],
+            init_stmts: vec![],
+            main_func: None,
+            exports: vec![],
+            wasi_usage: Default::default(),
+        };
+        let apl_impl = IrProgram {
+            globals: vec![],
+            classes: vec![],
+            functions: vec![IrFunction {
+                id: 0,
+                name: "apl_sum".into(),
+                params: vec![("n".into(), IrType::Number)],
+                ret: IrType::Number,
+                locals: vec![("n".into(), IrType::Number)],
+                body: vec![IrStmt::Return(Some(IrExpr::new(
+                    IrType::Number,
+                    IrExprKind::Number(55.0),
+                )))],
+                is_closure: false,
+                env_layout: None,
+            }],
+            init_stmts: vec![],
+            main_func: None,
+            exports: vec![],
+            wasi_usage: Default::default(),
+        };
+
+        let linked = link_ir_programs(vec![wrapper, apl_impl]);
+        assert!(linked.wasi_usage.http_handler);
+        assert!(linked.find_http_handler().is_some());
+        // Call inside handleRequest (func 1) should now target the concrete apl_sum impl (func 2)
+        if let IrStmt::Return(Some(expr)) = &linked.functions[1].body[0] {
+            if let IrExprKind::ToString(inner) = &expr.kind {
+                assert!(matches!(inner.kind, IrExprKind::Call { func: 2, .. }));
+                return;
+            }
+        }
+        panic!("expected remapped Call to func 2");
     }
 }

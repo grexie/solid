@@ -370,7 +370,7 @@ impl<'a> TsChecker<'a> {
             })
             .collect();
 
-        Ok(IrProgram {
+        let mut prog = IrProgram {
             globals: self.globals.clone(),
             classes: ir_classes,
             functions: self.functions.clone(),
@@ -378,7 +378,11 @@ impl<'a> TsChecker<'a> {
             main_func,
             exports,
             wasi_usage: self.wasi_usage.clone(),
-        })
+        };
+        if prog.find_http_handler().is_some() {
+            prog.wasi_usage.http_handler = true;
+        }
+        Ok(prog)
     }
 
     // ========================================================================

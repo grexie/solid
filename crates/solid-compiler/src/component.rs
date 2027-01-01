@@ -90,6 +90,13 @@ fn wit_scalar_type(ty: &IrType) -> Option<&'static str> {
     }
 }
 
+#[cfg(feature = "native")]
+const WASI_HTTP_IO_WIT: &str = include_str!("../wit/wasi-http/io.wit");
+#[cfg(feature = "native")]
+const WASI_HTTP_CLOCKS_WIT: &str = include_str!("../wit/wasi-http/clocks.wit");
+#[cfg(feature = "native")]
+const WASI_HTTP_TYPES_WIT: &str = include_str!("../wit/wasi-http/http.wit");
+
 /// Embeds minimal WASI Preview 2 component metadata into `core_wasm` and encodes it into a
 /// validated, compact WebAssembly Component using `wit-component`.
 #[cfg(feature = "native")]
@@ -99,6 +106,106 @@ pub fn encode_wasip2_component(
     exports: &[IrExport],
 ) -> CompilerResult<Vec<u8>> {
     let mut resolve = Resolve::new();
+
+    if wasi.http_handler {
+        let io_grp = UnresolvedPackageGroup::parse("wasi-io.wit", WASI_HTTP_IO_WIT)
+            .map_err(|e| CompilerError::Codegen(format!("internal wasi:io WIT error: {e}")))?;
+        resolve
+            .push_group(io_grp)
+            .map_err(|e| CompilerError::Codegen(format!("internal wasi:io resolve error: {e}")))?;
+
+        let clocks_grp = UnresolvedPackageGroup::parse("wasi-clocks.wit", WASI_HTTP_CLOCKS_WIT)
+            .map_err(|e| CompilerError::Codegen(format!("internal wasi:clocks WIT error: {e}")))?;
+        resolve
+            .push_group(clocks_grp)
+            .map_err(|e| CompilerError::Codegen(format!("internal wasi:clocks resolve error: {e}")))?;
+
+        let http_grp = UnresolvedPackageGroup::parse("wasi-http.wit", WASI_HTTP_TYPES_WIT)
+            .map_err(|e| CompilerError::Codegen(format!("internal wasi:http WIT error: {e}")))?;
+        resolve
+            .push_group(http_grp)
+            .map_err(|e| CompilerError::Codegen(format!("internal wasi:http resolve error: {e}")))?;
+
+        let needs_cli = wasi.stdout || wasi.stderr || wasi.exit || wasi.args || wasi.env;
+        if needs_cli {
+            let mut cli_wit = String::from("package wasi:cli@0.2.0;\n\n");
+            if wasi.stdout {
+                cli_wit.push_str(
+                    "interface stdout {\n    use wasi:io/streams@0.2.0.{output-stream};\n    get-stdout: func() -> output-stream;\n}\n",
+                );
+            }
+            if wasi.stderr {
+                cli_wit.push_str(
+                    "\ninterface stderr {\n    use wasi:io/streams@0.2.0.{output-stream};\n    get-stderr: func() -> output-stream;\n}\n",
+                );
+            }
+            if wasi.exit {
+                cli_wit.push_str("\ninterface exit {\n    exit: func(status: result);\n}\n");
+            }
+            if wasi.args || wasi.env {
+                cli_wit.push_str("\ninterface environment {\n");
+                if wasi.env {
+                    cli_wit.push_str("    get-environment: func() -> list<tuple<string, string>>;\n");
+                }
+                if wasi.args {
+                    cli_wit.push_str("    get-arguments: func() -> list<string>;\n");
+                }
+                cli_wit.push_str("}\n");
+            }
+            let cli_grp = UnresolvedPackageGroup::parse("wasi-cli.wit", &cli_wit)
+                .map_err(|e| CompilerError::Codegen(format!("internal wasi:cli WIT error: {e}")))?;
+            resolve
+                .push_group(cli_grp)
+                .map_err(|e| CompilerError::Codegen(format!("internal wasi:cli resolve error: {e}")))?;
+        }
+
+        let mut world_wit = String::from("package solid:app@0.1.0;\n\nworld app {\n");
+        world_wit.push_str("    import wasi:io/error@0.2.0;\n");
+        world_wit.push_str("    import wasi:io/poll@0.2.0;\n");
+        world_wit.push_str("    import wasi:io/streams@0.2.0;\n");
+        world_wit.push_str("    import wasi:clocks/monotonic-clock@0.2.0;\n");
+        world_wit.push_str("    import wasi:http/types@0.2.0;\n");
+        if wasi.stdout {
+            world_wit.push_str("    import wasi:cli/stdout@0.2.0;\n");
+        }
+        if wasi.stderr {
+            world_wit.push_str("    import wasi:cli/stderr@0.2.0;\n");
+        }
+        if wasi.exit {
+            world_wit.push_str("    import wasi:cli/exit@0.2.0;\n");
+        }
+        if wasi.args || wasi.env {
+            world_wit.push_str("    import wasi:cli/environment@0.2.0;\n");
+        }
+        world_wit.push_str("    export wasi:http/incoming-handler@0.2.0;\n");
+        world_wit.push_str("}\n");
+
+        let app_grp = UnresolvedPackageGroup::parse("solid-app.wit", &world_wit)
+            .map_err(|e| CompilerError::Codegen(format!("internal solid:app WIT error: {e}\n{world_wit}")))?;
+        let app_pkg = resolve
+            .push_group(app_grp)
+            .map_err(|e| CompilerError::Codegen(format!("internal solid:app resolve error: {e}")))?;
+        let world_id = resolve
+            .select_world(app_pkg, Some("app"))
+            .map_err(|e| CompilerError::Codegen(format!("failed to select WIT world: {e}")))?;
+
+        wit_component::embed_component_metadata(
+            &mut core_wasm,
+            &resolve,
+            world_id,
+            StringEncoding::UTF8,
+        )
+        .map_err(|e| CompilerError::Codegen(format!("embed_component_metadata failed: {e}")))?;
+
+        let component = ComponentEncoder::default()
+            .module(&core_wasm)
+            .map_err(|e| CompilerError::Codegen(format!("ComponentEncoder module failed: {e}")))?
+            .validate(true)
+            .encode()
+            .map_err(|e| CompilerError::Codegen(format!("ComponentEncoder encode failed: {e}")))?;
+
+        return Ok(component);
+    }
 
     // Register minimal WASI 0.2.0 packages only as needed.
     let needs_io = wasi.stdout || wasi.stderr;

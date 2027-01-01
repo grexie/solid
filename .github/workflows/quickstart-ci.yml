@@ -1,0 +1,112 @@
+name: Quickstart E2E & Drift CI
+
+on:
+  pull_request:
+  push:
+    branches: [master, main]
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: quickstart-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  registry-and-drift:
+    name: Registry & Quickstart Download Drift Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify registry counts, shared Docker/Compose files, zips & quickstart-data.json
+        run: |
+          python3 scripts/generate-quickstart-assets.py --check \
+            --export-dir examples/website/public/quickstart
+
+  quickstart-matrix:
+    name: 23-Language E2E (${{ matrix.arch }})
+    needs: registry-and-drift
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: linux-amd64
+            runner: ubuntu-latest
+            platform: linux/amd64
+          - arch: linux-arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & wasm32-wasip2 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build solid CLI and all 23 compiler/site plugins
+        run: |
+          cargo build --release -p solid-cli --bin solid
+          bash scripts/build-lang-plugins.sh target/release
+
+      - name: Build official local Solid Docker images (${{ matrix.platform }})
+        run: |
+          docker build -f docker/runtime.Dockerfile -t ghcr.io/grexie/solid-runtime:0.9 .
+          docker build -f docker/builder.Dockerfile -t ghcr.io/grexie/solid-builder:0.9 .
+
+      - name: Run 23-language build, local HTTP, signed AOT, Docker & Compose verification
+        env:
+          SOLID_BIN: ${{ github.workspace }}/target/release/solid
+          SOLID_HOME: ${{ github.workspace }}/target/release
+        run: |
+          python3 scripts/test-quickstart-e2e.py \
+            --arch "${{ matrix.arch }}" \
+            --docker \
+            --docker-features \
+            --json-out "quickstart-results-${{ matrix.arch }}.json"
+
+      - name: Upload machine-readable E2E results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quickstart-results-${{ matrix.arch }}
+          path: quickstart-results-${{ matrix.arch }}.json
+
+  hosted-staging-e2e:
+    name: Solid Hosted Deployment Smoke (main & nightly)
+    needs: registry-and-drift
+    if: github.event_name != 'pull_request' && github.repository == 'grexie/solid'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust & wasm32-wasip2
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+      - uses: Swatinem/rust-cache@v2
+      - name: Build CLI & plugins
+        run: |
+          cargo build --release -p solid-cli --bin solid
+          bash scripts/build-lang-plugins.sh target/release
+      - name: Deploy quickstart apps to test org and clean up
+        if: env.SOLID_HOSTED_CI_TOKEN != ''
+        env:
+          SOLID_HOSTED_CI_TOKEN: ${{ secrets.SOLID_HOSTED_CI_TOKEN }}
+          SOLID_BIN: ${{ github.workspace }}/target/release/solid
+          SOLID_HOME: ${{ github.workspace }}/target/release
+        run: |
+          python3 scripts/test-quickstart-e2e.py \
+            --arch linux-amd64 \
+            --hosted \
+            --json-out quickstart-hosted-results.json
+      - name: Upload hosted E2E results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quickstart-hosted-results
+          path: quickstart-hosted-results.json
+          if-no-files-found: ignore

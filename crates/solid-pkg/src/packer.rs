@@ -964,6 +964,114 @@ pub fn package_executable_with_pq(
     Ok(footer)
 }
 
+/// Packages an existing `.solid` file (either a portable `.solid` bundle such as a Grexie Pages
+/// bundle, or a single `.solid` component artifact) directly onto a target runtime stub into a
+/// self-booting executable, preserving embedded mounts/modules and signing with `signing_key`.
+pub fn package_executable_from_solid(
+    solid_path: impl AsRef<Path>,
+    stub_path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    signing_key: Option<&SigningKey>,
+) -> Result<PackageFooter> {
+    let solid_path = solid_path.as_ref();
+    let raw = fs::read(solid_path)
+        .with_context(|| format!("failed to read '{}'", solid_path.display()))?;
+
+    let (mut manifest, modules, mounts) = if is_solid_bundle(&raw) {
+        let bundle = load_solid_bundle_bytes(&raw)?
+            .ok_or_else(|| anyhow::anyhow!("invalid .solid bundle '{}'", solid_path.display()))?;
+        let mut mods = BTreeMap::new();
+        for name in bundle.modules.keys() {
+            let art = bundle.module_artifact(name)?;
+            mods.insert(name.clone(), art.to_bytes()?);
+        }
+        (bundle.manifest, mods, bundle.mounts)
+    } else if SolidArtifact::is_solid_envelope(&raw) {
+        let art = SolidArtifact::from_bytes(&raw)?;
+        let entry_name = "app.solid".to_string();
+        let manifest = SolidManifest {
+            app: crate::manifest::AppSection {
+                name: art.metadata.name.clone(),
+                entry: entry_name.clone(),
+                mode: crate::manifest::AppMode::Auto,
+                http_bind: Some("0.0.0.0:8080".to_string()),
+            },
+            metering: crate::manifest::MeteringSection {
+                fuel_default: Some(10_000_000),
+                epoch_interval_ms: Some(10),
+                timeout_ms: Some(2_000),
+                max_memory_bytes: Some(33_554_432),
+            },
+            embed: Default::default(),
+            signing: None,
+            playground: None,
+        };
+        let mut mods = BTreeMap::new();
+        mods.insert(entry_name, raw);
+        (manifest, mods, Vec::new())
+    } else {
+        bail!(
+            "'{}' is neither a valid .solid artifact nor a .solid bundle",
+            solid_path.display()
+        );
+    };
+
+    let initial_raw = toml::to_string_pretty(&manifest)?;
+    let manifest_raw = ensure_manifest_signing_key(&initial_raw, &mut manifest, signing_key)?;
+    let (deduped_modules, runtimes) = deduplicate_module_runtimes(&modules);
+    let archive_bytes =
+        encode_archive_with_runtimes(&manifest_raw, &deduped_modules, &mounts, &runtimes);
+    let archive_sha256: [u8; 32] = Sha256::digest(&archive_bytes).into();
+
+    let raw_stub = fs::read(stub_path.as_ref())
+        .with_context(|| format!("failed to read stub binary '{}'", stub_path.as_ref().display()))?;
+    let stub_len = strip_existing_trailer_len(&raw_stub);
+    let stub_bytes = &raw_stub[..stub_len];
+
+    let archive_offset = stub_bytes.len() as u64;
+    let archive_len = archive_bytes.len() as u64;
+    let (sig_flags, signature) = if let Some(sk) = signing_key {
+        let sig = sk.sign(&archive_sha256);
+        (SIG_FLAG_ED25519, sig.to_bytes())
+    } else {
+        (0u32, [0u8; 64])
+    };
+
+    let footer = PackageFooter {
+        version: FOOTER_VERSION,
+        archive_offset,
+        archive_len,
+        archive_sha256,
+        sig_flags,
+        signature,
+    };
+
+    let output_path = output_path.as_ref();
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let mut out = File::create(output_path)
+        .with_context(|| format!("failed to create output '{}'", output_path.display()))?;
+    out.write_all(stub_bytes)?;
+    out.write_all(&archive_bytes)?;
+    out.write_all(&footer.to_bytes())?;
+    out.flush()?;
+    drop(out);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(output_path)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(output_path, perms)?;
+    }
+
+    Ok(footer)
+}
+
 /// Detects and loads an embedded tail archive from an executable (e.g., `std::env::current_exe()`).
 ///
 /// Returns `Ok(None)` if the executable does not contain a Solid package footer.

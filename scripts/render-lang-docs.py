@@ -6,12 +6,22 @@ into Fortitude FRC/FIP-styled editorial HTML subpages with interactive runnable 
 from __future__ import annotations
 
 import html
+import json
 import os
 import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LANGS_DIR = ROOT / "examples" / "website" / "public" / "langs"
+REGISTRY_PATH = ROOT / "registry" / "languages.json"
+
+def load_registry_map() -> dict[str, dict]:
+    if not REGISTRY_PATH.is_file():
+        return {}
+    data = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+    return {e["slug"]: e for e in data.get("entries", [])}
+
+REGISTRY_BY_SLUG = load_registry_map()
 
 LANG_CATALOG = [
     ("typescript", "SOL-TS", "TypeScript", "--typescript", "npm package.json + tsconfig.json",
@@ -456,17 +466,44 @@ def render_page(slug: str, md_path: Path) -> str:
     )
 
     aside_back = (
-        '<a class="back" href="/runtime/">← Solid Runtime Home</a>'
+        '<a class="back" href="/quickstart">→ 5-Minute Quickstart</a><a class="back" href="/runtime/">← Solid Runtime Home</a>'
         if slug == "index"
-        else '<a class="back" href="/langs/">← All 22 Languages</a><a class="back" href="/runtime/">← Solid Runtime Home</a>'
+        else f'<a class="back" href="/quickstart?lang={html.escape(slug)}">→ {html.escape(page_title.split()[0])} Quickstart</a><a class="back" href="/langs/">← All 22 Languages</a><a class="back" href="/runtime/">← Solid Runtime Home</a>'
     )
 
+    qs_banner_html = ""
+    reg_entry = REGISTRY_BY_SLUG.get(slug)
+    if reg_entry:
+        http_summary = html.escape(reg_entry.get("http_summary", ""))
+        build_cmd = html.escape(reg_entry.get("build_cmd", ""))
+        lang_name = html.escape(reg_entry.get("name", slug))
+        qs_href = f"/quickstart?lang={html.escape(slug)}"
+        qs_banner_html = (
+            f'<div class="qs-lang-banner" style="margin:0 0 22px;padding:16px 18px;border:1px solid rgba(0,113,227,0.28);border-radius:12px;background:#f4f9ff;">'
+            f'<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;">'
+            f'<div><strong style="color:#004085;font-size:14px;">HTTP Server Support (<code>wasi:http/incoming-handler@0.2.0</code>)</strong>'
+            f'<p style="margin:6px 0 4px;font-size:14px;color:#1d1d1f;">{http_summary}</p>'
+            f'<p style="margin:0;font-size:13px;color:#424245;">Quickstart build: <code>{build_cmd}</code></p></div>'
+            f'<a href="{qs_href}" style="display:inline-flex;align-items:center;padding:8px 15px;border-radius:980px;background:#0071e3;color:#fff;font-weight:600;font-size:13px;text-decoration:none;white-space:nowrap;">Try {lang_name} in 5-min Quickstart &rarr;</a>'
+            f'</div></div>\n'
+        )
+    elif slug == "index":
+        qs_banner_html = (
+            '<div class="qs-lang-banner" style="margin:0 0 22px;padding:16px 18px;border:1px solid rgba(0,113,227,0.28);border-radius:12px;background:#f4f9ff;">'
+            '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;">'
+            '<div><strong style="color:#004085;font-size:14px;">22 Languages + Grexie Pages — Verified End-to-End</strong>'
+            '<p style="margin:6px 0 0;font-size:14px;color:#1d1d1f;">20 languages plus Grexie Pages export <code>wasi:http/incoming-handler@0.2.0</code> directly; APL and Prolog run through verified cross-language IR HTTP wrappers (<code>--link</code>).</p></div>'
+            '<a href="/quickstart" style="display:inline-flex;align-items:center;padding:8px 15px;border-radius:980px;background:#0071e3;color:#fff;font-weight:600;font-size:13px;text-decoration:none;white-space:nowrap;">5-Minute Quickstart &rarr;</a>'
+            '</div></div>\n'
+        )
+
     return f"""<!doctype html>
-<html lang="en" id="top">
+<html lang="en-GB" id="top">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{html.escape(page_title)} · Solid</title>
+  <link rel="alternate" type="application/rss+xml" title="Solid Blog" href="https://solid.grexie.com/blog/rss.xml">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261224d">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261224d">
   <meta property="og:type" content="article">
@@ -490,7 +527,9 @@ def render_page(slug: str, md_path: Path) -> str:
         <img class="brand-mark-svg" src="/solid-mark.svg?v=20261224d" alt="" width="24" height="24">
         <span>Solid</span>
       </a>
+      <a class="catalog" href="/quickstart">Quickstart</a>
       <a class="catalog" href="/langs/">Language Compilers</a>
+      <a class="catalog" href="/blog/">Blog</a>
       <a class="raw" href="{raw_href}" type="text/markdown">
         <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-4-13-3 16"/></svg>
         <span>View </span>Markdown
@@ -524,12 +563,15 @@ def render_page(slug: str, md_path: Path) -> str:
         <div class="aside-links">{aside_back}</div>
       </aside>
       <article id="article">
-        {meta_html}{article_html}
+        {qs_banner_html}{meta_html}{article_html}
       </article>
     </div>
   </main>
   <footer class="measure">
-    <a href="/langs/">Solid Language Compilers (22 Languages)</a>
+    <a href="/quickstart">5-Minute Quickstart</a>
+    <a href="/langs/">Solid Language Compilers (22 Languages + Grexie Pages)</a>
+    <a href="/blog/">Solid Blog</a>
+    <a href="/blog/rss.xml">RSS</a>
     <a href="/runtime/#playground">Live Metered Sandbox</a>
     <a href="#top">Back to top ↑</a>
   </footer>

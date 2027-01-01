@@ -26,6 +26,59 @@ pub struct WasiUsage {
     pub exit: bool,
     pub args: bool,
     pub env: bool,
+    #[cfg_attr(feature = "plugin", serde(default))]
+    pub http_handler: bool,
+}
+
+/// Detected HTTP handler function in an `IrProgram` for `wasi:http/incoming-handler@0.2.0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpHandlerSpec {
+    pub func_id: FuncId,
+    /// 0 = `()`, 1 = `(path: String)`, 2 = `(method: String, path: String)`.
+    pub param_count: usize,
+    /// `true` when the handler returns `IrType::String` directly; `false` when it returns `Void`
+    /// and writes its response via stdout (e.g. COBOL `HANDLE-REQUEST` paragraph).
+    pub returns_string: bool,
+}
+
+impl IrProgram {
+    /// Detects an HTTP request handler function (`handle_request`, `handleRequest`, `HandleRequest`,
+    /// `http_handler`, or `serve_http`) so Solid compiles the component to export
+    /// `wasi:http/incoming-handler@0.2.0`.
+    pub fn find_http_handler(&self) -> Option<HttpHandlerSpec> {
+        for f in &self.functions {
+            let base = f
+                .name
+                .rsplit(['.', ':'])
+                .next()
+                .unwrap_or(&f.name);
+            let norm: String = base
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if !matches!(norm.as_str(), "handlerequest" | "httphandler" | "servehttp") {
+                continue;
+            }
+            if matches!(f.ret, IrType::String) {
+                let all_str = f.params.iter().all(|(_, t)| matches!(t, IrType::String));
+                if all_str && f.params.len() <= 2 {
+                    return Some(HttpHandlerSpec {
+                        func_id: f.id,
+                        param_count: f.params.len(),
+                        returns_string: true,
+                    });
+                }
+            } else if matches!(f.ret, IrType::Void | IrType::Undefined) && f.params.is_empty() {
+                return Some(HttpHandlerSpec {
+                    func_id: f.id,
+                    param_count: 0,
+                    returns_string: false,
+                });
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
