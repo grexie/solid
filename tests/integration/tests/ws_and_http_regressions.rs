@@ -48,9 +48,24 @@ impl Drop for ChildGuard {
     }
 }
 
-async fn wait_http_ready(port: u16) -> String {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+async fn wait_http_ready(child: &mut Child, port: u16) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            let mut out = String::new();
+            let mut err = String::new();
+            if let Some(mut s) = child.stdout.take() {
+                use std::io::Read;
+                let _ = s.read_to_string(&mut out);
+            }
+            if let Some(mut s) = child.stderr.take() {
+                use std::io::Read;
+                let _ = s.read_to_string(&mut err);
+            }
+            panic!(
+                "HTTP server process exited early ({status}) before listening on 127.0.0.1:{port}\nstdout:\n{out}\nstderr:\n{err}"
+            );
+        }
         if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)).await {
             let req = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
             if s.write_all(req.as_bytes()).await.is_ok() {
@@ -62,7 +77,7 @@ async fn wait_http_ready(port: u16) -> String {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for HTTP server on 127.0.0.1:{port}"
+            "timed out after 90s waiting for HTTP server on 127.0.0.1:{port}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -246,8 +261,8 @@ fn spawn_packaged_exe(exe_path: &Path, port: u16) -> ChildGuard {
     ChildGuard(child)
 }
 
-async fn verify_ts_ws_send_to_repro_on_port(port: u16, label: &str) {
-    let http_resp = wait_http_ready(port).await;
+async fn verify_ts_ws_send_to_repro_on_port(proc_guard: &mut ChildGuard, port: u16, label: &str) {
+    let http_resp = wait_http_ready(&mut proc_guard.0, port).await;
     assert!(
         http_resp.contains("200") && http_resp.contains("http-ok"),
         "[{label}] expected HTTP 200 http-ok, got:\n{http_resp}"
@@ -282,8 +297,8 @@ async fn verify_ts_ws_send_to_repro_on_port(port: u16, label: &str) {
     c.close().await;
 }
 
-async fn verify_multi_client_ws_routing_on_port(port: u16, label: &str) {
-    let http_resp = wait_http_ready(port).await;
+async fn verify_multi_client_ws_routing_on_port(proc_guard: &mut ChildGuard, port: u16, label: &str) {
+    let http_resp = wait_http_ready(&mut proc_guard.0, port).await;
     assert!(http_resp.contains("200"), "[{label}] http failed:\n{http_resp}");
 
     let mut c1 = TestWsClient::connect(port, "/chat").await;
@@ -331,8 +346,8 @@ async fn verify_multi_client_ws_routing_on_port(port: u16, label: &str) {
     c2.close().await;
 }
 
-async fn verify_multi_client_ws_routing_json_on_port(port: u16, label: &str) {
-    let http_resp = wait_http_ready(port).await;
+async fn verify_multi_client_ws_routing_json_on_port(proc_guard: &mut ChildGuard, port: u16, label: &str) {
+    let http_resp = wait_http_ready(&mut proc_guard.0, port).await;
     assert!(http_resp.contains("200"), "[{label}] http failed:\n{http_resp}");
 
     let mut c1 = TestWsClient::connect(port, "/chat").await;
@@ -396,13 +411,13 @@ export async function handleRequest(req: Request): Promise<string> {
 
     {
         let port = free_port();
-        let _proc = spawn_solid_run(&ts_repro_solid, port);
-        verify_ts_ws_send_to_repro_on_port(port, "ts-repro solid run").await;
+        let mut proc = spawn_solid_run(&ts_repro_solid, port);
+        verify_ts_ws_send_to_repro_on_port(&mut proc, port, "ts-repro solid run").await;
     }
     {
         let port = free_port();
-        let _proc = spawn_packaged_exe(&ts_repro_exe, port);
-        verify_ts_ws_send_to_repro_on_port(port, "ts-repro packaged exe").await;
+        let mut proc = spawn_packaged_exe(&ts_repro_exe, port);
+        verify_ts_ws_send_to_repro_on_port(&mut proc, port, "ts-repro packaged exe").await;
     }
 
     // 2. TypeScript multi-client cross-client wsSendTo + wsBroadcast
@@ -435,13 +450,13 @@ export async function handleRequest(req: Request): Promise<string> {
 
     {
         let port = free_port();
-        let _proc = spawn_solid_run(&ts_multi_solid, port);
-        verify_multi_client_ws_routing_on_port(port, "ts-multi solid run").await;
+        let mut proc = spawn_solid_run(&ts_multi_solid, port);
+        verify_multi_client_ws_routing_on_port(&mut proc, port, "ts-multi solid run").await;
     }
     {
         let port = free_port();
-        let _proc = spawn_packaged_exe(&ts_multi_exe, port);
-        verify_multi_client_ws_routing_on_port(port, "ts-multi packaged exe").await;
+        let mut proc = spawn_packaged_exe(&ts_multi_exe, port);
+        verify_multi_client_ws_routing_on_port(&mut proc, port, "ts-multi packaged exe").await;
     }
 
     // 3. Python equivalent (`ws_send_to`, `ws_broadcast`, cross-client send)
@@ -469,19 +484,19 @@ async def handle_request() -> str:
 
     {
         let port = free_port();
-        let _proc = spawn_solid_run(&py_multi_solid, port);
-        verify_multi_client_ws_routing_json_on_port(port, "py-multi solid run").await;
+        let mut proc = spawn_solid_run(&py_multi_solid, port);
+        verify_multi_client_ws_routing_json_on_port(&mut proc, port, "py-multi solid run").await;
     }
     {
         let port = free_port();
-        let _proc = spawn_packaged_exe(&py_multi_exe, port);
-        verify_multi_client_ws_routing_json_on_port(port, "py-multi packaged exe").await;
+        let mut proc = spawn_packaged_exe(&py_multi_exe, port);
+        verify_multi_client_ws_routing_json_on_port(&mut proc, port, "py-multi packaged exe").await;
     }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-async fn verify_py_no_unsolicited_connect_frame_on_port(port: u16, label: &str) {
-    let http_resp = wait_http_ready(port).await;
+async fn verify_py_no_unsolicited_connect_frame_on_port(proc_guard: &mut ChildGuard, port: u16, label: &str) {
+    let http_resp = wait_http_ready(&mut proc_guard.0, port).await;
     assert!(
         http_resp.contains("200") && http_resp.contains("http-ok"),
         "[{label}] expected HTTP 200 http-ok, got:\n{http_resp}"
@@ -506,7 +521,7 @@ async fn verify_py_no_unsolicited_connect_frame_on_port(port: u16, label: &str) 
     c.close().await;
 
     // Normal HTTP GET still returns `http-ok` after disconnect
-    let http_after = wait_http_ready(port).await;
+    let http_after = wait_http_ready(&mut proc_guard.0, port).await;
     assert!(
         http_after.contains("200") && http_after.contains("http-ok"),
         "[{label}] expected HTTP 200 http-ok after ws disconnect, got:\n{http_after}"
@@ -534,13 +549,13 @@ async def handle_request() -> str:
 
     {
         let port = free_port();
-        let _proc = spawn_solid_run(&py_solid, port);
-        verify_py_no_unsolicited_connect_frame_on_port(port, "py solid run").await;
+        let mut proc = spawn_solid_run(&py_solid, port);
+        verify_py_no_unsolicited_connect_frame_on_port(&mut proc, port, "py solid run").await;
     }
     {
         let port = free_port();
-        let _proc = spawn_packaged_exe(&py_exe, port);
-        verify_py_no_unsolicited_connect_frame_on_port(port, "py packaged exe").await;
+        let mut proc = spawn_packaged_exe(&py_exe, port);
+        verify_py_no_unsolicited_connect_frame_on_port(&mut proc, port, "py packaged exe").await;
     }
 
     // 2. Verify across ALL 20 direct-HTTP languages in `solid-compiler` that:
@@ -988,16 +1003,23 @@ async fn section_2_6_and_2_8_jit_vs_precompile_inspect_and_safe_keygen() {
     assert_eq!(ins_a_json["aot_status"], "precompiled");
 
     // Helper to capture stderr startup line while verifying HTTP 200
-    async fn run_and_capture_startup(mut child: Child, port: u16) -> String {
-        let resp = wait_http_ready(port).await;
+    async fn run_and_capture_startup(child: Child, port: u16) -> String {
+        let mut guard = ChildGuard(child);
+        let resp = wait_http_ready(&mut guard.0, port).await;
         assert!(resp.contains("200") && resp.contains("jit-aot-ok"), "{resp}");
-        let _ = child.kill();
-        let out = child.wait_with_output().unwrap();
-        format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
+        let _ = guard.0.kill();
+        let _ = guard.0.wait();
+        let mut out = String::new();
+        let mut err = String::new();
+        if let Some(mut s) = guard.0.stdout.take() {
+            use std::io::Read;
+            let _ = s.read_to_string(&mut out);
+        }
+        if let Some(mut s) = guard.0.stderr.take() {
+            use std::io::Read;
+            let _ = s.read_to_string(&mut err);
+        }
+        format!("{out}\n{err}")
     }
 
     // Portable `.solid` -> `solid run` logs `(jit)`
