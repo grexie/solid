@@ -458,6 +458,7 @@ async fn main() -> Result<()> {
                     epoch_ms,
                     max_memory,
                     bind,
+                    sandbox,
                     debug_addr,
                     debug_token,
                 )
@@ -677,7 +678,9 @@ pub(crate) fn attach_optional_extensions(
 
     #[cfg(feature = "db")]
     if !native_supplied.contains("solid:db/store@0.1.0") {
-        let provider = match std::env::var("SOLID_DB_PATH").ok().filter(|s| !s.is_empty()) {
+        // Under `--sandbox`, strictly ignore `SOLID_DB_PATH` and force an ephemeral in-memory
+        // SQLite database so untrusted components can never open or mutate a host DB (`SOLID-007`).
+        let provider = match resolve_cli_db_path(sandbox, std::env::var("SOLID_DB_PATH").ok()) {
             Some(path) => solid_db::SqliteDbProvider::open(path)
                 .expect("failed to open SOLID_DB_PATH sqlite database"),
             None => solid_db::SqliteDbProvider::in_memory()
@@ -727,7 +730,15 @@ pub(crate) fn attach_optional_extensions(
     }
 }
 
-fn build_cli_supervisor(engine: SolidEngine, sandbox: bool) -> Supervisor {
+pub(crate) fn resolve_cli_db_path(sandbox: bool, env_db_path: Option<String>) -> Option<String> {
+    if sandbox {
+        None
+    } else {
+        env_db_path.filter(|s| !s.trim().is_empty())
+    }
+}
+
+pub(crate) fn build_cli_supervisor(engine: SolidEngine, sandbox: bool) -> Supervisor {
     if sandbox {
         Supervisor::new_with_ceiling(engine, solid_core::CapabilityCeiling::sandboxed())
     } else {
@@ -735,7 +746,7 @@ fn build_cli_supervisor(engine: SolidEngine, sandbox: bool) -> Supervisor {
     }
 }
 
-fn build_cli_metering(
+pub(crate) fn build_cli_metering(
     fuel: Option<u64>,
     timeout_ms: Option<u64>,
     epoch_ms: Option<u64>,
@@ -1099,6 +1110,62 @@ async fn cmd_run(
     handle_outcome(&report.outcome)
 }
 
+fn build_pages_worker_spec(
+    component: wasmtime::component::Component,
+    site: &solid_compiler::CompiledPagesSite,
+    sandbox: bool,
+    fuel: Option<u64>,
+    timeout_ms: Option<u64>,
+    max_memory: Option<usize>,
+) -> Result<WorkerSpec> {
+    let mut public_files = BTreeMap::new();
+    for (k, v) in &site.vfs_files {
+        public_files.insert(k.clone(), bytes::Bytes::from(v.clone()));
+    }
+    let mut mounts = vec![solid_core::MountEntry::new(
+        "/public",
+        Arc::new(solid_core::EmbeddedFs::from_files(public_files)),
+        true,
+    )];
+    // Under `--sandbox`, never mount host directories or expose host env vars (`SOLID-007`).
+    if !sandbox {
+        if let Ok(host_fs) = solid_core::HostDirFs::new(&site.project_root, false) {
+            mounts.push(solid_core::MountEntry::new(
+                "/content",
+                Arc::new(host_fs),
+                false,
+            ));
+        }
+    }
+    let env_vars = if sandbox {
+        Vec::new()
+    } else {
+        std::env::vars().collect()
+    };
+    let mut spec = WorkerSpec::from_component(component)
+        .with_args(vec![site.artifact_name.clone()])
+        .with_env(env_vars)
+        .with_fs_policy(FsPolicy::MountTable(mounts))
+        .with_net_policy(NetPolicy::Deny);
+    if sandbox {
+        spec = spec.with_state_init(|st| {
+            st.insert_extension(solid_native_host::WorkerNativePolicy::new(
+                solid_native_host::NativePolicy::Deny,
+            ));
+        });
+    }
+    if let Some(f) = fuel {
+        spec = spec.with_fuel(f);
+    }
+    if let Some(ms) = timeout_ms {
+        spec = spec.with_timeout(Duration::from_millis(ms));
+    }
+    if let Some(mem) = max_memory {
+        spec = spec.with_max_memory_bytes(mem);
+    }
+    Ok(spec)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_run_pages_watched(
     plugin_host: Arc<plugins::PluginHost>,
@@ -1109,6 +1176,7 @@ async fn cmd_run_pages_watched(
     epoch_ms: Option<u64>,
     max_memory: Option<usize>,
     bind: String,
+    sandbox: bool,
     debug_addr: Option<String>,
     debug_token: Option<String>,
 ) -> Result<()> {
@@ -1129,18 +1197,11 @@ async fn cmd_run_pages_watched(
         .with_context(|| format!("failed to compile Grexie Pages site '{}'", input.display()))?;
     let mut snapshot = snapshot_pages_dir(&last_good.project_root, &last_good.watched_files);
 
-    let epoch_interval = epoch_ms
-        .or_else(|| timeout_ms.map(|_| 10))
-        .map(Duration::from_millis);
-    let metering = MeteringConfig {
-        fuel,
-        epoch_interval,
-        max_memory_bytes: max_memory,
-    };
+    let metering = build_cli_metering(fuel, timeout_ms, epoch_ms, max_memory, sandbox);
     let engine = SolidEngine::new(metering)?;
-    let supervisor = Supervisor::new_root(engine.clone());
+    let supervisor = build_cli_supervisor(engine.clone(), sandbox);
     let _debug_srv = maybe_start_debug_server(&supervisor, debug_addr, debug_token).await?;
-    attach_optional_extensions(&supervisor, UiModeArg::Cli, false);
+    attach_optional_extensions(&supervisor, UiModeArg::Cli, sandbox);
 
     let component = engine.compile_component(&pages_server_wasm)?;
     let addr: SocketAddr = bind
@@ -1148,37 +1209,14 @@ async fn cmd_run_pages_watched(
         .with_context(|| format!("invalid bind address '{bind}'"))?;
 
     let build_pages_spec = |site: &solid_compiler::CompiledPagesSite| -> Result<WorkerSpec> {
-        let mut public_files = BTreeMap::new();
-        for (k, v) in &site.vfs_files {
-            public_files.insert(k.clone(), bytes::Bytes::from(v.clone()));
-        }
-        let mut mounts = vec![solid_core::MountEntry::new(
-            "/public",
-            Arc::new(solid_core::EmbeddedFs::from_files(public_files)),
-            true,
-        )];
-        if let Ok(host_fs) = solid_core::HostDirFs::new(&site.project_root, false) {
-            mounts.push(solid_core::MountEntry::new(
-                "/content",
-                Arc::new(host_fs),
-                false,
-            ));
-        }
-        let mut spec = WorkerSpec::from_component(component.clone())
-            .with_args(vec![site.artifact_name.clone()])
-            .with_env(std::env::vars().collect())
-            .with_fs_policy(FsPolicy::MountTable(mounts))
-            .with_net_policy(NetPolicy::Deny);
-        if let Some(f) = fuel {
-            spec = spec.with_fuel(f);
-        }
-        if let Some(ms) = timeout_ms {
-            spec = spec.with_timeout(Duration::from_millis(ms));
-        }
-        if let Some(mem) = max_memory {
-            spec = spec.with_max_memory_bytes(mem);
-        }
-        Ok(spec)
+        build_pages_worker_spec(
+            component.clone(),
+            site,
+            sandbox,
+            fuel,
+            timeout_ms,
+            max_memory,
+        )
     };
 
     let spec = build_pages_spec(&last_good)?;
@@ -1197,11 +1235,19 @@ async fn cmd_run_pages_watched(
         return Ok(());
     }
 
-    eprintln!(
-        "solid: watching '{}' ({} file(s); live admin edits write to local directory) — press Ctrl-C to stop",
-        last_good.project_root.display(),
-        snapshot.len()
-    );
+    if sandbox {
+        eprintln!(
+            "solid: watching '{}' ({} file(s); sandboxed read-only mode) — press Ctrl-C to stop",
+            last_good.project_root.display(),
+            snapshot.len()
+        );
+    } else {
+        eprintln!(
+            "solid: watching '{}' ({} file(s); live admin edits write to local directory) — press Ctrl-C to stop",
+            last_good.project_root.display(),
+            snapshot.len()
+        );
+    }
 
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
@@ -3348,5 +3394,103 @@ mod tests {
         assert!(matches!(spec.net_policy, NetPolicy::Deny));
         let rep = sup.run_component(spec).await.unwrap();
         assert_eq!(rep.outcome, WorkerOutcome::Completed);
+    }
+
+    #[test]
+    fn solid_007_sandbox_ignores_solid_db_path_and_forces_in_memory_db() {
+        assert_eq!(
+            resolve_cli_db_path(true, Some("/tmp/host-secret.sqlite".to_string())),
+            None,
+            "--sandbox must ignore SOLID_DB_PATH and force ephemeral in-memory SQLite"
+        );
+        assert_eq!(
+            resolve_cli_db_path(false, Some("/tmp/host.sqlite".to_string())),
+            Some("/tmp/host.sqlite".to_string())
+        );
+        assert_eq!(resolve_cli_db_path(false, Some("   ".to_string())), None);
+
+        // Verify attach_optional_extensions(..., sandbox=true) does NOT open or create the file
+        // pointed to by SOLID_DB_PATH (pointing to a non-existent directory guarantees SqliteDbProvider::open
+        // would panic if sandbox failed to ignore SOLID_DB_PATH).
+        let bogus_db = std::env::temp_dir()
+            .join(format!("solid_007_nonexistent_dir_{}", std::process::id()))
+            .join("never_opened.sqlite");
+        let prev = std::env::var_os("SOLID_DB_PATH");
+        std::env::set_var("SOLID_DB_PATH", &bogus_db);
+
+        let metering = build_cli_metering(None, None, None, None, true);
+        let engine = SolidEngine::new(metering).unwrap();
+        let sup = build_cli_supervisor(engine, true);
+        attach_optional_extensions(&sup, UiModeArg::Cli, true);
+
+        match prev {
+            Some(v) => std::env::set_var("SOLID_DB_PATH", v),
+            None => std::env::remove_var("SOLID_DB_PATH"),
+        }
+        assert!(
+            !bogus_db.exists(),
+            "sandboxed attach_optional_extensions must never touch host SOLID_DB_PATH"
+        );
+    }
+
+    #[test]
+    fn solid_007_pages_sandbox_blocks_host_fs_and_host_env() {
+        let tmp = std::env::temp_dir().join(format!("solid_007_pages_sb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let metering = build_cli_metering(None, None, None, None, true);
+        let engine = SolidEngine::new(metering).unwrap();
+        let sup = build_cli_supervisor(engine.clone(), true);
+        let min_comp: &[u8] = b"\x00asm\x0d\x00\x01\x00";
+        let comp = engine.compile_component(min_comp).unwrap();
+
+        let mut vfs_files = BTreeMap::new();
+        vfs_files.insert("index.html".to_string(), b"<h1>hi</h1>".to_vec());
+        let site = solid_compiler::CompiledPagesSite {
+            artifact_name: "demo-pages".to_string(),
+            project_root: tmp.clone(),
+            manifest: None,
+            page_count: 1,
+            vfs_files,
+            watched_files: Vec::new(),
+        };
+
+        // Under --sandbox: zero host env, zero host-backed mounts (only ro /public EmbeddedFs),
+        // NetPolicy::Deny, and passes CapabilityCeiling::sandboxed() validation!
+        let sb_spec = build_pages_worker_spec(comp.clone(), &site, true, None, None, None).unwrap();
+        assert!(sb_spec.env.is_empty(), "--pages --sandbox must expose empty env");
+        assert!(matches!(sb_spec.net_policy, NetPolicy::Deny));
+        match &sb_spec.fs_policy {
+            FsPolicy::MountTable(entries) => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].target, "/public");
+                assert!(entries[0].readonly);
+                assert!(
+                    entries.iter().all(|e| !e.fs.is_host_backed()),
+                    "--pages --sandbox must never mount HostDirFs"
+                );
+            }
+            other => panic!("expected MountTable with only EmbeddedFs /public, got {other:?}"),
+        }
+        assert!(
+            sup.ceiling().validate_worker(&sb_spec).is_ok(),
+            "sandboxed pages spec must satisfy CapabilityCeiling::sandboxed()"
+        );
+
+        // Contrast: without --sandbox, /content HostDirFs is mounted (and would be rejected by sandboxed ceiling).
+        let unsb_spec = build_pages_worker_spec(comp, &site, false, None, None, None).unwrap();
+        match &unsb_spec.fs_policy {
+            FsPolicy::MountTable(entries) => {
+                assert!(entries.iter().any(|e| e.target == "/content" && e.fs.is_host_backed()));
+            }
+            other => panic!("expected MountTable, got {other:?}"),
+        }
+        assert!(
+            sup.ceiling().validate_worker(&unsb_spec).is_err(),
+            "unsandboxed pages spec with HostDirFs must be rejected by sandboxed ceiling"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

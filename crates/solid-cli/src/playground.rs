@@ -39,8 +39,11 @@ const RATE_LIMIT_MAX_REQ: usize = 45;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_TRACKED_IPS: usize = 4096;
 const MAX_INNER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 256 * 1024;
 const INNER_FORWARD_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PLAYGROUND_HTTP_CONNS: usize = 256;
+const DOM_START_MARKER: &str = "__SOLID_DOM_START__";
+const DOM_END_MARKER: &str = "__SOLID_DOM_END__";
 
 #[derive(Debug, Deserialize)]
 pub struct PlaygroundCompileRequest {
@@ -537,18 +540,7 @@ impl PlaygroundHost {
         let stderr = truncate_utf8(&report.stderr, MAX_OUTPUT_BYTES);
 
         // Extract portable DOM HTML block if emitted by the UI example.
-        let (stdout, dom_html) = if let (Some(s), Some(e)) = (
-            raw_stdout.find("__SOLID_DOM_START__"),
-            raw_stdout.find("__SOLID_DOM_END__"),
-        ) {
-            let before = raw_stdout[..s].trim().to_string();
-            let html = raw_stdout[s + "__SOLID_DOM_START__".len()..e]
-                .trim()
-                .to_string();
-            (before, Some(html))
-        } else {
-            (raw_stdout, None)
-        };
+        let (stdout, dom_html) = extract_dom_html(&raw_stdout);
 
         let outcome = match report.outcome {
             WorkerOutcome::Completed => "Completed".to_string(),
@@ -763,29 +755,42 @@ fn truncate_utf8(bytes: &[u8], max: usize) -> String {
     }
 }
 
-async fn run_synthetic_http_component(
-    supervisor: &Supervisor,
-    spec: WorkerSpec,
+fn extract_dom_html(raw_stdout: &str) -> (String, Option<String>) {
+    if let Some(s) = raw_stdout.find(DOM_START_MARKER) {
+        let content_start = s + DOM_START_MARKER.len();
+        if let Some(rel_e) = raw_stdout[content_start..].find(DOM_END_MARKER) {
+            let before = raw_stdout[..s].trim().to_string();
+            let html = raw_stdout[content_start..content_start + rel_e]
+                .trim()
+                .to_string();
+            return (before, Some(html));
+        }
+    }
+    (raw_stdout.to_string(), None)
+}
+
+async fn read_bounded_loopback_http(
+    addr: SocketAddr,
     path: &str,
-) -> Result<(u16, String, Duration, Option<u64>)> {
-    let started = Instant::now();
-    // Run on a temporary ephemeral localhost bind? No! Zero sockets:
-    // Use `serve_http` only? Even better: drive `ProxyPre` in-process with `hyper::Request<Full<Bytes>>`!
-    // Wait: `solid-core` exposes `Supervisor::serve_http`, or we can invoke via ephemeral loopback ONLY
-    // or directly construct a `Store`? Since `build_linker` / `build_store` are internal to `solid-core`,
-    // binding an ephemeral `127.0.0.1:0` in-memory loopback for 1 request takes <1ms — OR even cleaner,
-    // let's bind `127.0.0.1:0` inside the same process, issue 1 GET, and immediately shut down!
-    let srv = supervisor.serve_http(spec.clone(), "127.0.0.1:0".parse()?).await?;
-    let addr = srv.local_addr();
-    let mut stream = tokio::net::TcpStream::connect(addr).await?;
+    max_bytes: usize,
+) -> Result<(u16, String)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await?;
     let raw_req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     stream.write_all(raw_req.as_bytes()).await?;
     let mut resp_buf = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_millis(500), stream.read_to_end(&mut resp_buf)).await;
-    srv.shutdown().await;
+    let _ = tokio::time::timeout(
+        Duration::from_millis(500),
+        (&mut stream)
+            .take((max_bytes + 1) as u64)
+            .read_to_end(&mut resp_buf),
+    )
+    .await;
+    let truncated = resp_buf.len() > max_bytes;
+    if truncated {
+        resp_buf.truncate(max_bytes);
+    }
 
-    let elapsed = started.elapsed();
     let text = String::from_utf8_lossy(&resp_buf);
     let (header_str, raw_body) = text
         .split_once("\r\n\r\n")
@@ -799,11 +804,29 @@ async fn run_synthetic_http_component(
     let is_chunked = header_str
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked");
-    let body = if is_chunked {
+    let mut body = if is_chunked {
         String::from_utf8_lossy(&decode_chunked(raw_body.as_bytes())).into_owned()
     } else {
         raw_body.to_string()
     };
+    if truncated {
+        body.push_str("\n... [response truncated]");
+    }
+    Ok((status, body))
+}
+
+async fn run_synthetic_http_component(
+    supervisor: &Supervisor,
+    spec: WorkerSpec,
+    path: &str,
+) -> Result<(u16, String, Duration, Option<u64>)> {
+    let started = Instant::now();
+    let srv = supervisor.serve_http(spec.clone(), "127.0.0.1:0".parse()?).await?;
+    let addr = srv.local_addr();
+    let res = read_bounded_loopback_http(addr, path, MAX_BODY_BYTES).await;
+    srv.shutdown().await;
+    let (status, body) = res?;
+    let elapsed = started.elapsed();
     Ok((status, body, elapsed, None))
 }
 
@@ -1187,6 +1210,79 @@ mod tests {
         assert!(
             err.to_string().contains("exceeded"),
             "expected size limit error, got: {err}"
+        );
+        let _ = srv.await;
+    }
+
+    #[test]
+    fn solid_007_extract_dom_html_never_panics_on_reversed_markers() {
+        // Reversed markers previously panicked with slice index start > end.
+        let reversed = "__SOLID_DOM_END__ payload __SOLID_DOM_START__";
+        let (out, dom) = extract_dom_html(reversed);
+        assert_eq!(out, reversed);
+        assert_eq!(dom, None);
+
+        // End marker before start followed by valid end marker extracts only the inner block.
+        let mixed = "prefix __SOLID_DOM_END__ mid __SOLID_DOM_START__<div>ok</div>__SOLID_DOM_END__";
+        let (out2, dom2) = extract_dom_html(mixed);
+        assert_eq!(out2, "prefix __SOLID_DOM_END__ mid");
+        assert_eq!(dom2.as_deref(), Some("<div>ok</div>"));
+
+        // Normal well-formed markers.
+        let normal = "log line\n__SOLID_DOM_START__<p>hello</p>__SOLID_DOM_END__";
+        let (out3, dom3) = extract_dom_html(normal);
+        assert_eq!(out3, "log line");
+        assert_eq!(dom3.as_deref(), Some("<p>hello</p>"));
+
+        // Start marker without end marker.
+        let unterminated = "__SOLID_DOM_START__<p>unclosed";
+        let (out4, dom4) = extract_dom_html(unterminated);
+        assert_eq!(out4, unterminated);
+        assert_eq!(dom4, None);
+    }
+
+    #[tokio::test]
+    async fn solid_007_loopback_http_read_enforces_max_body_bytes() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = Vec::with_capacity(256);
+                let mut tmp = [0u8; 128];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req_buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n")
+                    .await;
+                let chunk = vec![b'X'; 64 * 1024];
+                for _ in 0..16 {
+                    if stream.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = stream.read(&mut tmp).await;
+            }
+        });
+
+        let (status, body) = read_bounded_loopback_http(addr, "/huge", MAX_BODY_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert!(
+            body.contains("[response truncated]"),
+            "oversized loopback response must be truncated at MAX_BODY_BYTES"
+        );
+        assert!(
+            body.len() <= MAX_BODY_BYTES + 64,
+            "response length {} exceeded cap {}",
+            body.len(),
+            MAX_BODY_BYTES
         );
         let _ = srv.await;
     }

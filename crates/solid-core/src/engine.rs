@@ -85,16 +85,34 @@ impl SolidEngine {
     /// - `epoch_interruption(false)` (no wall-clock non-determinism)
     /// - `memory_init_cow(false)` (deterministic instantiation fuel across platforms)
     /// - `cranelift_nan_canonicalization(true)` (defense-in-depth alongside integer-only gate)
+    /// - `cranelift_opt_level(OptLevel::None)` and `compiler_inlining(Inlining::No)` so Cranelift
+    ///   never runs e-graph GVN/CSE/LICM hoisting that can bloat native stack frames across calls
+    ///   and diverge across `x86_64` vs `aarch64` (`SOLID-002`)
     /// - Pinned WebAssembly proposal flags (`wasm_threads(false)`, `wasm_relaxed_simd(false)`, `wasm_simd(false)`)
     /// - Optional Wasmtime pooling allocator for parallel zero-JIT `.cwasm` execution
     pub fn new_chain_mode(chain_config: ChainConfig) -> SolidResult<Self> {
+        if chain_config.max_call_depth > 0 && chain_config.effective_max_call_depth() == 0 {
+            return Err(SolidError::EngineConfig(format!(
+                "max_wasm_stack ({}) is insufficient for even 1 worst-case frame under configured max_call_depth ({})",
+                chain_config.max_wasm_stack, chain_config.max_call_depth
+            )));
+        }
+
         let mut config = Config::new();
         config.wasm_component_model(true);
         config.consume_fuel(true);
         config.epoch_interruption(false);
         config.memory_init_cow(false);
         config.cranelift_nan_canonicalization(true);
-        config.cranelift_opt_level(wasmtime::OptLevel::Speed);
+        // Disable Cranelift e-graph GVN/CSE/LICM/alias-analysis passes and function inlining so
+        // native stack frames stay linear and strictly bounded by Wasm locals + params + operand
+        // stack on both x86_64 and aarch64 (SOLID-002).
+        config.cranelift_opt_level(wasmtime::OptLevel::None);
+        config.compiler_inlining(wasmtime::Inlining::No);
+        unsafe {
+            config.cranelift_flag_set("enable_licm", "false");
+            config.cranelift_flag_set("enable_alias_analysis", "false");
+        }
         config.cranelift_regalloc_algorithm(wasmtime::RegallocAlgorithm::Backtracking);
         // Disable host/Wasm backtraces in Chain Mode so trap strings are canonical and never
         // leak platform- or debug-symbol-dependent backtraces across consensus (Grok SOLID-002).

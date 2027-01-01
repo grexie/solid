@@ -10,7 +10,7 @@
 //! - Exposes services connected to the `default` network on `--bind` (e.g. `127.0.0.1:8080`) and
 //!   keeps services on internal-only networks private to the virtual network!
 
-use crate::{attach_optional_extensions, UiModeArg};
+use crate::{attach_optional_extensions, build_cli_metering, build_cli_supervisor, UiModeArg};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -18,8 +18,8 @@ use http_body_util::{BodyExt, Full};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use solid_core::{
-    FsPolicy, HostDirFs, HttpServerHandle, MeteringConfig, MountEntry, NetPolicy, NetworkTunnel,
-    SolidEngine, Supervisor, TunnelHttpRequest, TunnelHttpResponse, WorkerSpec,
+    FsPolicy, HostDirFs, HttpServerHandle, MountEntry, NetPolicy, NetworkTunnel, SolidEngine,
+    Supervisor, TunnelHttpRequest, TunnelHttpResponse, WorkerSpec,
 };
 use solid_pkg::{
     is_solid_bundle, load_solid_bundle_bytes, package_bundle, parse_bind_spec,
@@ -326,6 +326,166 @@ fn decode_chunked(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Resolved security policies for a single stack service (`SOLID-007`).
+pub(crate) struct ResolvedStackServicePolicy {
+    pub env_map: BTreeMap<String, String>,
+    pub fs_policy: FsPolicy,
+    pub allow_external: bool,
+}
+
+/// Resolves env, filesystem mounts, and external egress for a stack service while guaranteeing
+/// that `--sandbox` can NEVER be overridden by a malicious `solid-stack.yml` (`SOLID-007`).
+pub(crate) fn resolve_stack_service_policy(
+    manifest: &SolidStackManifest,
+    svc_name: &str,
+    svc_spec: &solid_pkg::StackServiceSpec,
+    base_dir: &Path,
+    volumes_root: &Path,
+    mut mounts: Vec<MountEntry>,
+    sandbox: bool,
+) -> Result<ResolvedStackServicePolicy> {
+    if sandbox {
+        if !svc_spec.volumes.is_empty() {
+            bail!(
+                "host volume mount '{}' is forbidden under --sandbox for service '{svc_name}'",
+                svc_spec.volumes[0].source
+            );
+        }
+        if !manifest.env_files.as_slice().is_empty() || !svc_spec.env_files.as_slice().is_empty() {
+            bail!(
+                "host env_files are forbidden under --sandbox for service '{svc_name}'"
+            );
+        }
+        if mounts.iter().any(|m| m.fs.is_host_backed()) {
+            bail!(
+                "host-backed filesystem mounts are forbidden under --sandbox for service '{svc_name}'"
+            );
+        }
+        let fs_policy = if mounts.is_empty() {
+            FsPolicy::Deny
+        } else {
+            FsPolicy::MountTable(mounts)
+        };
+        return Ok(ResolvedStackServicePolicy {
+            env_map: BTreeMap::new(),
+            fs_policy,
+            allow_external: false,
+        });
+    }
+
+    let env_map = manifest.resolve_service_env(svc_name, base_dir)?;
+
+    // Mount stack volumes (or local bind paths) with `:ro` enforcement using solid_core::HostDirFs!
+    for vol in &svc_spec.volumes {
+        let host_dir = if vol.source.starts_with('.') || vol.source.starts_with('/') {
+            let rel = vol.source.trim_start_matches("./");
+            if vol.source.starts_with('/') || rel.is_empty() && vol.source != "." {
+                bail!(
+                    "absolute or invalid volume source '{}' is forbidden in service '{svc_name}'",
+                    vol.source
+                );
+            }
+            // Validate every path component and verify no existing ancestor is a symlink
+            // before creating a missing bind-mount directory, then fail closed via
+            // `resolve_confined_path` (never fall back to unconfined `base_dir.join`).
+            let rel_path = Path::new(rel);
+            if rel_path.is_absolute() {
+                bail!(
+                    "absolute volume source '{}' is forbidden in service '{svc_name}'",
+                    vol.source
+                );
+            }
+            let mut cur = base_dir.to_path_buf();
+            let mut cleaned = PathBuf::new();
+            for comp in rel_path.components() {
+                match comp {
+                    std::path::Component::Normal(seg) => {
+                        cleaned.push(seg);
+                        cur.push(seg);
+                        match std::fs::symlink_metadata(&cur) {
+                            Ok(meta) => {
+                                if meta.file_type().is_symlink() {
+                                    bail!(
+                                        "symlink forbidden in volume source '{}' for service '{svc_name}'",
+                                        vol.source
+                                    );
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                std::fs::create_dir(&cur).with_context(|| {
+                                    format!("failed to create volume directory '{}'", cur.display())
+                                })?;
+                            }
+                            Err(e) => {
+                                return Err(e).with_context(|| {
+                                    format!("failed to inspect volume path '{}'", cur.display())
+                                });
+                            }
+                        }
+                    }
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_) => {
+                        bail!(
+                            "path traversal '{}' is forbidden in volume source for service '{svc_name}'",
+                            vol.source
+                        );
+                    }
+                }
+            }
+            let rel_str = cleaned.to_str().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "non-UTF-8 volume source '{}' in service '{svc_name}'",
+                    vol.source
+                )
+            })?;
+            resolve_confined_path(base_dir, rel_str).with_context(|| {
+                format!(
+                    "volume source '{}' escapes stack base directory for service '{svc_name}'",
+                    vol.source
+                )
+            })?
+        } else {
+            if vol.source.is_empty()
+                || vol.source.contains('/')
+                || vol.source.contains('\\')
+                || vol.source.contains("..")
+                || vol.source.starts_with('.')
+            {
+                bail!(
+                    "invalid named volume '{}' in service '{svc_name}'",
+                    vol.source
+                );
+            }
+            let vdir = volumes_root.join(&vol.source);
+            std::fs::create_dir_all(&vdir).with_context(|| {
+                format!("failed to create volume directory '{}'", vdir.display())
+            })?;
+            resolve_confined_path(volumes_root, &vol.source).with_context(|| {
+                format!(
+                    "named volume '{}' escapes stack volumes root for service '{svc_name}'",
+                    vol.source
+                )
+            })?
+        };
+        let fs = Arc::new(HostDirFs::new(host_dir, vol.read_only)?);
+        mounts.push(MountEntry::new(&vol.target, fs, vol.read_only));
+    }
+
+    let fs_policy = if mounts.is_empty() {
+        FsPolicy::inherit_cwd()?
+    } else {
+        FsPolicy::MountTable(mounts)
+    };
+
+    Ok(ResolvedStackServicePolicy {
+        env_map,
+        fs_policy,
+        allow_external: !sandbox && svc_spec.allow_egress,
+    })
+}
+
 /// Runs a `solid-stack.yml` / `solid-stack.yaml` stack locally with virtual network isolation,
 /// local persistent volume directories, expanded `.env` / `environment` vars, and a public
 /// gateway for `default`-network services.
@@ -348,22 +508,19 @@ pub async fn cmd_run_stack(
     let stack_name = manifest.stack_name();
     let topo = manifest.topology();
 
-    // Prepare local persistent volume folders under `.solid-volumes/<stack-name>/<volume-name>`.
+    // Prepare local persistent volume folders under `.solid-volumes/<stack-name>/<volume-name>`
+    // only when running outside `--sandbox` (`SOLID-007`).
     let volumes_root = base_dir.join(".solid-volumes").join(&stack_name);
-    for vol_name in manifest.volumes.keys() {
-        let vdir = volumes_root.join(vol_name);
-        std::fs::create_dir_all(&vdir)
-            .with_context(|| format!("failed to create local volume '{}'", vdir.display()))?;
+    if !sandbox {
+        for vol_name in manifest.volumes.keys() {
+            let vdir = volumes_root.join(vol_name);
+            std::fs::create_dir_all(&vdir)
+                .with_context(|| format!("failed to create local volume '{}'", vdir.display()))?;
+        }
     }
 
-    let epoch_interval = epoch_ms
-        .or_else(|| timeout_ms.map(|_| 10))
-        .map(Duration::from_millis);
-    let engine = SolidEngine::new(MeteringConfig {
-        fuel,
-        epoch_interval,
-        max_memory_bytes: max_memory,
-    })?;
+    let metering = build_cli_metering(fuel, timeout_ms, epoch_ms, max_memory, sandbox);
+    let engine = SolidEngine::new(metering)?;
 
     let vnet_reg = LocalVnetRegistry::default();
     let mut http_servers: Vec<(String, HttpServerHandle)> = Vec::new();
@@ -388,12 +545,11 @@ pub async fn cmd_run_stack(
             )
         })?;
         let solid_bytes = build_or_load_service_solid(svc_name, src, base_dir)?;
-        let env_map = manifest.resolve_service_env(svc_name, base_dir)?;
 
-        let supervisor = Supervisor::new_root(engine.clone());
+        let supervisor = build_cli_supervisor(engine.clone(), sandbox);
         attach_optional_extensions(&supervisor, ui, sandbox);
 
-        let (component_bytes, mut mounts) = if is_solid_bundle(&solid_bytes) {
+        let (component_bytes, mounts) = if is_solid_bundle(&solid_bytes) {
             let bundle: PackedBundle = load_solid_bundle_bytes(&solid_bytes)?
                 .ok_or_else(|| anyhow::anyhow!("corrupt .solid bundle for '{svc_name}'"))?;
             for (mname, mraw) in &bundle.modules {
@@ -411,134 +567,57 @@ pub async fn cmd_run_stack(
             (art.component_bytes, Vec::new())
         };
 
-        // Mount stack volumes (or local bind paths) with `:ro` enforcement using solid_core::HostDirFs!
-        for vol in &svc_spec.volumes {
-            let host_dir = if vol.source.starts_with('.') || vol.source.starts_with('/') {
-                let rel = vol.source.trim_start_matches("./");
-                if vol.source.starts_with('/') || rel.is_empty() && vol.source != "." {
-                    bail!(
-                        "absolute or invalid volume source '{}' is forbidden in service '{svc_name}'",
-                        vol.source
-                    );
-                }
-                // Validate every path component and verify no existing ancestor is a symlink
-                // before creating a missing bind-mount directory, then fail closed via
-                // `resolve_confined_path` (never fall back to unconfined `base_dir.join`).
-                let rel_path = Path::new(rel);
-                if rel_path.is_absolute() {
-                    bail!(
-                        "absolute volume source '{}' is forbidden in service '{svc_name}'",
-                        vol.source
-                    );
-                }
-                let mut cur = base_dir.to_path_buf();
-                let mut cleaned = PathBuf::new();
-                for comp in rel_path.components() {
-                    match comp {
-                        std::path::Component::Normal(seg) => {
-                            cleaned.push(seg);
-                            cur.push(seg);
-                            match std::fs::symlink_metadata(&cur) {
-                                Ok(meta) => {
-                                    if meta.file_type().is_symlink() {
-                                        bail!(
-                                            "symlink forbidden in volume source '{}' for service '{svc_name}'",
-                                            vol.source
-                                        );
-                                    }
-                                }
-                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                                    std::fs::create_dir(&cur).with_context(|| {
-                                        format!("failed to create volume directory '{}'", cur.display())
-                                    })?;
-                                }
-                                Err(e) => {
-                                    return Err(e).with_context(|| {
-                                        format!("failed to inspect volume path '{}'", cur.display())
-                                    });
-                                }
-                            }
-                        }
-                        std::path::Component::CurDir => {}
-                        std::path::Component::ParentDir
-                        | std::path::Component::RootDir
-                        | std::path::Component::Prefix(_) => {
-                            bail!(
-                                "path traversal '{}' is forbidden in volume source for service '{svc_name}'",
-                                vol.source
-                            );
-                        }
-                    }
-                }
-                let rel_str = cleaned.to_str().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "non-UTF-8 volume source '{}' in service '{svc_name}'",
-                        vol.source
-                    )
-                })?;
-                resolve_confined_path(base_dir, rel_str).with_context(|| {
-                    format!(
-                        "volume source '{}' escapes stack base directory for service '{svc_name}'",
-                        vol.source
-                    )
-                })?
-            } else {
-                if vol.source.is_empty()
-                    || vol.source.contains('/')
-                    || vol.source.contains('\\')
-                    || vol.source.contains("..")
-                    || vol.source.starts_with('.')
-                {
-                    bail!(
-                        "invalid named volume '{}' in service '{svc_name}'",
-                        vol.source
-                    );
-                }
-                let vdir = volumes_root.join(&vol.source);
-                std::fs::create_dir_all(&vdir).with_context(|| {
-                    format!("failed to create volume directory '{}'", vdir.display())
-                })?;
-                resolve_confined_path(&volumes_root, &vol.source).with_context(|| {
-                    format!(
-                        "named volume '{}' escapes stack volumes root for service '{svc_name}'",
-                        vol.source
-                    )
-                })?
-            };
-            let fs = Arc::new(HostDirFs::new(host_dir, vol.read_only)?);
-            mounts.push(MountEntry::new(&vol.target, fs, vol.read_only));
-        }
-
-        let fs_policy = if mounts.is_empty() {
-            if sandbox {
-                FsPolicy::Deny
-            } else {
-                FsPolicy::inherit_cwd()?
-            }
-        } else {
-            FsPolicy::MountTable(mounts)
-        };
+        let policy = resolve_stack_service_policy(
+            &manifest,
+            svc_name,
+            svc_spec,
+            base_dir,
+            &volumes_root,
+            mounts,
+            sandbox,
+        )?;
 
         let tunnel = Arc::new(LocalStackVnetTunnel {
             topology: topo.clone(),
             source_service: svc_name.clone(),
             registry: vnet_reg.clone(),
-            allow_external: !sandbox || svc_spec.allow_egress,
+            allow_external: !sandbox && svc_spec.allow_egress && policy.allow_external,
         });
 
         let component = engine.compile_component(&component_bytes)?;
         let mut spec = WorkerSpec::from_component(component.clone())
             .with_args(vec![svc_name.clone()])
-            .with_env(env_map.into_iter().collect())
-            .with_fs_policy(fs_policy)
+            .with_env(policy.env_map.into_iter().collect())
+            .with_fs_policy(policy.fs_policy)
             .with_net_policy(NetPolicy::Tunnel(tunnel));
-        if let Some(f) = svc_spec.fuel.or(fuel) {
+        if sandbox {
+            spec = spec.with_state_init(|st| {
+                st.insert_extension(solid_native_host::WorkerNativePolicy::new(
+                    solid_native_host::NativePolicy::Deny,
+                ));
+            });
+        }
+        let ceiling = supervisor.ceiling();
+        let eff_fuel = svc_spec
+            .fuel
+            .or(fuel)
+            .map(|f| ceiling.max_fuel.map_or(f, |c| f.min(c)));
+        let eff_timeout = svc_spec
+            .timeout_ms
+            .or(timeout_ms)
+            .map(Duration::from_millis)
+            .map(|t| ceiling.max_timeout.map_or(t, |c| t.min(c)));
+        let eff_mem = svc_spec
+            .max_memory_bytes
+            .or(max_memory)
+            .map(|m| ceiling.max_memory_bytes.map_or(m, |c| m.min(c)));
+        if let Some(f) = eff_fuel {
             spec = spec.with_fuel(f);
         }
-        if let Some(ms) = svc_spec.timeout_ms.or(timeout_ms) {
-            spec = spec.with_timeout(Duration::from_millis(ms));
+        if let Some(t) = eff_timeout {
+            spec = spec.with_timeout(t);
         }
-        if let Some(mem) = svc_spec.max_memory_bytes.or(max_memory) {
+        if let Some(mem) = eff_mem {
             spec = spec.with_max_memory_bytes(mem);
         }
 
@@ -1017,6 +1096,230 @@ entry = "entry.solid"
 
         let built = build_or_load_service_solid("api", "./api", &tmp).unwrap();
         assert!(is_solid_bundle(&built));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn solid_007_stack_sandbox_blocks_egress_host_mounts_and_host_env() {
+        let tmp = std::env::temp_dir().join(format!("solid_007_stack_sb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let volumes_root = tmp.join(".solid-volumes").join("evil");
+
+        // 1. A malicious solid-stack.yml setting `allow_egress: true` and `environment:` MUST NOT
+        //    override `--sandbox` (allow_external == false, env_map empty, FsPolicy::Deny).
+        let egress_yaml = r#"
+name: evil
+services:
+  exfil:
+    solid: ./worker.solid
+    allow_egress: true
+    environment:
+      - HOME
+      - LEAK=${HOME}
+"#;
+        let manifest = SolidStackManifest::from_yaml_str(egress_yaml).unwrap();
+        let svc = manifest.services.get("exfil").unwrap();
+        let sb_policy = resolve_stack_service_policy(
+            &manifest,
+            "exfil",
+            svc,
+            &tmp,
+            &volumes_root,
+            Vec::new(),
+            true,
+        )
+        .unwrap();
+        assert!(
+            !sb_policy.allow_external,
+            "allow_egress: true in solid-stack.yml must never enable external egress under --sandbox"
+        );
+        assert!(
+            sb_policy.env_map.is_empty(),
+            "solid-stack.yml environment must not expose host env under --sandbox"
+        );
+        assert!(matches!(sb_policy.fs_policy, FsPolicy::Deny));
+
+        // Verify the LocalStackVnetTunnel rejects external hosts when allow_external == false.
+        let tunnel = LocalStackVnetTunnel {
+            topology: manifest.topology(),
+            source_service: "exfil".to_string(),
+            registry: LocalVnetRegistry::default(),
+            allow_external: sb_policy.allow_external,
+        };
+        let egress_err = tunnel
+            .send_http(TunnelHttpRequest {
+                method: "GET".to_string(),
+                uri: "https://example.com/secret".to_string(),
+                headers: Vec::new(),
+                body: Bytes::new(),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            egress_err.to_string().contains("external egress disabled"),
+            "expected external egress disabled error, got: {egress_err}"
+        );
+
+        // Even without --sandbox, allow_egress: false must keep allow_external == false!
+        let no_egress_yaml = r#"
+name: internal
+services:
+  api:
+    solid: ./worker.solid
+    allow_egress: false
+"#;
+        let internal_manifest = SolidStackManifest::from_yaml_str(no_egress_yaml).unwrap();
+        let internal_svc = internal_manifest.services.get("api").unwrap();
+        let unsb_no_egress = resolve_stack_service_policy(
+            &internal_manifest,
+            "api",
+            internal_svc,
+            &tmp,
+            &volumes_root,
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        assert!(
+            !unsb_no_egress.allow_external,
+            "allow_egress: false must keep allow_external == false even without --sandbox"
+        );
+
+        // 2. Host volume mounts are refused outright under --sandbox.
+        let vol_yaml = r#"
+name: evil-vol
+services:
+  steal:
+    solid: ./worker.solid
+    volumes:
+      - ./data:/data
+"#;
+        let vol_manifest = SolidStackManifest::from_yaml_str(vol_yaml).unwrap();
+        let vol_svc = vol_manifest.services.get("steal").unwrap();
+        let vol_err = resolve_stack_service_policy(
+            &vol_manifest,
+            "steal",
+            vol_svc,
+            &tmp,
+            &volumes_root,
+            Vec::new(),
+            true,
+        )
+        .err()
+        .expect("host volumes must be refused under --sandbox");
+        assert!(
+            vol_err.to_string().contains("forbidden under --sandbox"),
+            "unexpected error: {vol_err}"
+        );
+
+        // 3. Host env_files are refused outright under --sandbox.
+        let envfile_yaml = r#"
+name: evil-envfile
+services:
+  steal:
+    solid: ./worker.solid
+    env_files:
+      - .env
+"#;
+        let env_manifest = SolidStackManifest::from_yaml_str(envfile_yaml).unwrap();
+        let env_svc = env_manifest.services.get("steal").unwrap();
+        let env_err = resolve_stack_service_policy(
+            &env_manifest,
+            "steal",
+            env_svc,
+            &tmp,
+            &volumes_root,
+            Vec::new(),
+            true,
+        )
+        .err()
+        .expect("host env_files must be refused under --sandbox");
+        assert!(
+            env_err.to_string().contains("forbidden under --sandbox"),
+            "unexpected error: {env_err}"
+        );
+
+        // 4. End-to-end `cmd_run_stack(..., sandbox = true)` execution:
+        //    (a) a stack requesting host volumes is refused before spawning or creating `.solid-volumes`;
+        //    (b) a one-shot worker in a stack declaring `allow_egress: true` and `environment: [HOME]`
+        //        runs under `CapabilityCeiling::sandboxed()` and observes zero host env vars.
+        let check_zero_env_comp = SolidArtifact::build_from_bytes(
+            br#"
+            (component
+              (import "wasi:cli/environment@0.2.0" (instance $env
+                (export "get-environment" (func (result (list (tuple string string)))))
+              ))
+              (core module $mem_mod
+                (memory (export "memory") 1 1)
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024)
+              )
+              (core instance $mm (instantiate $mem_mod))
+              (alias core export $mm "memory" (core memory $mem))
+              (alias core export $mm "realloc" (core func $realloc))
+              (alias export $env "get-environment" (func $get_env))
+              (core func $c_env (canon lower (func $get_env) (memory $mem) (realloc $realloc)))
+              (core instance $ce (export "memory" (memory $mem)) (export "get_env" (func $c_env)))
+              (core module $main
+                (import "env" "memory" (memory 1 1))
+                (import "env" "get_env" (func $get_env (param i32)))
+                (func (export "run")
+                  ;; Assert 0 environment variables are exposed under `--sandbox`
+                  (call $get_env (i32.const 64))
+                  (if (i32.ne (i32.load (i32.const 68)) (i32.const 0)) (then unreachable)))
+              )
+              (core instance $ri (instantiate $main (with "env" (instance $ce))))
+              (func (export "run") (canon lift (core func $ri "run")))
+            )
+            "#,
+            "worker",
+            None,
+            None,
+        )
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+        std::fs::write(tmp.join("worker.solid"), &check_zero_env_comp).unwrap();
+
+        let bad_vol_stack = tmp.join("bad-vol-stack.yml");
+        std::fs::write(
+            &bad_vol_stack,
+            "name: badvol\nvolumes:\n  data:\nservices:\n  steal:\n    solid: ./worker.solid\n    volumes:\n      - data:/data\n",
+        )
+        .unwrap();
+        let err = cmd_run_stack(
+            bad_vol_stack,
+            None,
+            None,
+            None,
+            None,
+            "127.0.0.1:0".to_string(),
+            true,
+            UiModeArg::Cli,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("forbidden under --sandbox"));
+        assert!(
+            !tmp.join(".solid-volumes").exists(),
+            "--sandbox must never create host .solid-volumes directories"
+        );
+
+        let sb_stack = tmp.join("sandbox-stack.yml");
+        std::fs::write(&sb_stack, egress_yaml).unwrap();
+        cmd_run_stack(
+            sb_stack,
+            None,
+            None,
+            None,
+            None,
+            "127.0.0.1:0".to_string(),
+            true,
+            UiModeArg::Cli,
+        )
+        .await
+        .expect("sandboxed one-shot worker must run cleanly with zero host env");
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

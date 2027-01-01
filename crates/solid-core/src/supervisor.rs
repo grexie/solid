@@ -2597,14 +2597,10 @@ fn add_supervisor_control_to_linker(linker: &mut Linker<WorkerState>) -> wasmtim
                         Ok((Ok(id),))
                     }
                     Err(e) => {
-                        // Refund child fuel back to parent on spawn failure.
+                        // Refund child fuel back to parent on spawn failure, keeping
+                        // `control.last_store_fuel` synchronized with `store.get_fuel()` (`SOLID-010`).
                         if let Some(cf) = child_fuel {
-                            if let Ok(rem) = store.get_fuel() {
-                                let _ = store.set_fuel(rem.saturating_add(cf));
-                            }
-                            store.data_mut().host_fuel_charged =
-                                store.data().host_fuel_charged.saturating_sub(cf);
-                            store.data_mut().out_of_fuel = false;
+                            refund_host_fuel(&mut store, cf);
                         }
                         Ok((Err(e.to_string()),))
                     }
@@ -4167,5 +4163,140 @@ mod tests {
         );
         let child_rep = child_handle.wait().await;
         assert_eq!(child_rep.outcome, WorkerOutcome::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn solid_010_failed_spawn_refund_updates_last_store_fuel() {
+        let engine = SolidEngine::new(MeteringConfig {
+            fuel: Some(100_000),
+            epoch_interval: None,
+            max_memory_bytes: None,
+        })
+        .unwrap();
+        let sup = Supervisor::new_root(engine).with_supervisor_control(true);
+
+        // 1. Direct unit check on refund_host_fuel: `control.last_store_fuel` stays synchronized
+        //    with `store.get_fuel()` immediately after debit + refund (even without a call_hook).
+        let ctrl = Arc::new(WorkerControl::new(Some(100_000), None));
+        let (_tx1, rx1) = mpsc::channel(4);
+        let (tx2, _rx2) = mpsc::channel(4);
+        let (mut store, _, _, _) = sup
+            .build_store(
+                &WorkerSpec::from_bytes(vec![]).with_fuel(100_000),
+                ctrl.clone(),
+                rx1,
+                tx2,
+            )
+            .unwrap();
+        {
+            use wasmtime::AsContextMut;
+            let mut ctx = store.as_context_mut();
+            consume_host_fuel(&mut ctx, 40_000).unwrap();
+            assert_eq!(ctx.get_fuel().unwrap(), 60_000);
+            assert_eq!(ctrl.last_store_fuel.load(Ordering::Acquire), 60_000);
+
+            refund_host_fuel(&mut ctx, 40_000);
+            assert_eq!(ctx.get_fuel().unwrap(), 100_000);
+            assert_eq!(
+                ctrl.last_store_fuel.load(Ordering::Acquire),
+                ctx.get_fuel().unwrap(),
+                "refund_host_fuel must update control.last_store_fuel to match store.get_fuel()"
+            );
+            assert_eq!(ctx.data().host_fuel_charged, 0);
+        }
+
+        // 2. End-to-end guest `solid:supervisor/control.spawn` failure: calling `spawn` for an
+        //    unregistered module with `fuel = 40_000` debits then refunds `40_000`, keeping
+        //    `control.last_store_fuel == store.get_fuel()` and preserving parent fuel budget.
+        let failing_spawn_comp = wat::parse_str(
+            r#"
+            (component
+              (import "solid:supervisor/control@0.1.0" (instance $ctrl
+                (type $spec_def (record
+                  (field "module-name" string)
+                  (field "args" (list string))
+                  (field "fuel" (option u64))
+                  (field "timeout-ms" (option u64))
+                  (field "max-memory-bytes" (option u64))))
+                (export "worker-spec" (type $spec (eq $spec_def)))
+                (export "spawn" (func (param "spec" $spec) (result (result u64 (error string)))))
+              ))
+              (core module $mem_mod
+                (memory (export "memory") 1 2)
+                (global $bump (mut i32) (i32.const 1024))
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+                  (local $ptr i32)
+                  global.get $bump
+                  local.tee $ptr
+                  local.get 3
+                  i32.add
+                  i32.const 16
+                  i32.add
+                  global.set $bump
+                  local.get $ptr)
+              )
+              (core instance $mm (instantiate $mem_mod))
+              (alias core export $mm "memory" (core memory $mem))
+              (alias core export $mm "realloc" (core func $realloc))
+              (alias export $ctrl "spawn" (func $sp_fn))
+              (core func $lower_sp (canon lower (func $sp_fn) (memory $mem) (realloc $realloc)))
+              (core instance $env
+                (export "memory" (memory $mem))
+                (export "sp" (func $lower_sp)))
+              (core module $main
+                (import "env" "memory" (memory 1 2))
+                (import "env" "sp" (func $sp (param i32 i32 i32 i32 i32 i64 i32 i64 i32 i64 i32)))
+                (data (i32.const 16) "missing_mod")
+                (func (export "run")
+                  ;; Request child fuel = 40_000 for unregistered "missing_mod" -> must return Err (tag == 1)
+                  ;; and refund the 40_000 back to parent!
+                  (call $sp
+                    (i32.const 16) (i32.const 11)
+                    (i32.const 0) (i32.const 0)
+                    (i32.const 1) (i64.const 40000)
+                    (i32.const 0) (i64.const 0)
+                    (i32.const 0) (i64.const 0)
+                    (i32.const 64))
+                  (if (i32.ne (i32.load8_u (i32.const 64)) (i32.const 1)) (then unreachable)))
+              )
+              (core instance $ri (instantiate $main (with "env" (instance $env))))
+              (func (export "run") (canon lift (core func $ri "run")))
+            )
+            "#,
+        )
+        .unwrap();
+
+        let comp = sup.engine().compile_component(&failing_spawn_comp).unwrap();
+        let linker = sup.build_linker(false).unwrap();
+        let run_ctrl = Arc::new(WorkerControl::new(Some(100_000), None));
+        let (_rtx1, rrx1) = mpsc::channel(4);
+        let (rtx2, _rrx2) = mpsc::channel(4);
+        let (mut run_store, _, _, _) = sup
+            .build_store(
+                &WorkerSpec::from_component(comp.clone()).with_fuel(100_000),
+                run_ctrl.clone(),
+                rrx1,
+                rtx2,
+            )
+            .unwrap();
+        run_store.data_mut().supervisor = Some(sup.isolated_child());
+        let inst = linker
+            .instantiate_async(&mut run_store, &comp)
+            .await
+            .unwrap();
+        let run_fn = inst.get_typed_func::<(), ()>(&mut run_store, "run").unwrap();
+        run_fn.call_async(&mut run_store, ()).await.unwrap();
+
+        let rem = run_store.get_fuel().unwrap();
+        let last = run_ctrl.last_store_fuel.load(Ordering::Acquire);
+        assert_eq!(
+            last, rem,
+            "control.last_store_fuel ({last}) must match store.get_fuel() ({rem}) after failed spawn refund"
+        );
+        // Only the 5,000 host call fee + minimal Wasm instructions should be spent (40,000 was refunded).
+        assert!(
+            rem > 85_000,
+            "expected > 85,000 fuel remaining after 40,000 failed-spawn refund, got {rem}"
+        );
     }
 }

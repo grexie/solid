@@ -241,7 +241,10 @@ impl ChainConfig {
     /// frame uses maximum locals (`MAX_CHAIN_LOCALS_PER_FUNC`), parameters (`max_params_per_func`),
     /// and operand stack (`MAX_CHAIN_OPERAND_STACK_DEPTH`), worst-case native Cranelift stack usage
     /// (16 B/slot + 512 B fixed frame overhead) stays strictly below `max_wasm_stack / 4` (4x
-    /// cross-arch headroom on `x86_64` and `aarch64`, `SOLID-001`, `SOLID-004`).
+    /// cross-arch headroom on `x86_64` and `aarch64`, `SOLID-001`, `SOLID-002`, `SOLID-004`).
+    ///
+    /// Returns `0` (never clamping up via `.max(1)`) when `max_wasm_stack / 4` cannot safely fit
+    /// even a single worst-case frame so callers fail closed instead of exceeding the stack budget.
     pub fn effective_max_call_depth(&self) -> u32 {
         if self.max_call_depth == 0 {
             return 0;
@@ -254,44 +257,44 @@ impl ChainConfig {
             .saturating_mul(CRANELIFT_BYTES_PER_SLOT)
             .saturating_add(CRANELIFT_FIXED_FRAME_OVERHEAD_BYTES);
         let quarter_stack = (self.max_wasm_stack as u64) / 4;
-        let safe_depth = (quarter_stack / worst_bytes_per_frame.max(1)).max(1);
+        let safe_depth = quarter_stack / worst_bytes_per_frame.max(1);
         self.max_call_depth
             .min(safe_depth.min(u32::MAX as u64) as u32)
     }
 
     /// Returns the per-core-instance call-depth cap for a component instantiating
-    /// `core_instance_count` core instances (`SOLID-004`, `SOLID-007`).
+    /// `core_instance_count` core instances (`SOLID-002`, `SOLID-004`, `SOLID-007`).
     ///
     /// Guarantees two strict component-wide invariants across both `x86_64` and `aarch64`:
     /// 1. `per_instance_cap * k <= effective_max_call_depth()`, so even worst-case mutual
     ///    recursion across all `k` core instances can NEVER exceed the component-wide depth cap.
     /// 2. Worst-case combined Cranelift native stack usage across all `k` instances stays
     ///    strictly below `max_wasm_stack / 4` (4x headroom against spill/callee-saved frames).
+    ///
+    /// Returns `0` (never clamping up via `.max(1)`) if `effective_max_call_depth() < k` so
+    /// validation/instrumentation fail closed rather than breaching the stack budget.
     pub fn effective_max_call_depth_for_instances(&self, core_instance_count: u32) -> u32 {
         let total_budget = self.effective_max_call_depth();
         if total_budget == 0 {
             return 0;
         }
         let k = core_instance_count.max(1);
-        (total_budget / k).max(1)
+        total_budget / k
     }
 }
 
 fn check_val_type(ty: ValType, context: &str, integer_only: bool) -> SolidResult<()> {
-    if !integer_only {
-        return Ok(());
-    }
     match ty {
-        ValType::F32 => Err(SolidError::ChainValidation(format!(
+        ValType::V128 => Err(SolidError::ChainValidation(format!(
+            "SIMD type v128 is forbidden in chain mode ({context})"
+        ))),
+        ValType::F32 if integer_only => Err(SolidError::ChainValidation(format!(
             "floating-point type f32 is forbidden in integer-only chain mode ({context})"
         ))),
-        ValType::F64 => Err(SolidError::ChainValidation(format!(
+        ValType::F64 if integer_only => Err(SolidError::ChainValidation(format!(
             "floating-point type f64 is forbidden in integer-only chain mode ({context})"
         ))),
-        ValType::V128 => Err(SolidError::ChainValidation(format!(
-            "SIMD type v128 is forbidden in integer-only chain mode ({context})"
-        ))),
-        ValType::I32 | ValType::I64 | ValType::Ref(_) => Ok(()),
+        ValType::F32 | ValType::F64 | ValType::I32 | ValType::I64 | ValType::Ref(_) => Ok(()),
     }
 }
 
@@ -2214,8 +2217,24 @@ pub fn validate_chain_wasm(bytes: &[u8], config: &ChainConfig) -> SolidResult<u3
     if is_component {
         if let Some(root) = scope_stack.first() {
             check_footprint(&root.instantiated, "root component")?;
-            return Ok(root.instantiated.core_instances.max(1));
+            let core_instances = root.instantiated.core_instances.max(1);
+            if config.max_call_depth > 0
+                && config.effective_max_call_depth_for_instances(core_instances) == 0
+            {
+                return Err(SolidError::ChainValidation(format!(
+                    "max_wasm_stack ({}) is insufficient for {} core instance(s) under configured max_call_depth ({})",
+                    config.max_wasm_stack, core_instances, config.max_call_depth
+                )));
+            }
+            return Ok(core_instances);
         }
+    }
+
+    if config.max_call_depth > 0 && config.effective_max_call_depth() == 0 {
+        return Err(SolidError::ChainValidation(format!(
+            "max_wasm_stack ({}) is insufficient for configured max_call_depth ({})",
+            config.max_wasm_stack, config.max_call_depth
+        )));
     }
 
     Ok(1)
@@ -2246,11 +2265,24 @@ pub fn instrument_chain_wasm(
     core_instances: u32,
 ) -> SolidResult<Vec<u8>> {
     if Parser::is_component(bytes) {
-        let per_instance_depth =
-            config.effective_max_call_depth_for_instances(core_instances.max(1));
+        let k = core_instances.max(1);
+        let per_instance_depth = config.effective_max_call_depth_for_instances(k);
+        if config.max_call_depth > 0 && per_instance_depth == 0 {
+            return Err(SolidError::ChainValidation(format!(
+                "max_wasm_stack ({}) is insufficient for {} core instance(s) under configured max_call_depth ({})",
+                config.max_wasm_stack, k, config.max_call_depth
+            )));
+        }
         instrument_component_with_depth(bytes, config, per_instance_depth)
     } else {
-        instrument_core_module_with_depth(bytes, config, config.effective_max_call_depth())
+        let depth = config.effective_max_call_depth();
+        if config.max_call_depth > 0 && depth == 0 {
+            return Err(SolidError::ChainValidation(format!(
+                "max_wasm_stack ({}) is insufficient for configured max_call_depth ({})",
+                config.max_wasm_stack, config.max_call_depth
+            )));
+        }
+        instrument_core_module_with_depth(bytes, config, depth)
     }
 }
 
@@ -4346,5 +4378,233 @@ mod tests {
         )
         .unwrap();
         assert!(validate_chain_wasm(&float_ok, &cfg).is_ok());
+    }
+
+    #[test]
+    fn solid_010_rejects_v128_types_even_when_integer_only_is_false() {
+        let cfg = ChainConfig::default().with_integer_only(false);
+
+        let v128_param = wat::parse_str(
+            r#"(module (memory 1 1) (func (export "f") (param v128)))"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                validate_chain_wasm(&v128_param, &cfg),
+                Err(SolidError::ChainValidation(ref m)) if m.contains("v128")
+            ),
+            "v128 param must be rejected even when integer_only == false"
+        );
+
+        let v128_local = wat::parse_str(
+            r#"(module (memory 1 1) (func (export "f") (local v128)))"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                validate_chain_wasm(&v128_local, &cfg),
+                Err(SolidError::ChainValidation(ref m)) if m.contains("v128")
+            ),
+            "v128 local must be rejected even when integer_only == false"
+        );
+
+        let v128_result = wat::parse_str(
+            r#"(module (memory 1 1) (func (export "f") (result v128) unreachable))"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                validate_chain_wasm(&v128_result, &cfg),
+                Err(SolidError::ChainValidation(ref m)) if m.contains("v128")
+            ),
+            "v128 result must be rejected even when integer_only == false"
+        );
+
+        let v128_global = wat::parse_str(
+            r#"(module (memory 1 1) (global v128 (v128.const i32x4 0 0 0 0)))"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                validate_chain_wasm(&v128_global, &cfg),
+                Err(SolidError::ChainValidation(_))
+            ),
+            "v128 global must be rejected even when integer_only == false"
+        );
+
+        // Directly verify check_val_type helper as well.
+        assert!(check_val_type(ValType::V128, "test", false).is_err());
+        assert!(check_val_type(ValType::V128, "test", true).is_err());
+        assert!(check_val_type(ValType::F64, "test", false).is_ok());
+        assert!(check_val_type(ValType::F64, "test", true).is_err());
+    }
+
+    #[tokio::test]
+    async fn solid_002_zero_local_depth3_cse_licm_bounded_stack_and_no_max1_bypass() {
+        use crate::{SolidEngine, Supervisor};
+
+        // 1. Verify insufficient stack budget fails closed with 0 (never clamping up via `.max(1)`).
+        let tiny_stack = ChainConfig::default().with_max_wasm_stack(16 * 1024);
+        assert_eq!(tiny_stack.effective_max_call_depth(), 0);
+        assert_eq!(tiny_stack.effective_max_call_depth_for_instances(1), 0);
+        assert!(matches!(
+            SolidEngine::new_chain_mode(tiny_stack.clone()),
+            Err(SolidError::EngineConfig(_))
+        ));
+
+        let minimal_core = wat::parse_str(r#"(module (memory 1 1) (func (export "f")))"#).unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&minimal_core, &tiny_stack),
+            Err(SolidError::ChainValidation(_))
+        ));
+        assert!(matches!(
+            instrument_chain_wasm(&minimal_core, &tiny_stack, 1),
+            Err(SolidError::ChainValidation(_))
+        ));
+
+        // Even when total_budget >= 1 (e.g. max_call_depth = 2), dividing across k = 4 instances
+        // must return 0 (NOT 1) so `per_instance * k <= total_budget` is never violated!
+        let small_depth = ChainConfig::default().with_max_call_depth(2);
+        assert_eq!(small_depth.effective_max_call_depth(), 2);
+        assert_eq!(small_depth.effective_max_call_depth_for_instances(4), 0);
+        let four_inst_comp = wat::parse_str(
+            r#"
+            (component
+              (core module $m (memory 1 1) (func (export "f")))
+              (core instance $i0 (instantiate $m))
+              (core instance $i1 (instantiate $m))
+              (core instance $i2 (instantiate $m))
+              (core instance $i3 (instantiate $m))
+              (func (export "f") (canon lift (core func $i0 "f")))
+            )
+            "#,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_chain_wasm(&four_inst_comp, &small_depth),
+            Err(SolidError::ChainValidation(_))
+        ));
+        assert!(matches!(
+            instrument_chain_wasm(&four_inst_comp, &small_depth, 4),
+            Err(SolidError::ChainValidation(_))
+        ));
+
+        // 2. Adversarial 0-local, operand-stack-depth-<=3 recursive function with 1,600 distinct
+        //    pure loop-invariant / CSE expressions computed both before and after a recursive call.
+        //    Under Cranelift `OptLevel::Speed` (e-graph GVN + LICM), Cranelift hoists and keeps
+        //    hundreds/thousands of SSA temporaries live across `call $rec` (~16-40+ KiB/frame),
+        //    exhausting the native stack before `effective_max_call_depth()` and diverging across
+        //    x86_64 vs aarch64. Under `OptLevel::None`, stack frames stay linear and tiny!
+        const NUM_EXPRS: usize = 1_600;
+        let mut pre_exprs = String::with_capacity(NUM_EXPRS * 64);
+        let mut post_exprs = String::with_capacity(NUM_EXPRS * 64);
+        for i in 0..NUM_EXPRS {
+            let mult = (i as u64) * 2 + 3;
+            let xor_k = ((i as u64) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let offset = (i % 256) * 8;
+            // Max Wasm operand stack depth here is 3: [addr, x, mult] -> [addr, prod] -> [addr, prod, xor_k] -> [addr, val] -> []
+            pre_exprs.push_str(&format!(
+                "i32.const {offset}\nlocal.get $x\ni64.const {mult}\ni64.mul\ni64.const {xor_k}\ni64.xor\ni64.store\n"
+            ));
+            // Recompute the exact same pure expression after the recursive call and fold into accumulator
+            // (depth stays <= 3: [acc, x, mult] -> [acc, prod] -> [acc, prod, xor_k] -> [acc, val] -> [acc]).
+            post_exprs.push_str(&format!(
+                "local.get $x\ni64.const {mult}\ni64.mul\ni64.const {xor_k}\ni64.xor\ni64.add\n"
+            ));
+        }
+
+        let adversarial_wat = format!(
+            r#"
+            (component
+              (core module $m
+                (memory 1 2)
+                (func $rec (export "rec") (param $n i32) (param $x i64) (result i64)
+                  ;; ZERO Wasm locals, operand stack depth <= 3!
+                  local.get $n
+                  i32.const 1
+                  i32.le_s
+                  if
+                    local.get $x
+                    return
+                  end
+                  ;; Store loop counter in memory[4096] so we use 0 Wasm locals even with a loop.
+                  i32.const 4096
+                  i32.const 0
+                  i32.store
+                  (loop $L
+                    {pre_exprs}
+                    i32.const 4096
+                    i32.const 4096
+                    i32.load
+                    i32.const 1
+                    i32.add
+                    i32.store
+                    i32.const 4096
+                    i32.load
+                    i32.const 2
+                    i32.lt_u
+                    br_if $L)
+                  ;; Recursive call across all 1,600 live-candidate expressions
+                  local.get $n
+                  i32.const 1
+                  i32.sub
+                  local.get $x
+                  call $rec
+                  ;; Recompute the identical 1,600 expressions post-call (e-graph GVN bait!)
+                  {post_exprs}
+                  return)
+              )
+              (core instance $i (instantiate $m))
+              (func (export "rec") (param "n" s32) (param "x" s64) (result s64)
+                (canon lift (core func $i "rec")))
+            )
+            "#
+        );
+        let adversarial_bytes = wat::parse_str(&adversarial_wat).unwrap();
+
+        // Test with a tight stack (2 MiB -> effective_max_call_depth == 53) AND verify deterministic
+        // success at depth == limit and deterministic UnreachableCodeReached at depth == limit + 1
+        // (NEVER native StackOverflow!).
+        let cfg = ChainConfig::default()
+            .with_max_wasm_stack(2 * 1024 * 1024)
+            .with_default_fuel(200_000_000);
+        let depth_limit = cfg.effective_max_call_depth() as i32;
+        assert_eq!(depth_limit, 53);
+
+        let engine = SolidEngine::new_chain_mode(cfg).unwrap();
+        let compiled = engine.compile_chain_component(&adversarial_bytes).unwrap();
+        let sup = Supervisor::new_chain(engine).unwrap();
+        let linker = sup.build_chain_linker().unwrap();
+
+        // Exact depth limit succeeds cleanly without native StackOverflow.
+        {
+            let mut store = sup.build_chain_store(200_000_000, |_| {}).unwrap();
+            let inst = linker.instantiate_async(&mut store, &compiled).await.unwrap();
+            let func = inst
+                .get_typed_func::<(i32, i64), (i64,)>(&mut store, "rec")
+                .unwrap();
+            let (out,) = func.call_async(&mut store, (depth_limit, 42)).await.unwrap();
+            assert_ne!(out, 0);
+        }
+
+        // Depth limit + 1 deterministically traps on metered call-depth guard (UnreachableCodeReached),
+        // NOT native StackOverflow, and emits no Wasm backtrace.
+        {
+            let mut store = sup.build_chain_store(200_000_000, |_| {}).unwrap();
+            let inst = linker.instantiate_async(&mut store, &compiled).await.unwrap();
+            let func = inst
+                .get_typed_func::<(i32, i64), (i64,)>(&mut store, "rec")
+                .unwrap();
+            let err = func
+                .call_async(&mut store, (depth_limit + 1, 42))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<wasmtime::Trap>().copied(),
+                Some(wasmtime::Trap::UnreachableCodeReached),
+                "adversarial 0-local CSE/LICM contract must trap on deterministic call-depth guard, not StackOverflow"
+            );
+            assert!(err.downcast_ref::<wasmtime::WasmBacktrace>().is_none());
+        }
     }
 }
